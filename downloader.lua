@@ -10,7 +10,7 @@ local delfile = delfile or function(file) writefile(file, '') end
 local function downloadFile(path, func)
 	if not isfile(path) then
 		local suc, res = pcall(function()
-			return game:HttpGet('https://raw.githubusercontent.com/danielayobami903-stack/Onyxv4/'..readfile('aerov4/profiles/commit.txt')..'/'..select(1, path:gsub('aerov4/', '')), true)
+			return game:HttpGet('https://raw.githubusercontent.com/n6yx/nyx/'..readfile('nyx/profiles/commit.txt')..'/'..select(1, path:gsub('nyx/', '')), true)
 		end)
 		if not suc or res == '404: Not Found' then error(res) end
 		if path:find('%.lua') then
@@ -31,25 +31,25 @@ local function wipeFolder(path)
 	end
 end
 
-for _, folder in {'aerov4', 'aerov4/games', 'aerov4/profiles', 'aerov4/assets', 'aerov4/libraries', 'aerov4/guis'} do
+for _, folder in {'nyx', 'nyx/games', 'nyx/profiles', 'nyx/assets', 'nyx/libraries', 'nyx/guis'} do
 	if not isfolder(folder) then makefolder(folder) end
 end
 
-if not isfile('aerov4/profiles/commit.txt') then
-	writefile('aerov4/profiles/commit.txt', 'main')
+if not isfile('nyx/profiles/commit.txt') then
+	writefile('nyx/profiles/commit.txt', 'main')
 end
 
 local function downloadPremadeProfiles(commit)
 	local httpService = game:GetService('HttpService')
-	if isfolder('aerov4/profiles/premade') then
-		for _, file in listfiles('aerov4/profiles/premade') do
+	if isfolder('nyx/profiles/premade') then
+		for _, file in listfiles('nyx/profiles/premade') do
 			pcall(function() if isfile(file) then delfile(file) end end)
 		end
 	else
-		makefolder('aerov4/profiles/premade')
+		makefolder('nyx/profiles/premade')
 	end
 	local success, response = pcall(function()
-		return game:HttpGet('https://api.github.com/repos/danielayobami903-stack/Onyxv4/contents/profiles/premade?ref=' .. commit)
+		return game:HttpGet('https://api.github.com/repos/n6yx/nyx/contents/profiles/premade?ref=' .. commit)
 	end)
 	if success and response then
 		local ok, files = pcall(function() return httpService:JSONDecode(response) end)
@@ -58,7 +58,7 @@ local function downloadPremadeProfiles(commit)
 				if file.name and file.name:find('.txt') and file.name ~= 'commit.txt' then
 					local baseName = (file.name:match('^(.-)%.txt$') or file.name):gsub('%d+$', '')
 					local fileId = (game.GameId == 2619619496) and game.GameId or game.PlaceId
-					local filePath = 'aerov4/profiles/premade/' .. baseName .. tostring(fileId) .. '.txt'
+					local filePath = 'nyx/profiles/premade/' .. baseName .. tostring(fileId) .. '.txt'
 					local ds, dc = pcall(function() return game:HttpGet(file.download_url, true) end)
 					if ds and dc and dc ~= '404: Not Found' then writefile(filePath, dc) end
 				end
@@ -68,39 +68,39 @@ local function downloadPremadeProfiles(commit)
 end
 
 if not shared.VapeDeveloper then
-	local commit = isfile('aerov4/profiles/commit.txt') and readfile('aerov4/profiles/commit.txt') or ''
-	local latest = isfile('aerov4/profiles/latest.txt') and readfile('aerov4/profiles/latest.txt') or ''
+	local commit = isfile('nyx/profiles/commit.txt') and readfile('nyx/profiles/commit.txt') or ''
+	local latest = isfile('nyx/profiles/latest.txt') and readfile('nyx/profiles/latest.txt') or ''
 	local ok, res = pcall(function()
-		return game:HttpGet('https://api.github.com/repos/danielayobami903-stack/Onyxv4/commits/main', true)
+		return game:HttpGet('https://api.github.com/repos/n6yx/nyx/commits/main', true)
 	end)
 	local h = ok and res and res:match('"sha"%s*:%s*"(%x+)"')
 	if h and #h == 40 then
 		commit = h
-		pcall(writefile, 'aerov4/profiles/latest.txt', h)
+		pcall(writefile, 'nyx/profiles/latest.txt', h)
 	elseif #latest == 40 then
 		commit = latest
 	elseif #commit ~= 40 then
 		commit = 'main'
 	end
-	if commit ~= 'main' and (isfile('aerov4/profiles/commit.txt') and readfile('aerov4/profiles/commit.txt') or '') ~= commit then
-		wipeFolder('aerov4')
-		wipeFolder('aerov4/games')
-		wipeFolder('aerov4/guis')
-		pcall(function() if isfile('aerov4/guis/new.lua') then delfile('aerov4/guis/new.lua') end end)
-		wipeFolder('aerov4/libraries')
-		if isfolder('aerov4/profiles/premade') then
-			for _, file in listfiles('aerov4/profiles/premade') do
+	if commit ~= 'main' and (isfile('nyx/profiles/commit.txt') and readfile('nyx/profiles/commit.txt') or '') ~= commit then
+		wipeFolder('nyx')
+		wipeFolder('nyx/games')
+		wipeFolder('nyx/guis')
+		pcall(function() if isfile('nyx/guis/new.lua') then delfile('nyx/guis/new.lua') end end)
+		wipeFolder('nyx/libraries')
+		if isfolder('nyx/profiles/premade') then
+			for _, file in listfiles('nyx/profiles/premade') do
 				pcall(function() if isfile(file) then delfile(file) end end)
 			end
 		end
 	end
-	local oldCommit = isfile('aerov4/profiles/commit.txt') and readfile('aerov4/profiles/commit.txt') or ''
-	writefile('aerov4/profiles/commit.txt', commit)
+	local oldCommit = isfile('nyx/profiles/commit.txt') and readfile('nyx/profiles/commit.txt') or ''
+	writefile('nyx/profiles/commit.txt', commit)
 	local needPremade = (oldCommit ~= commit)
 	if not needPremade then
 		needPremade = true
-		if isfolder('aerov4/profiles/premade') then
-			for _ in listfiles('aerov4/profiles/premade') do
+		if isfolder('nyx/profiles/premade') then
+			for _ in listfiles('nyx/profiles/premade') do
 				needPremade = false
 				break
 			end
@@ -111,6 +111,6 @@ if not shared.VapeDeveloper then
 	end
 end
 
-return loadstring(downloadFile('aerov4/main.lua'), 'main')({
+return loadstring(downloadFile('nyx/main.lua'), 'main')({
 	Closet = _args.Closet,
 })

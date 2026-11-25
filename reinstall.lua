@@ -1,6 +1,6 @@
 local commit
 pcall(function()
-	commit = readfile('aerov4/profiles/commit.txt')
+	commit = readfile('nyx/profiles/commit.txt')
 end)
 
 local function wipe(path)
@@ -14,18 +14,18 @@ local function wipe(path)
 	end
 end
 
-if isfolder('aerov4') then
-	wipe('aerov4')
+if isfolder('nyx') then
+	wipe('nyx')
 end
 
 pcall(function()
 	game:GetService('StarterGui'):SetCore('SendNotification', {
-		Title = 'aerov4',
-		Text = 'deleted aerov4, reinjecting now',
+		Title = 'nyx',
+		Text = 'deleted nyx, reinjecting now',
 		Duration = 4
 	})
 end)
 
 task.wait(0.67)
 
-loadstring(game:HttpGet('https://raw.githubusercontent.com/danielayobami903-stack/Onyxv4/main/main.lua', true))()
+loadstring(game:HttpGet('https://raw.githubusercontent.com/n6yx/nyx/main/main.lua', true))()

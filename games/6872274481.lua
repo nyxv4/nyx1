@@ -12,13 +12,13 @@ local run = function(func)
 		local ok, err = pcall(func)
 		_runBusy = false
 		if not ok then
-			warn('[aerov4] module failed to load: ' .. tostring(err))
+			warn('[nyx] module failed to load: ' .. tostring(err))
 		end
 		return
 	end
 	local ok, err = pcall(func)
 	if not ok then
-		warn('[aerov4] module failed to load: ' .. tostring(err))
+		warn('[nyx] module failed to load: ' .. tostring(err))
 	end
 end
 task.wait()
@@ -67,7 +67,7 @@ local function getLocalKits()
 	end
 	return list
 end
-getgenv().aeroTeamColors = {
+getgenv().nyxTeamColors = {
 	[1] = {name = 'blue',   color = Color3.fromRGB(85, 150, 255)},
 	[2] = {name = 'orange', color = Color3.fromRGB(255, 150, 50)},
 	[3] = {name = 'pink',   color = Color3.fromRGB(255, 100, 200)},
@@ -203,7 +203,7 @@ setmetatable(remotes, {
 			task.delay(10, function()
 				if rawget(remotes, key) == nil then
 					pcall(function()
-						vape.Notify('[aerov4] remote "' .. tostring(key) .. '" changed or removed some features may not work bru (dm @5qvx for fix)', 6)
+						vape.Notify('[nyx] remote "' .. tostring(key) .. '" changed or removed some features may not work bru (dm @5qvx for fix)', 6)
 					end)
 				end
 			end)
@@ -219,15 +219,15 @@ local function addBlur(parent)
 	blur.Size = UDim2.new(1, 89, 1, 52)
 	blur.Position = UDim2.fromOffset(-48, -31)
 	blur.BackgroundTransparency = 1
-	blur.Image = getcustomasset('aerov4/assets/new/blur.png')
+	blur.Image = getcustomasset('nyx/assets/new/blur.png')
 	blur.ScaleType = Enum.ScaleType.Slice
 	blur.SliceCenter = Rect.new(52, 31, 261, 502)
 	blur.Parent = parent
 	return blur
 end
 
-local readyGate = getgenv().aeroReadyGate or {}
-getgenv().aeroReadyGate = readyGate
+local readyGate = getgenv().nyxReadyGate or {}
+getgenv().nyxReadyGate = readyGate
 
 function readyGate.Release()
 	if not readyGate.Held then
@@ -271,9 +271,9 @@ end
 
 -- Show once per release, persisting the seen version across executor restarts when file APIs are available.
 local updateNoticeVersion = '2026-11-16-release-2'
-local updateNoticePath = 'aerov4_update_notice.txt'
+local updateNoticePath = 'nyx_update_notice.txt'
 local updateNoticeEnv = (getgenv and getgenv()) or shared
-local alreadyNotified = type(updateNoticeEnv) == 'table' and updateNoticeEnv.__aeroUpdateNoticeVersion == updateNoticeVersion
+local alreadyNotified = type(updateNoticeEnv) == 'table' and updateNoticeEnv.__nyxUpdateNoticeVersion == updateNoticeVersion
 local noticeStateSaved = false
 
 if not alreadyNotified and type(isfile) == 'function' and type(readfile) == 'function' and type(writefile) == 'function' then
@@ -291,15 +291,15 @@ if not alreadyNotified and type(isfile) == 'function' and type(readfile) == 'fun
 end
 
 if type(updateNoticeEnv) == 'table' and alreadyNotified then
-	updateNoticeEnv.__aeroUpdateNoticeVersion = updateNoticeVersion
+	updateNoticeEnv.__nyxUpdateNoticeVersion = updateNoticeVersion
 end
 
 if not alreadyNotified then
 	local noticeOk = pcall(function()
-		vape:CreateNotification('aerov4', 'Script updated successfully', 5)
+		vape:CreateNotification('nyx', 'Script updated successfully', 5)
 	end)
 	if noticeOk and type(updateNoticeEnv) == 'table' then
-		updateNoticeEnv.__aeroUpdateNoticeVersion = updateNoticeVersion
+		updateNoticeEnv.__nyxUpdateNoticeVersion = updateNoticeVersion
 	end
 end
 
@@ -1508,7 +1508,7 @@ run(function()
 
 		if remote == '' or remote == nil then
 			if not preDumped[i] then
-				notif('aerov4', 'Failed to grab remote ('..tostring(i)..')', 10, 'alert')
+				notif('nyx', 'Failed to grab remote ('..tostring(i)..')', 10, 'alert')
 			end
 			remote = preDumped[i] or ''
 		end
@@ -3030,10 +3030,10 @@ run(function()
         if isTargetBehindWall(ent) then return end
         if objects[ent] then return end
         for _, old in ent.Character:GetChildren() do
-            if old.Name == 'AeroHitbox' then old:Destroy() end
+            if old.Name == 'NyxHitbox' then old:Destroy() end
         end
         local hitbox = Instance.new('Part')
-        hitbox.Name = 'AeroHitbox'
+        hitbox.Name = 'NyxHitbox'
         hitbox.Archivable = false
         hitbox.Size = cachedExpandSize
         hitbox.Position = ent.RootPart.Position
@@ -3076,7 +3076,7 @@ run(function()
             local char = plr.Character
             if char then
                 for _, old in char:GetChildren() do
-                    if old.Name == 'AeroHitbox' then old:Destroy() end
+                    if old.Name == 'NyxHitbox' then old:Destroy() end
                 end
             end
         end
@@ -3084,7 +3084,7 @@ run(function()
             local char = ent.Character
             if char then
                 for _, old in char:GetChildren() do
-                    if old.Name == 'AeroHitbox' then old:Destroy() end
+                    if old.Name == 'NyxHitbox' then old:Destroy() end
                 end
             end
         end
@@ -8634,12 +8634,12 @@ run(function()
 		if originalSlot ~= nil then
 			local restoreOk, restoreErr = pcall(hotbarSwitch, originalSlot)
 			if not restoreOk then
-				warn('[aerov4] FastHits hotbar restore failed: ' .. tostring(restoreErr))
+				warn('[nyx] FastHits hotbar restore failed: ' .. tostring(restoreErr))
 			end
 		end
 		fhBusy = false
 		if not shotOk then
-			warn('[aerov4] FastHits projectile switch failed: ' .. tostring(shotErr))
+			warn('[nyx] FastHits projectile switch failed: ' .. tostring(shotErr))
 		end
 	end
 
@@ -10334,11 +10334,11 @@ run(function()
 		if not isLootEnabled(lootType) then return end
 		if Reference[lootHandle] then return end 
 		local dropRoot = lootHandle.Parent
-		if dropRoot and dropRoot:GetAttribute('AeroBanked') then return end
+		if dropRoot and dropRoot:GetAttribute('NyxBanked') then return end
 		if dropRoot then
 			local bankedConn
-			bankedConn = dropRoot:GetAttributeChangedSignal('AeroBanked'):Connect(function()
-				if dropRoot:GetAttribute('AeroBanked') and Reference[lootHandle] then
+			bankedConn = dropRoot:GetAttributeChangedSignal('NyxBanked'):Connect(function()
+				if dropRoot:GetAttribute('NyxBanked') and Reference[lootHandle] then
 					Reference[lootHandle]:Destroy()
 					Reference[lootHandle] = nil
 				end
@@ -11930,7 +11930,7 @@ run(function()
 		if not theirTeam then return nil end
 		local myTeam = tonumber(lplr:GetAttribute('Team'))
 		if myTeam and myTeam == theirTeam then return nil end
-		local entry = getgenv().aeroTeamColors[theirTeam]
+		local entry = getgenv().nyxTeamColors[theirTeam]
 		return entry and entry.color
 	end
 	local udim2fromOffset = UDim2.fromOffset
@@ -13690,7 +13690,7 @@ run(function()
 	Folder.Parent = vape.gui
 	local CompactFolder = Instance.new('Folder')
 	CompactFolder.Parent = vape.gui
-	local teamColors = getgenv().aeroTeamColors
+	local teamColors = getgenv().nyxTeamColors
 
 	local generatorTypes = {
 		diamond = {
@@ -15574,7 +15574,7 @@ run(function()
 	end
 	local function teamColor(plr)
 		local t = tonumber(plr:GetAttribute('Team'))
-		local entry = t and getgenv().aeroTeamColors[t]
+		local entry = t and getgenv().nyxTeamColors[t]
 		return entry and entry.color or Color3.fromRGB(255, 255, 255)
 	end
 	local PLACEHOLDER = 'rbxassetid://6031075931' 
@@ -18363,14 +18363,14 @@ run(function()
 	end
 
 	local function cleanupVisuals()
-		destroyNamed(PlayerGui, "aerov4KitRender")
-		destroyNamed(PlayerGui, "aerov4KitIcon")
-		destroyNamed(PlayerGui, "aerov4KitLevel")
-		destroyNamed(PlayerGui, "aerov4LastKit")
+		destroyNamed(PlayerGui, "nyxKitRender")
+		destroyNamed(PlayerGui, "nyxKitIcon")
+		destroyNamed(PlayerGui, "nyxKitLevel")
+		destroyNamed(PlayerGui, "nyxLastKit")
 	end
 
 	local function cleanupLastMatch()
-		destroyNamed(PlayerGui, "aerov4LastKit")
+		destroyNamed(PlayerGui, "nyxLastKit")
 	end
 
 	local function extractHistory(payload)
@@ -18695,10 +18695,10 @@ run(function()
 		if not host or not host.Parent then return end
 		unclip(host)
 
-		local icon = host:FindFirstChild("aerov4KitRender")
+		local icon = host:FindFirstChild("nyxKitRender")
 		if not icon then
 			icon = Instance.new("ImageLabel")
-			icon.Name = "aerov4KitRender"
+			icon.Name = "nyxKitRender"
 			icon.AnchorPoint = Vector2.new(1, 0.5)
 			icon.Position = UDim2.new(1.05, 0, 0.5, 0)
 			icon.Size = UDim2.new(1.5, 0, 1.5, 0)
@@ -18731,10 +18731,10 @@ run(function()
 		if not nameLabel then return end
 		unclip(nameLabel)
 
-		local levelLabel = nameLabel:FindFirstChild("aerov4KitLevel")
+		local levelLabel = nameLabel:FindFirstChild("nyxKitLevel")
 		if not levelLabel then
 			levelLabel = Instance.new("TextLabel")
-			levelLabel.Name = "aerov4KitLevel"
+			levelLabel.Name = "nyxKitLevel"
 			levelLabel.AnchorPoint = Vector2.new(0, 0.5)
 			levelLabel.Position = UDim2.new(1, 5, 0.5, 0)
 			levelLabel.Size = UDim2.fromOffset(44, 15)
@@ -18760,7 +18760,7 @@ run(function()
 	local function createLastMatchBadge(host, plr, slot)
 		slot = slot or 1
 		local badge = Instance.new("Frame")
-		badge.Name = "aerov4LastKit"
+		badge.Name = "nyxLastKit"
 		badge:SetAttribute("UserId", plr.UserId)
 		badge:SetAttribute("Slot", slot)
 		badge.AnchorPoint = Vector2.new(0.5, 0.5)
@@ -18809,7 +18809,7 @@ run(function()
 
 		if not (LastKitToggle and LastKitToggle.Enabled) then
 			for _, old in host:GetChildren() do
-				if old.Name == "aerov4LastKit" then
+				if old.Name == "nyxLastKit" then
 					old:Destroy()
 				end
 			end
@@ -18821,7 +18821,7 @@ run(function()
 		local count = LastKitCount and LastKitCount.Value or 1
 		local badges = {}
 		for _, obj in host:GetChildren() do
-			if obj.Name == "aerov4LastKit" then
+			if obj.Name == "nyxLastKit" then
 				local slot = obj:GetAttribute("Slot") or 1
 				if slot > count or badges[slot] then
 					obj:Destroy()
@@ -18907,9 +18907,9 @@ run(function()
 	end
 
 	local function ensureParty(host, plr)
-		local icon = host and host:FindFirstChild("aerov4KitRender")
+		local icon = host and host:FindFirstChild("nyxKitRender")
 		if not icon then return end
-		local badge = icon:FindFirstChild("aerov4Party")
+		local badge = icon:FindFirstChild("nyxParty")
 		local num = PartyToggle and PartyToggle.Enabled and currentPartyNumbers[plr.UserId]
 		if not num then
 			if badge then
@@ -18919,7 +18919,7 @@ run(function()
 		end
 		if not badge then
 			badge = Instance.new("TextLabel")
-			badge.Name = "aerov4Party"
+			badge.Name = "nyxParty"
 			badge.AnchorPoint = Vector2.new(1, 0)
 			badge.Position = UDim2.new(1, 2, 0, -2)
 			badge.Size = UDim2.fromOffset(16, 16)
@@ -18956,9 +18956,9 @@ run(function()
 			local mine, theirs = player:GetAttribute("Team"), plr:GetAttribute("Team")
 			if mine and theirs and mine == theirs then
 				local mateHost = findHost(render)
-				destroyNamed(mateHost, "aerov4KitRender")
-				destroyNamed(mateHost, "aerov4KitLevel")
-				destroyNamed(mateHost, "aerov4LastKit")
+				destroyNamed(mateHost, "nyxKitRender")
+				destroyNamed(mateHost, "nyxKitLevel")
+				destroyNamed(mateHost, "nyxLastKit")
 			end
 			return
 		end
@@ -18970,7 +18970,7 @@ run(function()
 		if LevelToggle and LevelToggle.Enabled then
 			ensureLevel(host, plr)
 		else
-			destroyNamed(host, "aerov4KitLevel")
+			destroyNamed(host, "nyxKitLevel")
 		end
 		ensureLastMatch(host, plr)
 		if PartyToggle and PartyToggle.Enabled and lastKitCache[plr.UserId] == nil then
@@ -19155,7 +19155,7 @@ run(function()
 			elseif ct == 'unverified' then c.impossible += 1
 			else c.mod += 1 end
 		end
-		getgenv()._aerov4_staffCounts = c
+		getgenv()._nyx_staffCounts = c
 		vapeEvents.StaffCountUpdate:Fire()
 	end
 
@@ -23824,7 +23824,7 @@ run(function()
 		close.Position = UDim2.new(1, -35, 0, 9)
 		close.BackgroundColor3 = Color3.new(1, 1, 1)
 		close.BackgroundTransparency = 1
-		close.Image = getcustomasset('aerov4/assets/new/close.png')
+		close.Image = getcustomasset('nyx/assets/new/close.png')
 		close.ImageColor3 = color.Light(uipallet.Text, 0.2)
 		close.ImageTransparency = 0.5
 		close.AutoButtonColor = false
@@ -23939,7 +23939,7 @@ run(function()
 		searchicon.Size = UDim2.fromOffset(14, 14)
 		searchicon.Position = UDim2.new(1, -26, 0, 8)
 		searchicon.BackgroundTransparency = 1
-		searchicon.Image = getcustomasset('aerov4/assets/new/search.png')
+		searchicon.Image = getcustomasset('nyx/assets/new/search.png')
 		searchicon.ImageColor3 = color.Light(uipallet.Main, 0.37)
 		searchicon.Parent = searchbkg
 		local children = Instance.new('ScrollingFrame')
@@ -24080,7 +24080,7 @@ run(function()
 		textbuttonicon.Position = UDim2.fromScale(0.5, 0.5)
 		textbuttonicon.AnchorPoint = Vector2.new(0.5, 0.5)
 		textbuttonicon.BackgroundTransparency = 1
-		textbuttonicon.Image = getcustomasset('aerov4/assets/new/add.png')
+		textbuttonicon.Image = getcustomasset('nyx/assets/new/add.png')
 		textbuttonicon.ImageColor3 = Color3.fromHSV(0.46, 0.96, 0.52)
 		textbuttonicon.Parent = textbutton
 		local childrenlist = Instance.new('Frame')
@@ -24173,7 +24173,7 @@ run(function()
 			close.Position = UDim2.new(1, -23, 0, 6)
 			close.BackgroundColor3 = Color3.new(1, 1, 1)
 			close.BackgroundTransparency = 1
-			close.Image = getcustomasset('aerov4/assets/new/closemini.png')
+			close.Image = getcustomasset('nyx/assets/new/closemini.png')
 			close.ImageColor3 = color.Light(uipallet.Text, 0.2)
 			close.ImageTransparency = 0.5
 			close.AutoButtonColor = false
@@ -24406,7 +24406,7 @@ run(function()
     compactPadding.PaddingRight = UDim.new(0, 6)
     compactPadding.Parent = compactMainFrame
     
-	local teamColors = getgenv().aeroTeamColors
+	local teamColors = getgenv().nyxTeamColors
     
     local function getBedTeamColor(bed)
         local teamId = bed:GetAttribute('TeamID') or bed:GetAttribute('Team') or bed:GetAttribute('TeamId')
@@ -25117,7 +25117,7 @@ run(function()
 			local name = (bedwars.ItemMeta[block.Name] and bedwars.ItemMeta[block.Name].displayName) or block.Name
 			hbRef = bedwars.Roact.createRef()
 			local part = Instance.new('Part')
-			part.Name = 'AeroNukerHB'
+			part.Name = 'NyxNukerHB'
 			part.Size = Vector3.one
 			part.CFrame = CFrame.new(bedwars.BlockController:getWorldPosition(blockRef.blockPosition))
 			part.Transparency = 1
@@ -25145,7 +25145,7 @@ run(function()
 						Size = UDim2.new(1, 89, 1, 52),
 						Position = UDim2.fromOffset(-48, -31),
 						BackgroundTransparency = 1,
-						Image = getcustomasset('aerov4/assets/new/blur.png'),
+						Image = getcustomasset('nyx/assets/new/blur.png'),
 						ScaleType = Enum.ScaleType.Slice,
 						SliceCenter = Rect.new(52, 31, 261, 502)
 					}),
@@ -29778,7 +29778,7 @@ run(function()
 		blur.Size = UDim2.new(1, 89, 1, 52)
 		blur.Position = UDim2.fromOffset(-48, -31)
 		blur.BackgroundTransparency = 1
-		blur.Image = getcustomasset('aerov4/assets/new/blur.png')
+		blur.Image = getcustomasset('nyx/assets/new/blur.png')
 		blur.ScaleType = Enum.ScaleType.Slice
 		blur.SliceCenter = Rect.new(52, 31, 261, 502)
 		blur.Parent = parent
@@ -34037,11 +34037,11 @@ run(function()
 		part.CanCollide = false
 		part.AssemblyLinearVelocity = Vector3.zero
 		part.CFrame = hiddenSpot(Banked[part])
-		part:SetAttribute('AeroBanked', true)
+		part:SetAttribute('NyxBanked', true)
 		part.AncestryChanged:Once(function()
 			Banked[part] = nil
 			pcall(function()
-				part:SetAttribute('AeroBanked', nil)
+				part:SetAttribute('NyxBanked', nil)
 			end)
 			conn:Disconnect()
 			for obj, value in saved do
@@ -35287,7 +35287,7 @@ run(function()
 				Session.Thread = task.spawn(function()
 					local ok, err = pcall(AutoKitFunctions[Kit], Session)
 					if not ok then
-						warn('[aerov4] autokit ' .. Kit .. ': ' .. tostring(err))
+						warn('[nyx] autokit ' .. Kit .. ': ' .. tostring(err))
 					end
 				end)
 			end
