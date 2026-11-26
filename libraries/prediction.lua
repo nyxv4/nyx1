@@ -1,2235 +1,2058 @@
-local aimlib = {}
-local epsilon = 1e-9
-local cloneref2 = cloneref or function(reference)
-	return reference
+if not _G.vape or not getgenv().used_init then
+    return {}
 end
-local players = cloneref2(game:GetService('Players'))
-local tween_service = cloneref2(game:GetService('TweenService'))
-local stats = cloneref2(game:GetService('Stats'))
-
-local reply_t
-
-local function one_round_trip()
-	local ok, ping = pcall(function()
-		return stats.Network.ServerStatsItem['Data Ping']:GetValue()
-	end)
-	if ok and type(ping) == 'number' and ping > 0 then
-		return ping / 1000
-	end
-	return 0
+local Prediction = {}
+local Epsilon: number = 1e-9
+local cloneref = cloneref or function(Reference: Instance)
+    return Reference
 end
+local Players: Players = cloneref(game:GetService("Players"))
+local TweenService: TweenService = cloneref(game:GetService("TweenService"))
+local Stats: Stats = cloneref(game:GetService("Stats"))
 
-function aimlib.setlag(val)
-	if val == nil then
-		reply_t = nil
-	elseif type(val) == 'number' and val == val and val >= 0 and val < math.huge then
-		reply_t = val
-	end
+local ResponseTime: number?
+
+local function SampleRoundTrip()
+    local Success, Ping = pcall(function()
+        return Stats.Network.ServerStatsItem["Data Ping"]:GetValue()
+    end)
+    if Success and type(Ping) == "number" and Ping > 0 then
+        return Ping / 1000
+    end
+    return 0
 end
 
-local lag_bias = 0
-
-local function get_base_lag()
-	if reply_t ~= nil then
-		return reply_t
-	end
-
-	if store and store.ping and store.ping.total then
-		return store.ping.total
-	end
-
-	local ok, ping = pcall(players.LocalPlayer.GetNetworkPing, players.LocalPlayer)
-	if ok and type(ping) == 'number' and ping >= 0 then
-		return ping
-	end
-	return one_round_trip() * 0.5
+function Prediction.setLatency(Value)
+    if Value == nil then
+        ResponseTime = nil
+    elseif type(Value) == "number" and Value == Value and Value >= 0 and Value < math.huge then
+        ResponseTime = Value
+    end
 end
 
-function aimlib.getlag()
-	return math.max(get_base_lag() + lag_bias, 0)
+local LatencyBias: number = 0
+
+local function GetBaseLatency()
+    if ResponseTime ~= nil then
+        return ResponseTime
+    end
+
+    if store and store.ping and store.ping.total then
+        return store.ping.total
+    end
+
+    local Success, Ping = pcall(Players.LocalPlayer.GetNetworkPing, Players.LocalPlayer)
+    if Success and type(Ping) == "number" and Ping >= 0 then
+        return Ping * 2
+    end
+    return SampleRoundTrip()
 end
 
-function aimlib.getrawlag()
-	return get_base_lag()
+function Prediction.getLatency()
+    return math.max(GetBaseLatency() + LatencyBias, 0)
 end
 
-function aimlib.Raycast(from2, dir, cast)
-	return workspace:Raycast(from2, dir, cast)
+function Prediction.getRawLatency()
+    return GetBaseLatency()
 end
 
-aimlib.IsTrajectoryClear = function(from2, vel, grav, fly_t, cast, foe, ignored)
-	local ray_cast = RaycastParams.new()
-	ray_cast.FilterType = cast.FilterType
-	ray_cast.FilterDescendantsInstances = cast.FilterDescendantsInstances
-	ray_cast.IgnoreWater = cast.IgnoreWater
-	ray_cast.CollisionGroup = cast.CollisionGroup
-	ray_cast.RespectCanCollide = cast.RespectCanCollide
-	local last_pos = from2
-	for step = 1, 10 do
-		local t2 = fly_t * (step / 10)
-		local pos = from2 + vel * t2 + Vector3.new(0, -grav * 0.5 * t2 * t2, 0)
-		local dir = pos - last_pos
-		local hit = aimlib.Raycast(last_pos, dir, ray_cast)
-		local ignored_hits = 0
-		while hit do
-			ignored_hits += 1
-			if ignored_hits > 64 then
-				return false, hit
-			end
-			if foe and hit.Instance:IsDescendantOf(foe) then
-				return true
-			end
-			if not ignored or not ignored(hit.Instance) then
-				return false, hit
-			end
-			ray_cast:AddToFilter(hit.Instance)
-			hit = aimlib.Raycast(last_pos, dir, ray_cast)
-		end
-		last_pos = pos
-	end
-	return true
+function Prediction.Raycast(Origin: Vector3, Direction: Vector3, Params: RaycastParams?)
+    return workspace:Raycast(Origin, Direction, Params)
 end
 
-local tracer = Instance.new('Part')
-tracer.Anchored = true
-tracer.CanCollide = false
-tracer.CanQuery = false
-tracer.CanTouch = false
-tracer.CastShadow = false
-
-local is_zero = function(val)
-	return (val > -epsilon and val < epsilon)
-end
-local cube_core = function(val)
-	return (val > 0) and math.pow(val, (1 / 3)) or -math.pow(math.abs(val), (1 / 3))
-end
-local calc_q2 = function(c_0, c_1, c_2)
-	local s_0, s_1
-	if is_zero(c_0) then
-		return not is_zero(c_1) and -c_2 / c_1 or nil
-	end
-
-	local p, q, d
-
-	p = c_1 / (2 * c_0)
-	q = c_2 / c_0
-	d = p * p - q
-
-	if is_zero(d) then
-		s_0 = -p
-		return s_0
-	elseif (d < 0) then
-		return
-	else
-		local sqrt_d = math.sqrt(d)
-
-		s_0 = sqrt_d - p
-		s_1 = -sqrt_d - p
-		return s_0, s_1
-	end
-end
-local calc_q3 = function(c_0, c_1, c_2, c_3)
-	local s_0, s_1, s_2
-	if is_zero(c_0) then
-		return calc_q2(c_1, c_2, c_3)
-	end
-
-	local n, shift
-	local a, b, c
-	local square_a, p, q
-	local cube_p, d
-
-	a = c_1 / c_0
-	b = c_2 / c_0
-	c = c_3 / c_0
-
-	square_a = a * a
-	p = (1 / 3) * (-(1 / 3) * square_a + b)
-	q = 0.5 * ((2 / 27) * a * square_a - (1 / 3) * a * b + c)
-
-	cube_p = p * p * p
-	d = q * q + cube_p
-
-	if is_zero(d) then
-		if is_zero(q) then
-			s_0 = 0
-			n = 1
-		else
-			local u = cube_core(-q)
-			s_0 = 2 * u
-			s_1 = -u
-			n = 2
-		end
-	elseif (d < 0) then
-		local phi = (1 / 3) * math.acos(math.clamp(-q / math.sqrt(-cube_p), -1, 1))
-		local t = 2 * math.sqrt(-p)
-
-		s_0 = t * math.cos(phi)
-		s_1 = -t * math.cos(phi + math.pi / 3)
-		s_2 = -t * math.cos(phi - math.pi / 3)
-		n = 3
-	else
-		local sqrt_d = math.sqrt(d)
-		local u = cube_core(sqrt_d - q)
-		local v = -cube_core(sqrt_d + q)
-
-		s_0 = u + v
-		n = 1
-	end
-
-	shift = (1 / 3) * a
-
-	if (n > 0) then
-		s_0 = s_0 - shift
-	end
-	if (n > 1) then
-		s_1 = s_1 - shift
-	end
-	if (n > 2) then
-		s_2 = s_2 - shift
-	end
-
-	return s_0, s_1, s_2
-end
-function aimlib.calcq4(c_0, c_1, c_2, c_3, c_4)
-	local s_0, s_1, s_2, s_3
-	if is_zero(c_0) then
-		local core_0, core_1, core_2 = calc_q3(c_1, c_2, c_3, c_4)
-		local q3 = {}
-		if core_0 then
-			table.insert(q3, core_0)
-		end
-		if core_1 then
-			table.insert(q3, core_1)
-		end
-		if core_2 then
-			table.insert(q3, core_2)
-		end
-		return q3
-	end
-
-	local coefficients = {}
-	local z, u, v, shift
-	local a, b, c, d
-	local square_a, p, q, r
-	local n
-
-	a = c_1 / c_0
-	b = c_2 / c_0
-	c = c_3 / c_0
-	d = c_4 / c_0
-
-	square_a = a * a
-	p = -0.375 * square_a + b
-	q = 0.125 * square_a * a - 0.5 * a * b + c
-	r = -(3 / 256) * square_a * square_a + 0.0625 * square_a * b - 0.25 * a * c + d
-
-	if is_zero(r) then
-		coefficients[3] = q
-		coefficients[2] = p
-		coefficients[1] = 0
-		coefficients[0] = 1
-
-		s_0, s_1, s_2 = calc_q3(coefficients[0], coefficients[1], coefficients[2], coefficients[3])
-		n = (s_0 and 1 or 0) + (s_1 and 1 or 0) + (s_2 and 1 or 0)
-	else
-		coefficients[3] = 0.5 * r * p - 0.125 * q * q
-		coefficients[2] = -r
-		coefficients[1] = -0.5 * p
-		coefficients[0] = 1
-
-		s_0, s_1, s_2 = calc_q3(coefficients[0], coefficients[1], coefficients[2], coefficients[3])
-		z = s_0
-
-		u = z * z - r
-		v = 2 * z - p
-
-		if is_zero(u) then
-			u = 0
-		elseif (u > 0) then
-			u = math.sqrt(u)
-		else
-			return
-		end
-		if is_zero(v) then
-			v = 0
-		elseif (v > 0) then
-			v = math.sqrt(v)
-		else
-			return
-		end
-
-		coefficients[2] = z - u
-		coefficients[1] = q < 0 and -v or v
-		coefficients[0] = 1
-
-		s_0, s_1 = calc_q2(coefficients[0], coefficients[1], coefficients[2])
-		n = (s_0 and 1 or 0) + (s_1 and 1 or 0)
-
-		coefficients[2] = z + u
-		coefficients[1] = q < 0 and v or -v
-		coefficients[0] = 1
-
-		if (n == 0) then
-			local core_0, core_1 = calc_q2(coefficients[0], coefficients[1], coefficients[2])
-			n = n + (core_0 and 1 or 0) + (core_1 and 1 or 0)
-			s_0, s_1 = core_0, core_1
-		end
-		if (n == 1) then
-			local core_0, core_1 = calc_q2(coefficients[0], coefficients[1], coefficients[2])
-			n = n + (core_0 and 1 or 0) + (core_1 and 1 or 0)
-			s_1, s_2 = core_0, core_1
-		end
-		if (n == 2) then
-			local core_0, core_1 = calc_q2(coefficients[0], coefficients[1], coefficients[2])
-			n = n + (core_0 and 1 or 0) + (core_1 and 1 or 0)
-			s_2, s_3 = core_0, core_1
-		end
-	end
-
-	shift = 0.25 * a
-
-	local roots = {}
-	if (n > 3) then
-		table.insert(roots, s_3 - shift)
-	end
-	if (n > 2) then
-		table.insert(roots, s_2 - shift)
-	end
-	if (n > 1) then
-		table.insert(roots, s_1 - shift)
-	end
-	if (n > 0) then
-		table.insert(roots, s_0 - shift)
-	end
-
-	return roots
+Prediction.IsTrajectoryClear = function(Origin: Vector3, Velocity: Vector3, Gravity: number, TravelTime: number, Params: RaycastParams, Target: Instance?, Ignored: ((Instance) -> boolean)?)
+    local RayParams: RaycastParams = RaycastParams.new()
+    RayParams.FilterType = Params.FilterType
+    RayParams.FilterDescendantsInstances = Params.FilterDescendantsInstances
+    RayParams.IgnoreWater = Params.IgnoreWater
+    RayParams.CollisionGroup = Params.CollisionGroup
+    RayParams.RespectCanCollide = Params.RespectCanCollide
+    local LastPosition: Vector3 = Origin
+    for Step: number = 1, 10 do
+        local Time: number = TravelTime * (Step / 10)
+        local Position: Vector3 = Origin + Velocity * Time + Vector3.new(0, -Gravity * 0.5 * Time * Time, 0)
+        local Direction: Vector3 = Position - LastPosition
+        local Hit: RaycastResult? = Prediction.Raycast(LastPosition, Direction, RayParams)
+        local IgnoredHits: number = 0
+        while Hit do
+            IgnoredHits += 1
+            if IgnoredHits > 64 then
+                return false, Hit
+            end
+            if Target and Hit.Instance:IsDescendantOf(Target) then
+                return true
+            end
+            if not Ignored or not Ignored(Hit.Instance) then
+                return false, Hit
+            end
+            RayParams:AddToFilter(Hit.Instance)
+            Hit = Prediction.Raycast(LastPosition, Direction, RayParams)
+        end
+        LastPosition = Position
+    end
+    return true
 end
 
-aimlib.Spawntracer = function(from, to, custom)
-	local dist = (to - from).Magnitude
-	if dist < 0.01 then
-		return
-	end
+local Tracer: Part = Instance.new("Part")
+Tracer.Anchored = true
+Tracer.CanCollide = false
+Tracer.CanQuery = false
+Tracer.CanTouch = false
+Tracer.CastShadow = false
 
-	local segment = tracer:Clone()
-	segment.Color = custom.Color
-	segment.Size = vector.create(custom.Thick, custom.Thick, dist)
-	segment.CFrame = CFrame.lookAt(from, to) * CFrame.new(0, 0, -dist / 2)
-	segment.Material = custom.Material
-	segment.Transparency = custom.Opacity or 0
-
-	if custom.Fade then
-		tween_service:Create(segment, TweenInfo.new(custom.Lifetime), {
-			Transparency = 1
-		}):Play()
-	end
-	return segment
+local IsZero = function(Value: number)
+    return (Value > -Epsilon and Value < Epsilon)
 end
-aimlib.Spawnarctracer = function(from2, aim_dir, shot_spd, grav, fly_t, steps, custom)
-	steps = steps or 20
-	local step_t = fly_t / steps
-	local grav_vector = Vector3.new(0, -grav, 0)
-	local vel = aim_dir * shot_spd
-
-	local prev_pos = from2
-	local model = Instance.new('Model')
-	if custom.Material == Enum.Material.Glass then
-		Instance.new('Highlight', model).Enabled = false
-	end
-	for step = 1, steps do
-		local t2 = step * step_t
-		local next_pos = from2 + vel * t2 + 0.5 * grav_vector * t2 * t2
-		local segment = aimlib.Spawntracer(prev_pos, next_pos, custom)
-		if segment then
-			segment.Parent = model
-		end
-		prev_pos = next_pos
-	end
-
-	model.Parent = workspace.Terrain
-	task.delay(custom.Lifetime, model.Destroy, model)
+local CubeRoot = function(Value: number)
+    return (Value > 0) and math.pow(Value, (1 / 3)) or -math.pow(math.abs(Value), (1 / 3))
 end
+local SolveQuadric = function(C0: number, C1: number, C2: number)
+    local S0, S1
+    if IsZero(C0) then
+        return not IsZero(C1) and -C2 / C1 or nil
+    end
 
-local update_rhythm, update_inputs
-local valid_number = function(val)
-	return type(val) == 'number' and val == val and math.abs(val) < math.huge
+    local P, Q, D
+
+    P = C1 / (2 * C0)
+    Q = C2 / C0
+    D = P * P - Q
+
+    if IsZero(D) then
+        S0 = -P
+        return S0
+    elseif (D < 0) then
+        return
+    else
+        local SqrtD: number = math.sqrt(D)
+
+        S0 = SqrtD - P
+        S1 = -SqrtD - P
+        return S0, S1
+    end
 end
+local SolveCubic = function(C0: number, C1: number, C2: number, C3: number)
+    local S0, S1, S2
+    if IsZero(C0) then
+        return SolveQuadric(C1, C2, C3)
+    end
 
-local flat_mask = Vector3.new(1, 0, 1)
-local foe_move = setmetatable({}, {__mode = 'k'})
-local valid_vector = function(val)
-	return typeof(val) == 'Vector3'
-		and valid_number(val.X)
-		and valid_number(val.Y)
-		and valid_number(val.Z)
+    local Count, Offset
+    local A, B, C
+    local SquareA, P, Q
+    local CubeP, D
+
+    A = C1 / C0
+    B = C2 / C0
+    C = C3 / C0
+
+    SquareA = A * A
+    P = (1 / 3) * (-(1 / 3) * SquareA + B)
+    Q = 0.5 * ((2 / 27) * A * SquareA - (1 / 3) * A * B + C)
+
+    CubeP = P * P * P
+    D = Q * Q + CubeP
+
+    if IsZero(D) then
+        if IsZero(Q) then
+            S0 = 0
+            Count = 1
+        else
+            local U: number = CubeRoot(-Q)
+            S0 = 2 * U
+            S1 = -U
+            Count = 2
+        end
+    elseif (D < 0) then
+        local Phi: number = (1 / 3) * math.acos(math.clamp(-Q / math.sqrt(-CubeP), -1, 1))
+        local T: number = 2 * math.sqrt(-P)
+
+        S0 = T * math.cos(Phi)
+        S1 = -T * math.cos(Phi + math.pi / 3)
+        S2 = -T * math.cos(Phi - math.pi / 3)
+        Count = 3
+    else
+        local SqrtD: number = math.sqrt(D)
+        local U: number = CubeRoot(SqrtD - Q)
+        local V: number = -CubeRoot(SqrtD + Q)
+
+        S0 = U + V
+        Count = 1
+    end
+
+    Offset = (1 / 3) * A
+
+    if (Count > 0) then
+        S0 = S0 - Offset
+    end
+    if (Count > 1) then
+        S1 = S1 - Offset
+    end
+    if (Count > 2) then
+        S2 = S2 - Offset
+    end
+
+    return S0, S1, S2
 end
+function Prediction.solveQuartic(C0: number, C1: number, C2: number, C3: number, C4: number)
+    local S0, S1, S2, S3
+    if IsZero(C0) then
+        local Root0, Root1, Root2 = SolveCubic(C1, C2, C3, C4)
+        local Cubic: {number} = {}
+        if Root0 then
+            table.insert(Cubic, Root0)
+        end
+        if Root1 then
+            table.insert(Cubic, Root1)
+        end
+        if Root2 then
+            table.insert(Cubic, Root2)
+        end
+        return Cubic
+    end
 
-local function get_attribute(core, attribute)
-	local body = core and core.Parent
-	if body and body:IsA('Model') then
-		return body:GetAttribute(attribute)
-	end
-end
+    local Coefficients: {[number]: number} = {}
+    local Z, U, V, Offset
+    local A, B, C, D
+    local SquareA, P, Q, R
+    local Count: number
 
-local function reset_move(core, track, pos, vel, t2, spawn_t)
-	local kb_mark = track.knockbackMark
-	local kb_multiplier = track.knockbackMultiplier
-	local hop_vel = track.jumpVelocity
-	table.clear(track)
-	track.jumpVelocity = hop_vel
-	track.assembly = vel
-	track.damageTime = get_attribute(core, 'LastDamageTakenTime')
-	track.knockbackMark = kb_mark
-	track.knockbackMultiplier = kb_multiplier
-	track.position = pos
-	track.samples = {{position = pos, time = t2}}
-	track.spawnTime = spawn_t
-	track.stableVelocity = vel
-	track.time = t2
-	track.velocity = vel
-	foe_move[core] = track
-	return track
-end
+    A = C1 / C0
+    B = C2 / C0
+    C = C3 / C0
+    D = C4 / C0
 
-function aimlib.markKnockback(foe, multiplier, push)
-	if typeof(foe) ~= 'Instance' then
-		return
-	end
+    SquareA = A * A
+    P = -0.375 * SquareA + B
+    Q = 0.125 * SquareA * A - 0.5 * A * B + C
+    R = -(3 / 256) * SquareA * SquareA + 0.0625 * SquareA * B - 0.25 * A * C + D
 
-	local core = foe:IsA('BasePart') and foe or foe:IsA('Model') and foe.PrimaryPart
-	if not core then
-		return
-	end
+    if IsZero(R) then
+        Coefficients[3] = Q
+        Coefficients[2] = P
+        Coefficients[1] = 0
+        Coefficients[0] = 1
 
-	local track = foe_move[core] or {}
-	track.knockbackMark = workspace:GetServerTimeNow()
-	track.knockbackMultiplier = multiplier
-	if valid_vector(push) then
-		local flat = push * flat_mask
-		track.knockbackHint = flat.Magnitude > epsilon and flat or nil
-		track.knockbackHintTime = track.knockbackMark
-	end
-	track.expectedImpulse = nil
-	track.expectedLift = nil
-	track.expectedTime = nil
-	foe_move[core] = track
-end
+        S0, S1, S2 = SolveCubic(Coefficients[0], Coefficients[1], Coefficients[2], Coefficients[3])
+        Count = (S0 and 1 or 0) + (S1 and 1 or 0) + (S2 and 1 or 0)
+    else
+        Coefficients[3] = 0.5 * R * P - 0.125 * Q * Q
+        Coefficients[2] = -R
+        Coefficients[1] = -0.5 * P
+        Coefficients[0] = 1
 
-function aimlib.expectkb(foe, reach, push, multiplier)
-	if typeof(foe) ~= 'Instance' then
-		return
-	end
+        S0, S1, S2 = SolveCubic(Coefficients[0], Coefficients[1], Coefficients[2], Coefficients[3])
+        Z = S0
 
-	local core = foe:IsA('BasePart') and foe or foe:IsA('Model') and foe.PrimaryPart
-	if not core or not valid_number(reach) or not valid_vector(push) then
-		return
-	end
+        U = Z * Z - R
+        V = 2 * Z - P
 
-	local flat = push * flat_mask
-	if flat.Magnitude <= epsilon and math.abs(push.Y) <= epsilon then
-		return
-	end
+        if IsZero(U) then
+            U = 0
+        elseif (U > 0) then
+            U = math.sqrt(U)
+        else
+            return
+        end
+        if IsZero(V) then
+            V = 0
+        elseif (V > 0) then
+            V = math.sqrt(V)
+        else
+            return
+        end
 
-	local track = foe_move[core] or {}
-	track.expectedImpulse = flat
-	track.expectedLift = push.Y
-	track.expectedTime = reach
-	track.expectedMultiplier = multiplier
-	foe_move[core] = track
-end
+        Coefficients[2] = Z - U
+        Coefficients[1] = Q < 0 and -V or V
+        Coefficients[0] = 1
 
-local pending_rounds = {}
-local leftover_scatter, leftover_count = 0, 0
-local era_hits, era_rounds, era_rate = 0, 0, nil
-local step_dir, step_size = 1, 0.008
+        S0, S1 = SolveQuadric(Coefficients[0], Coefficients[1], Coefficients[2])
+        Count = (S0 and 1 or 0) + (S1 and 1 or 0)
 
-local function apply_era()
-	if era_rounds < 12 then
-		return
-	end
+        Coefficients[2] = Z + U
+        Coefficients[1] = Q < 0 and V or -V
+        Coefficients[0] = 1
 
-	local rate = era_hits / era_rounds
-	era_hits, era_rounds = 0, 0
-	if era_rate and rate + 0.02 < era_rate then
-		step_dir = -step_dir
-		step_size = math.max(step_size * 0.7, 0.002)
-	end
-	era_rate = rate
-	if rate >= 0.95 then
-		return
-	end
-	lag_bias = math.clamp(lag_bias + step_dir * step_size, -0.12, 0.12)
-end
+        if (Count == 0) then
+            local Root0, Root1 = SolveQuadric(Coefficients[0], Coefficients[1], Coefficients[2])
+            Count = Count + (Root0 and 1 or 0) + (Root1 and 1 or 0)
+            S0, S1 = Root0, Root1
+        end
+        if (Count == 1) then
+            local Root0, Root1 = SolveQuadric(Coefficients[0], Coefficients[1], Coefficients[2])
+            Count = Count + (Root0 and 1 or 0) + (Root1 and 1 or 0)
+            S1, S2 = Root0, Root1
+        end
+        if (Count == 2) then
+            local Root0, Root1 = SolveQuadric(Coefficients[0], Coefficients[1], Coefficients[2])
+            Count = Count + (Root0 and 1 or 0) + (Root1 and 1 or 0)
+            S2, S3 = Root0, Root1
+        end
+    end
 
-local function measure_scatter(round)
-	local core = round.root
-	if typeof(core) ~= 'Instance' or not core.Parent then
-		return
-	end
+    Offset = 0.25 * A
 
-	local track = foe_move[core]
-	if not track or track.spawnTime ~= round.spawnTime then
-		return
-	end
-	if track.knockbackUntil and track.knockbackUntil > round.fireTime then
-		return
-	end
+    local Roots: {number} = {}
+    if (Count > 3) then
+        table.insert(Roots, S3 - Offset)
+    end
+    if (Count > 2) then
+        table.insert(Roots, S2 - Offset)
+    end
+    if (Count > 1) then
+        table.insert(Roots, S1 - Offset)
+    end
+    if (Count > 0) then
+        table.insert(Roots, S0 - Offset)
+    end
 
-	local leftover = (core.Position - round.impact) * flat_mask
-	if not valid_vector(leftover) or leftover.Magnitude > 30 then
-		return
-	end
-
-	local cross = (leftover - round.direction * leftover:Dot(round.direction)).Magnitude
-	leftover_scatter = leftover_scatter + (cross - leftover_scatter) * 0.2
-	leftover_count = math.min(leftover_count + 1, 400)
-end
-
-local function resolve_rounds()
-	if #pending_rounds == 0 then
-		return
-	end
-	local now2 = workspace:GetServerTimeNow()
-
-	for i2 = #pending_rounds, 1, -1 do
-		local round = pending_rounds[i2]
-		if not round.measured and now2 >= round.dueTime then
-			round.measured = true
-			measure_scatter(round)
-		end
-		if now2 > round.dueTime + 0.35 then
-			table.remove(pending_rounds, i2)
-			era_rounds += 1
-			apply_era()
-		end
-	end
-end
-
-function aimlib.trackShot(foe_core)
-	if typeof(foe_core) ~= 'Instance' then
-		return
-	end
-
-	local track = foe_move[foe_core]
-	local answer = track and track.lastSolution
-	if not answer or not valid_number(answer.travelTime) or not valid_vector(answer.impact) then
-		return
-	end
-
-	local vel = (track.velocity or Vector3.zero) * flat_mask
-	if vel.Magnitude < 8 then
-		return
-	end
-
-	if #pending_rounds >= 24 then
-		table.remove(pending_rounds, 1)
-	end
-	table.insert(pending_rounds, {
-		direction = vel.Unit,
-		dueTime = answer.time + answer.travelTime,
-		fireTime = answer.time,
-		impact = answer.impact,
-		root = foe_core,
-		spawnTime = track.spawnTime,
-		speed = vel.Magnitude
-	})
+    return Roots
 end
 
-function aimlib.reportHit(foe_core)
-	if typeof(foe_core) ~= 'Instance' then
-		return
-	end
+Prediction.SpawnTracer = function(From: Vector3, To: Vector3, Custom)
+    local Distance: number = (To - From).Magnitude
+    if Distance < 0.01 then
+        return
+    end
 
-	local now2 = workspace:GetServerTimeNow()
-	for i2 = #pending_rounds, 1, -1 do
-		local round = pending_rounds[i2]
-		if round.root == foe_core and now2 >= round.dueTime - 0.35 and now2 <= round.dueTime + 0.35 then
-			if not round.measured then
-				round.measured = true
-				measure_scatter(round)
-			end
-			table.remove(pending_rounds, i2)
-			era_hits += 1
-			era_rounds += 1
-			apply_era()
-			return
-		end
-	end
+    local Segment: Part = Tracer:Clone()
+    Segment.Color = Custom.Color
+    Segment.Size = vector.create(Custom.Thick, Custom.Thick, Distance)
+    Segment.CFrame = CFrame.lookAt(From, To) * CFrame.new(0, 0, -Distance / 2)
+    Segment.Material = Custom.Material
+    Segment.Transparency = Custom.Opacity or 0
+
+    if Custom.Fade then
+        TweenService:Create(Segment, TweenInfo.new(Custom.Lifetime), {
+            Transparency = 1
+        }):Play()
+    end
+    return Segment
+end
+Prediction.SpawnArcTracer = function(Origin: Vector3, AimDirection: Vector3, ProjectileSpeed: number, Gravity: number, TravelTime: number, Steps: number?, Custom)
+    Steps = Steps or 20
+    local StepTime: number = TravelTime / Steps
+    local GravityVector: Vector3 = Vector3.new(0, -Gravity, 0)
+    local Velocity: Vector3 = AimDirection * ProjectileSpeed
+
+    local PreviousPosition: Vector3 = Origin
+    local Model: Model = Instance.new("Model")
+    if Custom.Material == Enum.Material.Glass then
+        Instance.new("Highlight", Model).Enabled = false
+    end
+    for Step: number = 1, Steps do
+        local Time: number = Step * StepTime
+        local NextPosition: Vector3 = Origin + Velocity * Time + 0.5 * GravityVector * Time * Time
+        local Segment: Part? = Prediction.SpawnTracer(PreviousPosition, NextPosition, Custom)
+        if Segment then
+            Segment.Parent = Model
+        end
+        PreviousPosition = NextPosition
+    end
+
+    Model.Parent = workspace.Terrain
+    task.delay(Custom.Lifetime, Model.Destroy, Model)
 end
 
-function aimlib.getleftoverscatter()
-	return leftover_scatter, leftover_count
+local UpdatePattern, UpdateInputs
+local ValidNumber = function(Value)
+    return type(Value) == "number" and Value == Value and math.abs(Value) < math.huge
 end
 
-function aimlib.getlagbias()
-	return lag_bias, era_rate
+local HorizontalMask: Vector3 = Vector3.new(1, 0, 1)
+local TargetMotion = setmetatable({}, {__mode = "k"})
+local ValidVector = function(Value)
+    return typeof(Value) == "Vector3"
+        and ValidNumber(Value.X)
+        and ValidNumber(Value.Y)
+        and ValidNumber(Value.Z)
 end
 
-local world_filter
-local learned_cast = RaycastParams.new()
-learned_cast.FilterType = Enum.RaycastFilterType.Include
-local exclude_cast = RaycastParams.new()
-exclude_cast.FilterType = Enum.RaycastFilterType.Exclude
-exclude_cast.IgnoreWater = true
-exclude_cast.RespectCanCollide = true
-local exclude_arr, exclude_t = {}, 0
-
-local cast_ground = function(pos, cast)
-	return aimlib.Raycast(pos, Vector3.new(0, workspace.FallenPartsDestroyHeight - pos.Y, 0), cast)
+local function GetAttribute(Root: Instance?, Attribute: string)
+    local Character: Instance? = Root and Root.Parent
+    if Character and Character:IsA("Model") then
+        return Character:GetAttribute(Attribute)
+    end
 end
 
-local function refresh_exclude_arr(core)
-	local t2 = os.clock()
-	if t2 - exclude_t > 1 then
-		exclude_t = t2
-		table.clear(exclude_arr)
-		for _, plr in players:GetPlayers() do
-			if plr.Character then
-				table.insert(exclude_arr, plr.Character)
-			end
-		end
-	end
-
-	local body = core and core.Parent
-	if body and not table.find(exclude_arr, body) then
-		table.insert(exclude_arr, body)
-	end
-	return exclude_arr
+local function ResetMotion(Root: BasePart, State, Position: Vector3, Velocity: Vector3, Time: number, SpawnTime)
+    local KnockbackMark = State.knockbackMark
+    local KnockbackMultiplier = State.knockbackMultiplier
+    local JumpVelocity = State.jumpVelocity
+    table.clear(State)
+    State.jumpVelocity = JumpVelocity
+    State.assembly = Velocity
+    State.damageTime = GetAttribute(Root, "LastDamageTakenTime")
+    State.knockbackMark = KnockbackMark
+    State.knockbackMultiplier = KnockbackMultiplier
+    State.position = Position
+    State.samples = {{position = Position, time = Time}}
+    State.spawnTime = SpawnTime
+    State.stableVelocity = Velocity
+    State.time = Time
+    State.velocity = Velocity
+    TargetMotion[Root] = State
+    return State
 end
 
-local trace_one = function(pos, cast, core)
-	local body = core and core.Parent
-	if cast then
-		local res = cast_ground(pos, cast)
-		if res and not (body and res.Instance:IsDescendantOf(body)) then
-			if cast.FilterType == Enum.RaycastFilterType.Include then
-				world_filter = cast.FilterDescendantsInstances
-			end
-			return res.Position.Y
-		end
-	end
+function Prediction.markKnockback(Target, Multiplier, Impulse)
+    if typeof(Target) ~= "Instance" then
+        return
+    end
 
-	if world_filter and #world_filter > 0 then
-		learned_cast.FilterDescendantsInstances = world_filter
-		local res = cast_ground(pos, learned_cast)
-		if res then
-			return res.Position.Y
-		end
-	end
+    local Root = Target:IsA("BasePart") and Target or Target:IsA("Model") and Target.PrimaryPart
+    if not Root then
+        return
+    end
 
-	exclude_cast.FilterDescendantsInstances = refresh_exclude_arr(core)
-	local res = cast_ground(pos, exclude_cast)
-	return res and res.Position.Y or nil
+    local State = TargetMotion[Root] or {}
+    State.knockbackMark = workspace:GetServerTimeNow()
+    State.knockbackMultiplier = Multiplier
+    if ValidVector(Impulse) then
+        local Horizontal: Vector3 = Impulse * HorizontalMask
+        State.knockbackHint = Horizontal.Magnitude > Epsilon and Horizontal or nil
+        State.knockbackHintTime = State.knockbackMark
+    end
+    State.expectedImpulse = nil
+    State.expectedLift = nil
+    State.expectedTime = nil
+    TargetMotion[Root] = State
 end
 
-local foot_offsets = {Vector3.new(1, 0, 0), Vector3.new(-1, 0, 0), Vector3.new(0, 0, 1), Vector3.new(0, 0, -1)}
-local trace_ground = function(pos, cast, core)
-	local found = trace_one(pos, cast, core)
-	if found then
-		return found
-	end
-	for _, off in foot_offsets do
-		local edge = trace_one(pos + off, cast, core)
-		if edge and (not found or edge > found) then
-			found = edge
-		end
-	end
-	return found
+function Prediction.expectKnockback(Target, Arrival, Impulse, Multiplier)
+    if typeof(Target) ~= "Instance" then
+        return
+    end
+
+    local Root = Target:IsA("BasePart") and Target or Target:IsA("Model") and Target.PrimaryPart
+    if not Root or not ValidNumber(Arrival) or not ValidVector(Impulse) then
+        return
+    end
+
+    local Horizontal: Vector3 = Impulse * HorizontalMask
+    if Horizontal.Magnitude <= Epsilon and math.abs(Impulse.Y) <= Epsilon then
+        return
+    end
+
+    local State = TargetMotion[Root] or {}
+    State.expectedImpulse = Horizontal
+    State.expectedLift = Impulse.Y
+    State.expectedTime = Arrival
+    State.expectedMultiplier = Multiplier
+    TargetMotion[Root] = State
 end
 
-local get_foe_move = function(core, pos, vel, inair, plr_grav)
-	if not core or not valid_vector(pos) or not valid_vector(vel) then
-		return {
-			acceleration = Vector3.zero,
-			position = pos,
-			velocity = vel
-		}
-	end
+local PendingShots = {}
+local ResidualSpread, ResidualSamples = 0, 0
+local EpochHits, EpochShots, EpochRate = 0, 0, nil
+local StepDirection, StepSize = 1, 0.008
 
-	local t2 = workspace:GetServerTimeNow()
-	local spawn_t = get_attribute(core, 'SpawnTime')
-	local track = foe_move[core] or {}
-	if track.time and t2 - track.time < 1 / 240 then
-		local kb = track.knockbackUntil and t2 < track.knockbackUntil
-		return {
-			acceleration = track.acceleration or Vector3.zero,
-			decay = track.knockbackDecay,
-			flying = track.flying,
-			invalid = track.pendingPosition ~= nil,
-			impulse = kb and track.knockbackImpulse,
-			knockback = kb,
-			knockbackBase = kb and track.knockbackBase,
-			expectedImpulse = track.expectedImpulse,
-			expectedLift = track.expectedLift,
-			expectedTime = track.expectedTime,
-			missRate = track.missRate,
-			position = track.position,
-			state = track,
-			stale = track.updateTime and math.clamp(t2 - track.updateTime, 0, 0.2) or nil,
-			strafeElapsed = track.strafeReversal and t2 - track.strafeReversal or nil,
-			strafeHalf = track.strafeHalf,
-			strafeSeen = track.strafeSeen,
-			strafeSpeed = track.strafeSpeed,
-			strafeDirection = track.strafeDirection,
-			turnRate = track.turnRate,
-			turnSeen = track.turnSeen,
-			velocity = track.velocity
-		}
-	end
-	if not track.time or t2 - track.time > 0.75 or track.spawnTime ~= spawn_t then
-		track = reset_move(core, track, pos, vel, t2, spawn_t)
-		return {
-			acceleration = Vector3.zero,
-			position = pos,
-			state = track,
-			velocity = vel
-		}
-	end
+local function ApplyEpoch()
+    if EpochShots < 12 then
+        return
+    end
 
-	local delta = t2 - track.time
-	if delta <= epsilon then
-		return {
-			acceleration = Vector3.zero,
-			flying = track.flying,
-			position = track.position,
-			state = track,
-			velocity = track.velocity
-		}
-	end
-	local displacement = pos - track.position
-	local instant_vel = displacement / delta
-	local assembly_agreement = vel.Magnitude > 5
-		and instant_vel.Magnitude > 5
-		and vel.Unit:Dot(instant_vel.Unit) > 0.75
-		and math.abs(vel.Magnitude - instant_vel.Magnitude) < math.max(40, vel.Magnitude * 0.75)
-	if track.pendingPosition then
-		if (pos - track.position).Magnitude < 2 then
-			track.pendingPosition = nil
-			track.pendingTime = nil
-		elseif (pos - track.pendingPosition).Magnitude < 2 then
-			track = reset_move(core, track, pos, vel, t2, spawn_t)
-			return {
-				acceleration = Vector3.zero,
-				changed = true,
-				position = pos,
-				state = track,
-				velocity = vel
-			}
-		else
-			track.pendingPosition = nil
-			track.pendingTime = nil
-		end
-	end
-
-	local displacement_limit = math.max(12, (math.max(track.velocity.Magnitude, vel.Magnitude) + 30) * delta * 1.5)
-	if (displacement.Magnitude > displacement_limit or instant_vel.Magnitude > 260) and not assembly_agreement then
-		track.pendingPosition = pos
-		track.pendingTime = t2
-		track.time = t2
-		return {
-			acceleration = Vector3.zero,
-			flying = track.flying,
-			invalid = true,
-			position = track.position,
-			state = track,
-			velocity = track.velocity
-		}
-	end
-
-	local count = track.samples
-	table.insert(count, {position = pos, time = t2})
-	local rise_log = track.riseLog
-	if not rise_log then
-		rise_log = {}
-		track.riseLog = rise_log
-	end
-	table.insert(rise_log, {pos.Y, t2})
-	while #rise_log > 2 and t2 - rise_log[1][2] > 0.5 do
-		table.remove(rise_log, 1)
-	end
-	while #count > 6 or (#count > 2 and t2 - count[1].time > 0.14) do
-		table.remove(count, 1)
-	end
-
-	local read_vel
-	local oldest = count[1]
-	if oldest and t2 - oldest.time > 0.02 then
-		read_vel = (pos - oldest.position) / (t2 - oldest.time)
-		if not valid_vector(read_vel) or read_vel.Magnitude > 260 then
-			read_vel = nil
-		end
-	end
-
-	local recent_vel
-	local prev_one = count[#count - 1]
-	if prev_one and t2 - prev_one.time > epsilon then
-		recent_vel = (pos - prev_one.position) / (t2 - prev_one.time)
-		if not valid_vector(recent_vel) or recent_vel.Magnitude > 260 then
-			recent_vel = nil
-		end
-	end
-
-	local damage_t = get_attribute(core, 'LastDamageTakenTime')
-	local damage_changed = valid_number(damage_t) and damage_t > 0 and damage_t ~= track.damageTime
-	local marked = t2 - (track.knockbackMark or -math.huge) < 0.25
-	local vel_change = vel - track.assembly
-	local read_agreement = read_vel
-		and read_vel.Magnitude > 5
-		and vel.Magnitude > 5
-		and read_vel.Unit:Dot(vel.Unit) > 0.7
-		and (read_vel - vel).Magnitude < math.max(35, vel.Magnitude * 0.6)
-	local vel_invalid = (vel_change.Magnitude > math.max(70, track.velocity.Magnitude * 2 + 35) or vel.Magnitude > 260)
-		and not marked
-		and not damage_changed
-		and not read_agreement
-	if vel_invalid then
-		local candidate = track.velocityCandidate
-		if candidate and t2 - track.velocityCandidateTime < 0.12 and (candidate - vel).Magnitude < math.max(12, vel.Magnitude * 0.2) then
-			track.velocityCandidate = nil
-			track.velocityCandidateTime = nil
-		else
-			track.velocityCandidate = vel
-			track.velocityCandidateTime = t2
-			vel = track.assembly
-		end
-	else
-		track.velocityCandidate = nil
-		track.velocityCandidateTime = nil
-	end
-
-	local assembly_flat = vel * flat_mask
-	local read_flat = read_vel and read_vel * flat_mask
-	local flat_vel = assembly_flat
-	local read_accepted
-	if read_flat then
-		local difference = (read_flat - assembly_flat).Magnitude
-		if difference < math.max(6, assembly_flat.Magnitude * 0.35) then
-			flat_vel = assembly_flat:Lerp(read_flat, 0.15)
-			read_accepted = true
-		elseif assembly_flat.Magnitude < 2 and read_flat.Magnitude > 2 then
-			local candidate = track.measuredCandidate
-			local consistent = candidate
-				and t2 - track.measuredCandidateTime < 0.15
-				and candidate.Magnitude > epsilon
-				and read_flat.Magnitude > epsilon
-				and candidate.Unit:Dot(read_flat.Unit) > 0.8
-				and math.abs(candidate.Magnitude - read_flat.Magnitude) < math.max(12, read_flat.Magnitude * 0.35)
-			if read_flat.Magnitude < 45 or consistent then
-				flat_vel = read_flat
-				read_accepted = true
-				track.measuredCandidate = nil
-				track.measuredCandidateTime = nil
-			else
-				track.measuredCandidate = read_flat
-				track.measuredCandidateTime = t2
-				flat_vel = track.velocity * flat_mask
-			end
-		else
-			track.measuredCandidate = nil
-			track.measuredCandidateTime = nil
-		end
-	end
-
-	local vert_vel = vel.Y
-	if read_accepted and read_vel then
-		if math.abs(vert_vel - read_vel.Y) < 8 then
-			vert_vel = vert_vel + (read_vel.Y - vert_vel) * 0.15
-		elseif recent_vel and math.abs(vert_vel) < 1 and (track.flying or math.abs(recent_vel.Y) < 45) then
-			vert_vel = recent_vel.Y
-		end
-	end
-	if not inair and math.abs(vert_vel) < 2 then
-		vert_vel = 0
-	end
-
-	local combined_vel = Vector3.new(flat_vel.X, vert_vel, flat_vel.Z)
-	local prev_vel = track.velocity
-	local difference = (combined_vel - prev_vel).Magnitude
-	local prev_flat = prev_vel * flat_mask
-	local dir_changed = flat_vel.Magnitude > 2
-		and prev_flat.Magnitude > 2
-		and flat_vel.Unit:Dot(prev_flat.Unit) < 0.65
-	local shift2 = difference / math.max(prev_vel.Magnitude * 0.35, 7)
-	local changed = shift2 >= 1 or dir_changed
-	local now_vel
-	if changed then
-		now_vel = combined_vel
-	else
-		local alpha = math.clamp(delta * 20, 0.2, 1)
-		now_vel = prev_vel:Lerp(combined_vel, alpha + (1 - alpha) * shift2 * shift2)
-	end
-
-	local hum = core.Parent and core.Parent:FindFirstChildWhichIsA('Humanoid')
-	local hum_track = hum and hum:GetState()
-	track.leaping = hum_track == Enum.HumanoidStateType.Jumping or hum_track == Enum.HumanoidStateType.Freefall
-	local push_change = (now_vel - prev_vel) * flat_mask
-	local kb_started = (marked or damage_changed)
-		and (push_change.Magnitude > 1.5 or math.abs(now_vel.Y - prev_vel.Y) > 1.5)
-	if not kb_started and hum and hum.PlatformStand then
-		kb_started = push_change.Magnitude > 5 or math.abs(now_vel.Y - prev_vel.Y) > 5
-	end
-
-	if track.expectedTime then
-		if kb_started or t2 > track.expectedTime + 0.35 then
-			track.expectedImpulse, track.expectedTime, track.expectedMultiplier, track.expectedLift = nil, nil, nil, nil
-		elseif t2 >= track.expectedTime then
-			track.knockbackHint = track.expectedImpulse
-			track.knockbackHintTime = t2
-			track.knockbackMark = t2
-			track.knockbackMultiplier = track.expectedMultiplier
-			track.expectedImpulse, track.expectedTime, track.expectedMultiplier, track.expectedLift = nil, nil, nil, nil
-		end
-	end
-
-	local hint = track.knockbackHint
-	if hint and t2 - (track.knockbackHintTime or -math.huge) > 0.25 then
-		hint, track.knockbackHint, track.knockbackHintTime = nil, nil, nil
-	end
-	if hint and not kb_started and not track.knockbackUntil then
-		kb_started = true
-	end
-	if kb_started then
-		track.knockbackBase = track.stableVelocity * flat_mask
-		track.knockbackDecay = inair and 1.8 or 3.5
-		track.knockbackSeed = hint
-		track.knockbackStart = t2
-		track.knockbackUntil = t2 + 0.6
-	end
-
-	local kb = track.knockbackUntil and t2 < track.knockbackUntil
-	local kb_push
-	if kb then
-		kb_push = now_vel * flat_mask - track.knockbackBase
-		local seed = track.knockbackSeed
-		if seed and t2 - track.knockbackStart < 0.12 and seed.Magnitude > kb_push.Magnitude then
-			kb_push = seed
-		end
-		local prev_push = track.knockbackImpulse
-		if prev_push
-			and prev_push.Magnitude > 4
-			and kb_push.Magnitude > 4
-			and prev_push.Unit:Dot(kb_push.Unit) < 0.35
-		then
-			track.knockbackUntil = nil
-			kb = false
-		end
-		if prev_push
-			and kb
-			and prev_push.Magnitude > 3
-			and kb_push.Magnitude > 3
-			and prev_push.Unit:Dot(kb_push.Unit) > 0.8
-			and kb_push.Magnitude < prev_push.Magnitude
-		then
-			local decay = -math.log(kb_push.Magnitude / prev_push.Magnitude) / delta
-			if valid_number(decay) and decay > 0 then
-				track.knockbackDecay = track.knockbackDecay + (math.clamp(decay, 0.75, 8) - track.knockbackDecay) * 0.35
-			end
-		end
-		if kb_push.Magnitude < 3 and t2 - track.knockbackStart > 0.1 then
-			track.knockbackSeed = nil
-			track.knockbackUntil = nil
-			kb = false
-		else
-			track.knockbackImpulse = kb_push
-		end
-	end
-
-	if inair then
-		local vert_change = (now_vel.Y - prev_vel.Y) / delta
-		if valid_number(vert_change) then
-			track.verticalAcceleration = track.verticalAcceleration
-				and track.verticalAcceleration + (vert_change - track.verticalAcceleration) * 0.25
-				or vert_change
-		end
-		track.airTime = (track.airTime or 0) + delta
-		if track.airTime > 0.6 and track.verticalAcceleration and valid_number(plr_grav) and plr_grav > 0 then
-			if track.verticalAcceleration > -plr_grav * 0.4 then
-				local ground_y = trace_ground(pos, nil, core)
-				track.flying = ground_y and pos.Y - ground_y > 12 or false
-			else
-				track.flying = false
-			end
-		end
-	else
-		track.airTime = nil
-		track.verticalAcceleration = nil
-		track.flying = nil
-	end
-
-	local takeoff_base = track.position.Y
-	local missed_landing
-	if inair and track.airborne and prev_vel.Y <= 0 and now_vel.Y > 8 and not kb then
-		local ground_y = trace_ground(pos, nil, core)
-		local tall = hum and hum.HipHeight + core.Size.Y * 0.5 or 3
-		if ground_y and pos.Y - ground_y <= tall + 3 then
-			missed_landing = true
-			takeoff_base = ground_y + tall
-		end
-	end
-	if inair and (not track.airborne or missed_landing) and now_vel.Y > 5 and not kb then
-		local takeoff = now_vel.Y
-		local reference = track.jumpVelocity or takeoff
-		if takeoff < reference * 1.5 and takeoff > reference * 0.5 then
-			track.jumpVelocity = track.jumpVelocity and (track.jumpVelocity + (takeoff - track.jumpVelocity) * 0.35) or takeoff
-			if track.jumpStart then
-				local period = t2 - track.jumpStart
-				local rise = track.jumpBase and takeoff_base - track.jumpBase
-				if period > 0.15 and period < 1.5 then
-					if track.jumpPeriod then
-						local drift = math.abs(period - track.jumpPeriod) / track.jumpPeriod
-						track.jumpDrift = track.jumpDrift and (track.jumpDrift + (drift - track.jumpDrift) * 0.35) or drift
-					end
-					track.jumpPeriod = track.jumpPeriod and (track.jumpPeriod + (period - track.jumpPeriod) * 0.35) or period
-					track.jumpSeen = math.min((track.jumpSeen or 0) + 1, 6)
-				else
-					track.jumpSeen, track.jumpPeriod = nil, nil
-				end
-				if period > 0.15 and period < 1.5 and rise and rise > 1 and rise < 8 then
-					track.climbStep = track.climbStep and (track.climbStep + (rise - track.climbStep) * 0.35) or rise
-					track.climbSeen = math.min((track.climbSeen or 0) + 1, 6)
-				else
-					track.climbStep, track.climbSeen = nil, nil
-				end
-			end
-			track.jumpStart = t2
-			track.jumpBase = takeoff_base
-		elseif not track.jumpVelocity then
-			track.jumpVelocity = takeoff
-			track.jumpStart = t2
-			track.jumpBase = takeoff_base
-		end
-	end
-	track.airborne = inair
-	if track.jumpPeriod and t2 - (track.jumpStart or 0) > track.jumpPeriod + math.max(0.1, track.jumpPeriod * (track.jumpDrift or 0) * 2) then
-		track.jumpPeriod, track.jumpSeen, track.climbStep, track.climbSeen = nil, nil, nil, nil
-	end
-
-	local zig_flat = now_vel * flat_mask
-	if zig_flat.Magnitude > 4 and not kb then
-		track.strafeSlow = nil
-		track.strafeSpeed = track.strafeSpeed and (track.strafeSpeed + (zig_flat.Magnitude - track.strafeSpeed) * 0.2) or zig_flat.Magnitude
-		local unit = zig_flat.Unit
-		local prev = track.strafeDirection
-		if prev and math.abs(unit:Dot(prev)) < 0.65 then
-			track.strafeHalf, track.strafeReversal, track.strafeSeen = nil, nil, nil
-			track.strafeDirection = unit
-		elseif prev and unit:Dot(prev) < -0.5 then
-			local last_flip = track.strafeReversal
-			if last_flip then
-				local mid = t2 - last_flip
-				if mid > 0.08 and mid < 1.2 then
-					track.strafeHalf = track.strafeHalf and (track.strafeHalf + (mid - track.strafeHalf) * 0.35) or mid
-					track.strafeSeen = math.min((track.strafeSeen or 0) + 1, 6)
-				end
-			end
-			track.strafeDirection = unit
-			track.strafeReversal = t2
-		elseif not prev or unit:Dot(prev) > 0.5 then
-			track.strafeDirection = unit
-		end
-	elseif zig_flat.Magnitude < 1 then
-		track.strafeSlow = track.strafeSlow or t2
-		if t2 - track.strafeSlow > 0.2 then
-			track.strafeDirection, track.strafeHalf, track.strafeSeen, track.strafeSpeed = nil, nil, nil, nil
-		end
-	end
-	if track.strafeReversal and t2 - track.strafeReversal > (track.strafeHalf and track.strafeHalf * 1.5 or 2.5) then
-		track.strafeHalf, track.strafeReversal, track.strafeSeen, track.strafeSpeed = nil, nil, nil, nil
-	end
-
-	local prev_turn = track.turnUnit
-	if zig_flat.Magnitude > 5 and not kb then
-		local unit = zig_flat.Unit
-		if prev_turn and delta > epsilon then
-			local cross = prev_turn.X * unit.Z - prev_turn.Z * unit.X
-			local angle = math.atan2(cross, math.clamp(prev_turn:Dot(unit), -1, 1))
-			if math.abs(angle) < 1.4 then
-				local rate = angle / delta
-				local settled = track.turnRate
-				if settled and settled * rate > 0 and math.abs(rate) > 0.25 then
-					track.turnSeen = math.min((track.turnSeen or 0) + 1, 12)
-				elseif math.abs(rate) < 0.25 then
-					track.turnSeen = math.max((track.turnSeen or 0) - 1, 0)
-				else
-					track.turnSeen = 0
-				end
-				track.turnRate = settled and settled + (rate - settled) * 0.3 or rate
-			else
-				track.turnRate, track.turnSeen = nil, 0
-			end
-		end
-		track.turnUnit = unit
-	else
-		track.turnRate, track.turnSeen, track.turnUnit = nil, 0, nil
-	end
-	if track.strafeReversal and t2 - track.strafeReversal < delta * 1.5 then
-		track.turnRate, track.turnSeen = nil, 0
-	end
-
-	if zig_flat.Magnitude > 4 then
-		if displacement.Magnitude > epsilon then
-			track.updateTime = t2
-		end
-	else
-		track.updateTime = nil
-	end
-
-	local pending = track.pending
-	if pending then
-		while pending[1] and pending[1].arrival <= t2 do
-			local entry = table.remove(pending, 1)
-			local seen = track.position:Lerp(pos, math.clamp((entry.arrival - track.time) / delta, 0, 1))
-			local miss = ((seen - entry.position) * flat_mask).Magnitude / entry.horizon
-			if entry.candidates then
-				track.scores = track.scores or {}
-				local scores = track.scores[entry.bucket] or {count = 0}
-				for i2, v2 in entry.candidates do
-					local difference = (seen - v2) * flat_mask
-					local loss = math.min(difference:Dot(difference) / 9, 4)
-					scores[i2] = scores[i2] and scores[i2] + (loss - scores[i2]) * 0.2 or loss
-				end
-				scores.count += 1
-				track.scores[entry.bucket] = scores
-			end
-			if track.missRate then
-				miss = math.min(miss, track.missRate * 1.5)
-			end
-			track.missRate = track.missRate and (track.missRate + (miss - track.missRate) * 0.3) or miss
-		end
-	end
-
-	local accel = Vector3.zero
-	if not kb and flat_vel.Magnitude > 1 then
-		local change = (now_vel - prev_vel) * flat_mask / delta
-		local parallel = change:Dot(flat_vel.Unit)
-		local perpendicular = (change - flat_vel.Unit * parallel).Magnitude
-		if parallel < -8 and perpendicular < math.abs(parallel) * 0.6 then
-			accel = flat_vel.Unit * math.max(parallel, -400)
-		end
-	end
-
-	if not kb then
-		track.stableVelocity = now_vel
-		track.knockbackImpulse = nil
-	end
-	track.assembly = vel
-	track.acceleration = accel
-	track.damageTime = damage_t
-	track.position = pos
-	track.time = t2
-	track.velocity = now_vel
-	update_rhythm(track, pos, t2, kb)
-	update_inputs(track, hum, t2, now_vel * flat_mask, kb)
-	return {
-		acceleration = accel,
-		changed = changed or kb_started,
-		decay = track.knockbackDecay,
-		flying = track.flying,
-		impulse = kb and kb_push,
-		knockback = kb,
-		knockbackBase = kb and track.knockbackBase,
-		expectedImpulse = track.expectedImpulse,
-		expectedLift = track.expectedLift,
-		expectedTime = track.expectedTime,
-		missRate = track.missRate,
-		position = pos,
-		state = track,
-		stale = track.updateTime and math.clamp(t2 - track.updateTime, 0, 0.2) or nil,
-		strafeElapsed = track.strafeReversal and t2 - track.strafeReversal or nil,
-		strafeHalf = track.strafeHalf,
-		strafeSeen = track.strafeSeen,
-		strafeSpeed = track.strafeSpeed,
-		strafeDirection = track.strafeDirection,
-		turnRate = track.turnRate,
-		turnSeen = track.turnSeen,
-		velocity = now_vel
-	}
+    local Rate: number = EpochHits / EpochShots
+    EpochHits, EpochShots = 0, 0
+    if EpochRate and Rate + 0.02 < EpochRate then
+        StepDirection = -StepDirection
+        StepSize = math.max(StepSize * 0.7, 0.002)
+    end
+    EpochRate = Rate
+    if Rate >= 0.95 then
+        return
+    end
+    LatencyBias = math.clamp(LatencyBias + StepDirection * StepSize, -0.12, 0.12)
 end
 
-local rank_spd, rank_grav, rank_step = 240, 35, 0.1
+local function MeasureSpread(Shot)
+    local Root = Shot.root
+    if typeof(Root) ~= "Instance" or not Root.Parent then
+        return
+    end
 
-function aimlib.Observe(core, pos, vel, inair, plr_grav, from2, plr_tall, plr_hop)
-	if typeof(core) ~= 'Instance' then
-		return
-	end
+    local State = TargetMotion[Root]
+    if not State or State.spawnTime ~= Shot.spawnTime then
+        return
+    end
+    if State.knockbackUntil and State.knockbackUntil > Shot.fireTime then
+        return
+    end
 
-	local move = get_foe_move(core, pos, vel, inair, plr_grav)
-	local track = move.state
-	if not track or not valid_vector(from2) then
-		return
-	end
+    local Residual: Vector3 = (Root.Position - Shot.impact) * HorizontalMask
+    if not ValidVector(Residual) or Residual.Magnitude > 30 then
+        return
+    end
 
-	local now2 = workspace:GetServerTimeNow()
-	if now2 - (track.gradeTime or -math.huge) < rank_step then
-		return
-	end
-
-	aimlib.SolveTrajectory(from2, rank_spd, rank_grav, pos, vel, plr_grav, plr_tall, plr_hop, nil, inair, pos, core, nil, true)
+    local Cross: number = (Residual - Shot.direction * Residual:Dot(Shot.direction)).Magnitude
+    ResidualSpread = ResidualSpread + (Cross - ResidualSpread) * 0.2
+    ResidualSamples = math.min(ResidualSamples + 1, 400)
 end
 
-local rhythm_step = 1 / 30
-local rhythm_velocities = {}
+local function ResolveShots()
+    if #PendingShots == 0 then
+        return
+    end
+    local Now: number = workspace:GetServerTimeNow()
 
-update_rhythm = function(track, pos, t2, kb)
-	if kb then
-		track.pattern = nil
-		return
-	end
-
-	local rhythm = track.pattern
-	if not rhythm or t2 - rhythm.observed > 0.25 then
-		track.pattern = {samples = {pos * flat_mask}, time = t2, observed = t2, position = pos}
-		return
-	end
-
-	local count = rhythm.samples
-	local since = t2 - rhythm.observed
-	while t2 - rhythm.time >= rhythm_step do
-		rhythm.time += rhythm_step
-		local alpha = math.clamp((rhythm.time - rhythm.observed) / math.max(since, epsilon), 0, 1)
-		table.insert(count, rhythm.position:Lerp(pos, alpha) * flat_mask)
-		if #count > 128 then
-			table.remove(count, 1)
-		end
-	end
-	rhythm.observed, rhythm.position = t2, pos
-	if t2 - (rhythm.checked or 0) < 0.1 then
-		return
-	end
-	rhythm.checked = t2
-
-	local n = #count
-	for i2 = 3, n do
-		rhythm_velocities[i2] = (count[i2] - count[i2 - 2]) / (rhythm_step * 2)
-	end
-
-	local best, best_error, best_variance
-	for period = 9, math.min(66, math.floor((n - 3) / 2)) do
-		local span = math.min(period, 30)
-		local error, energy, average = 0, 0, Vector3.zero
-		for i2 = n - span + 1, n do
-			local now = rhythm_velocities[i2]
-			local prev = rhythm_velocities[i2 - period]
-			local difference = now - prev
-			error += difference:Dot(difference)
-			energy += now:Dot(now)
-			average += now
-		end
-		average /= span
-		local variance = energy / span - average:Dot(average)
-		error /= span
-		if variance > 16 and error < variance * 0.12 and (not best_error or error < best_error * 0.85) then
-			best, best_error, best_variance = period, error, variance
-		end
-	end
-
-	if best then
-		local now = (count[n] - count[n - 3]) / (rhythm_step * 3)
-		local prev = (count[n - best] - count[n - best - 3]) / (rhythm_step * 3)
-		local difference = now - prev
-		if difference:Dot(difference) < math.max(9, best_variance * 0.2) then
-			rhythm.seen = rhythm.period and math.abs(rhythm.period - best) <= 2 and (rhythm.seen or 0) + 1 or 1
-			rhythm.period = best
-			rhythm.error = best_error / best_variance
-			return
-		end
-	end
-	rhythm.period, rhythm.seen = nil, nil
+    for i: number = #PendingShots, 1, -1 do
+        local Shot = PendingShots[i]
+        if not Shot.measured and Now >= Shot.dueTime then
+            Shot.measured = true
+            MeasureSpread(Shot)
+        end
+        if Now > Shot.dueTime + 0.35 then
+            table.remove(PendingShots, i)
+            EpochShots += 1
+            ApplyEpoch()
+        end
+    end
 end
 
-local function rhythm_displacement(rhythm, since)
-	local count = rhythm.samples
-	local n, period = #count, rhythm.period
-	local phase = since / rhythm_step
-	local cycles = math.floor(phase / period)
-	phase -= cycles * period
-	local i = math.floor(phase)
-	local pos = count[n - period + i]:Lerp(count[n - period + i + 1], phase - i)
-	local drift = count[n] - count[n - period]
-	return pos - count[n - period] + drift * cycles
+function Prediction.trackShot(TargetRoot)
+    if typeof(TargetRoot) ~= "Instance" then
+        return
+    end
+
+    local State = TargetMotion[TargetRoot]
+    local Solution = State and State.lastSolution
+    if not Solution or not ValidNumber(Solution.travelTime) or not ValidVector(Solution.impact) then
+        return
+    end
+
+    local Velocity: Vector3 = (State.velocity or Vector3.zero) * HorizontalMask
+    if Velocity.Magnitude < 8 then
+        return
+    end
+
+    if #PendingShots >= 24 then
+        table.remove(PendingShots, 1)
+    end
+    table.insert(PendingShots, {
+        direction = Velocity.Unit,
+        dueTime = Solution.time + Solution.travelTime,
+        fireTime = Solution.time,
+        impact = Solution.impact,
+        root = TargetRoot,
+        spawnTime = State.spawnTime,
+        speed = Velocity.Magnitude
+    })
 end
 
-local key_wait = 0.18
-local key_wait_seen = 0
-local key_history = 1
-local key_fresh = 0.25
+function Prediction.reportHit(TargetRoot)
+    if typeof(TargetRoot) ~= "Instance" then
+        return
+    end
 
-update_inputs = function(track, hum, t2, vel, kb)
-	local move2 = hum and hum.MoveDirection
-	if not valid_vector(move2) then
-		track.inputs = nil
-		return
-	end
-
-	move2 = move2 * flat_mask
-	local inputs = track.inputs
-	if not inputs then
-		inputs = {}
-		track.inputs = inputs
-	end
-
-	local last = inputs[#inputs]
-	if not last or (last.move - move2).Magnitude > 1e-3 then
-		table.insert(inputs, {move = move2, time = t2})
-	end
-	while #inputs > 2 and inputs[2].time < t2 - key_history do
-		table.remove(inputs, 1)
-	end
-	track.inputTime = t2
-
-	local spd = vel.Magnitude
-	if not kb and spd > 8 and spd < 60 and move2.Magnitude > 0.5 then
-		track.cruise = track.cruise and track.cruise + (spd - track.cruise) * 0.1 or spd
-	end
-
-	local change = track.inputChange
-	if change then
-		if kb or t2 - change.time > 0.5 then
-			track.inputChange = nil
-		elseif spd > 4 and vel.Unit:Dot(change.direction) > 0.8 then
-			local wait = t2 - change.time
-			if wait > 0.03 and wait < 0.45 then
-				key_wait += (wait - key_wait) * 0.1
-				key_wait_seen += 1
-			end
-			track.inputChange = nil
-		end
-	end
-
-	if last and last.move ~= move2 and last.move.Magnitude > 0.5 and move2.Magnitude > 0.5 and last.move.Unit:Dot(move2.Unit) < 0.3 then
-		if spd < 4 or vel.Unit:Dot(move2.Unit) < 0.3 then
-			track.inputChange = {direction = move2.Unit, time = t2}
-		end
-	end
+    local Now: number = workspace:GetServerTimeNow()
+    for i: number = #PendingShots, 1, -1 do
+        local Shot = PendingShots[i]
+        if Shot.root == TargetRoot and Now >= Shot.dueTime - 0.35 and Now <= Shot.dueTime + 0.35 then
+            if not Shot.measured then
+                Shot.measured = true
+                MeasureSpread(Shot)
+            end
+            table.remove(PendingShots, i)
+            EpochHits += 1
+            EpochShots += 1
+            ApplyEpoch()
+            return
+        end
+    end
 end
 
-local function get_key_route(track, now2)
-	local inputs = track and track.inputs
-	if not inputs or #inputs == 0 or now2 - (track.inputTime or -math.huge) > key_fresh then
-		return nil
-	end
-
-	local spd = math.clamp(track.cruise or 20, 8, 60)
-	local start = now2 - key_wait
-	local first = 1
-	for i2 = #inputs, 1, -1 do
-		if inputs[i2].time <= start then
-			first = i2
-			break
-		end
-	end
-
-	local route = {{0, inputs[first].move * spd}}
-	for i2 = first + 1, #inputs do
-		table.insert(route, {inputs[i2].time - start, inputs[i2].move * spd})
-	end
-	return route
+function Prediction.getResidualSpread()
+    return ResidualSpread, ResidualSamples
 end
 
-local function key_displacement(route, since)
-	local shift = Vector3.zero
-	for i2, v2 in route do
-		local from = v2[1]
-		if since <= from then
-			break
-		end
-		local following = route[i2 + 1]
-		local to = following and math.min(following[1], since) or since
-		shift += v2[2] * (to - from)
-	end
-	return shift
+function Prediction.getLatencyBias()
+    return LatencyBias, EpochRate
 end
 
-function aimlib.getkeywait()
-	return key_wait, key_wait_seen
+local WorldFilter
+local LearnedParams: RaycastParams = RaycastParams.new()
+LearnedParams.FilterType = Enum.RaycastFilterType.Include
+local ExcludeParams: RaycastParams = RaycastParams.new()
+ExcludeParams.FilterType = Enum.RaycastFilterType.Exclude
+ExcludeParams.IgnoreWater = true
+ExcludeParams.RespectCanCollide = true
+local ExcludeList, ExcludeTime = {}, 0
+
+local CastFloor = function(Position: Vector3, Params: RaycastParams)
+    return Prediction.Raycast(Position, Vector3.new(0, workspace.FallenPartsDestroyHeight - Position.Y, 0), Params)
 end
 
-local calc_move_t = function(from2, spd, shot_accel, pos_at_t, lo)
-	local function evaluate(t2)
-		local shift = pos_at_t(t2) - from2 - shot_accel * (0.5 * t2 * t2)
-		return shift:Dot(shift) - spd * spd * t2 * t2
-	end
+local function RefreshExcludeList(Root: Instance?)
+    local Time: number = os.clock()
+    if Time - ExcludeTime > 1 then
+        ExcludeTime = Time
+        table.clear(ExcludeList)
+        for _, Player: Player in Players:GetPlayers() do
+            if Player.Character then
+                table.insert(ExcludeList, Player.Character)
+            end
+        end
+    end
 
-	local low = lo or 0
-	local low_val = evaluate(low)
-	if not valid_number(low_val) then
-		return
-	end
-	local dist = (pos_at_t(low) - from2).Magnitude
-	local start = low
-	local hi = math.min(math.max(dist / spd * 4 + 1, low + 2), 12)
-	for step = 1, 72 do
-		local alpha = step / 72
-		local high = start + (hi - start) * math.pow(alpha, 1.35)
-		local high_val = evaluate(high)
-		if not valid_number(high_val) then
-			return
-		end
-		if math.abs(high_val) < math.max(1e-7, spd * spd * high * high * 1e-7) then
-			return high
-		end
-		if (high_val > 0) ~= (low_val > 0) then
-			for _ = 1, 60 do
-				local middle = (low + high) * 0.5
-				if (evaluate(middle) > 0) == (low_val > 0) then
-					low = middle
-				else
-					high = middle
-				end
-			end
-			return high
-		end
-		low = high
-		low_val = high_val
-	end
+    local Character: Instance? = Root and Root.Parent
+    if Character and not table.find(ExcludeList, Character) then
+        table.insert(ExcludeList, Character)
+    end
+    return ExcludeList
 end
 
-local calc_intercept_t = function(displacement, vel, accel, spd, lo)
-	lo = lo or 0
-	local mid_accel = accel * 0.5
-	if mid_accel:Dot(mid_accel) < epsilon then
-		local a = vel:Dot(vel) - spd * spd
-		local b = 2 * vel:Dot(displacement)
-		local c = displacement:Dot(displacement)
-		if math.abs(a) < epsilon then
-			local t2 = math.abs(b) > epsilon and -c / b or nil
-			return t2 and t2 > math.max(epsilon, lo) and t2 or nil
-		end
+local TraceFloor = function(Position: Vector3, Params: RaycastParams?, Root: Instance?)
+    local Character: Instance? = Root and Root.Parent
+    if Params then
+        local Result: RaycastResult? = CastFloor(Position, Params)
+        if Result and not (Character and Result.Instance:IsDescendantOf(Character)) then
+            if Params.FilterType == Enum.RaycastFilterType.Include then
+                WorldFilter = Params.FilterDescendantsInstances
+            end
+            return Result.Position.Y
+        end
+    end
 
-		local disc = b * b - 4 * a * c
-		local tolerance = epsilon * (b * b + math.abs(4 * a * c) + 1)
-		if disc < -tolerance then
-			return
-		end
+    if WorldFilter and #WorldFilter > 0 then
+        LearnedParams.FilterDescendantsInstances = WorldFilter
+        local Result: RaycastResult? = CastFloor(Position, LearnedParams)
+        if Result then
+            return Result.Position.Y
+        end
+    end
 
-		local core = math.sqrt(math.max(disc, 0))
-		local q = -0.5 * (b + (b >= 0 and core or -core))
-		local first = q / a
-		local second = math.abs(q) > epsilon and c / q or nil
-		first = first and first > math.max(epsilon, lo) and first or nil
-		second = second and second > math.max(epsilon, lo) and second or nil
-		if first and second then
-			return math.min(first, second)
-		end
-		return first or second
-	end
-
-	local c_4 = mid_accel:Dot(mid_accel)
-	local c_3 = 2 * mid_accel:Dot(vel)
-	local c_2 = 2 * mid_accel:Dot(displacement) + vel:Dot(vel) - spd * spd
-	local c_1 = 2 * vel:Dot(displacement)
-	local c_0 = displacement:Dot(displacement)
-	local core_0, core_1, core_2 = calc_q3(4 * c_4, 3 * c_3, 2 * c_2, c_1)
-	local critical = {}
-	if valid_number(core_0) and core_0 > lo then
-		table.insert(critical, core_0)
-	end
-	if valid_number(core_1) and core_1 > lo then
-		table.insert(critical, core_1)
-	end
-	if valid_number(core_2) and core_2 > lo then
-		table.insert(critical, core_2)
-	end
-	table.sort(critical)
-
-	local function evaluate(t2)
-		return ((((c_4 * t2 + c_3) * t2 + c_2) * t2 + c_1) * t2 + c_0)
-	end
-
-	local function tolerance(t2)
-		return math.max(1e-7, spd * spd * t2 * t2 * 1e-7)
-	end
-
-	local function bisect(low, high, low_val)
-		for _ = 1, 60 do
-			local middle = (low + high) * 0.5
-			local val = evaluate(middle)
-			if (val > 0) == (low_val > 0) then
-				low = middle
-				low_val = val
-			else
-				high = middle
-			end
-		end
-		return high
-	end
-
-	local prev = lo
-	local prev_val = evaluate(prev)
-	for _, t2 in critical do
-		local val = evaluate(t2)
-		if prev_val * val < 0 then
-			return bisect(prev, t2, prev_val)
-		end
-		if math.abs(val) <= tolerance(t2) then
-			return t2
-		end
-		prev = t2
-		prev_val = val
-	end
-
-	if prev_val < 0 then
-		local high = math.max(prev * 2, prev + 1)
-		local high_val = evaluate(high)
-		while high_val < 0 do
-			high *= 2
-			high_val = evaluate(high)
-		end
-		return bisect(prev, high, prev_val)
-	end
-	return
+    ExcludeParams.FilterDescendantsInstances = RefreshExcludeList(Root)
+    local Result: RaycastResult? = CastFloor(Position, ExcludeParams)
+    return Result and Result.Position.Y or nil
 end
 
-local zig_displacement = function(since, left, mid)
-	local phase = mid - left
-	local future = (phase + since) % (mid * 2)
-	return (future <= mid and future or mid * 2 - future) - phase
+local GetTargetMotion = function(Root: BasePart?, Position: Vector3, Velocity: Vector3, Airborne: boolean?, PlayerGravity: number?)
+    if not Root or not ValidVector(Position) or not ValidVector(Velocity) then
+        return {
+            acceleration = Vector3.zero,
+            position = Position,
+            velocity = Velocity
+        }
+    end
+
+    local Time: number = workspace:GetServerTimeNow()
+    local SpawnTime = GetAttribute(Root, "SpawnTime")
+    local State = TargetMotion[Root] or {}
+    if State.time and Time - State.time < 1 / 240 then
+        local Knockback = State.knockbackUntil and Time < State.knockbackUntil
+        return {
+            acceleration = State.acceleration or Vector3.zero,
+            decay = State.knockbackDecay,
+            flying = State.flying,
+            invalid = State.pendingPosition ~= nil,
+            impulse = Knockback and State.knockbackImpulse,
+            knockback = Knockback,
+            knockbackBase = Knockback and State.knockbackBase,
+            expectedImpulse = State.expectedImpulse,
+            expectedLift = State.expectedLift,
+            expectedTime = State.expectedTime,
+            missRate = State.missRate,
+            position = State.position,
+            state = State,
+            stale = State.updateTime and math.clamp(Time - State.updateTime, 0, 0.2) or nil,
+            strafeElapsed = State.strafeReversal and Time - State.strafeReversal or nil,
+            strafeHalf = State.strafeHalf,
+            strafeSeen = State.strafeSeen,
+            strafeSpeed = State.strafeSpeed,
+            strafeDirection = State.strafeDirection,
+            turnRate = State.turnRate,
+            turnSeen = State.turnSeen,
+            velocity = State.velocity
+        }
+    end
+    if not State.time or Time - State.time > 0.75 or State.spawnTime ~= SpawnTime then
+        State = ResetMotion(Root, State, Position, Velocity, Time, SpawnTime)
+        return {
+            acceleration = Vector3.zero,
+            position = Position,
+            state = State,
+            velocity = Velocity
+        }
+    end
+
+    local Delta: number = Time - State.time
+    if Delta <= Epsilon then
+        return {
+            acceleration = Vector3.zero,
+            flying = State.flying,
+            position = State.position,
+            state = State,
+            velocity = State.velocity
+        }
+    end
+    local Displacement: Vector3 = Position - State.position
+    local InstantVelocity: Vector3 = Displacement / Delta
+    local AssemblyAgreement: boolean = Velocity.Magnitude > 5
+        and InstantVelocity.Magnitude > 5
+        and Velocity.Unit:Dot(InstantVelocity.Unit) > 0.75
+        and math.abs(Velocity.Magnitude - InstantVelocity.Magnitude) < math.max(40, Velocity.Magnitude * 0.75)
+    if State.pendingPosition then
+        if (Position - State.position).Magnitude < 2 then
+            State.pendingPosition = nil
+            State.pendingTime = nil
+        elseif (Position - State.pendingPosition).Magnitude < 2 then
+            State = ResetMotion(Root, State, Position, Velocity, Time, SpawnTime)
+            return {
+                acceleration = Vector3.zero,
+                changed = true,
+                position = Position,
+                state = State,
+                velocity = Velocity
+            }
+        else
+            State.pendingPosition = nil
+            State.pendingTime = nil
+        end
+    end
+
+    local DisplacementLimit: number = math.max(12, (math.max(State.velocity.Magnitude, Velocity.Magnitude) + 30) * Delta * 1.5)
+    if (Displacement.Magnitude > DisplacementLimit or InstantVelocity.Magnitude > 260) and not AssemblyAgreement then
+        State.pendingPosition = Position
+        State.pendingTime = Time
+        State.time = Time
+        return {
+            acceleration = Vector3.zero,
+            flying = State.flying,
+            invalid = true,
+            position = State.position,
+            state = State,
+            velocity = State.velocity
+        }
+    end
+
+    local Samples = State.samples
+    table.insert(Samples, {position = Position, time = Time})
+    while #Samples > 6 or (#Samples > 2 and Time - Samples[1].time > 0.14) do
+        table.remove(Samples, 1)
+    end
+
+    local MeasuredVelocity: Vector3?
+    local Oldest = Samples[1]
+    if Oldest and Time - Oldest.time > 0.02 then
+        MeasuredVelocity = (Position - Oldest.position) / (Time - Oldest.time)
+        if not ValidVector(MeasuredVelocity) or MeasuredVelocity.Magnitude > 260 then
+            MeasuredVelocity = nil
+        end
+    end
+
+    local RecentVelocity: Vector3?
+    local PreviousSample = Samples[#Samples - 1]
+    if PreviousSample and Time - PreviousSample.time > Epsilon then
+        RecentVelocity = (Position - PreviousSample.position) / (Time - PreviousSample.time)
+        if not ValidVector(RecentVelocity) or RecentVelocity.Magnitude > 260 then
+            RecentVelocity = nil
+        end
+    end
+
+    local DamageTime = GetAttribute(Root, "LastDamageTakenTime")
+    local DamageChanged: boolean = ValidNumber(DamageTime) and DamageTime > 0 and DamageTime ~= State.damageTime
+    local Marked: boolean = Time - (State.knockbackMark or -math.huge) < 0.25
+    local VelocityChange: Vector3 = Velocity - State.assembly
+    local MeasuredAgreement = MeasuredVelocity
+        and MeasuredVelocity.Magnitude > 5
+        and Velocity.Magnitude > 5
+        and MeasuredVelocity.Unit:Dot(Velocity.Unit) > 0.7
+        and (MeasuredVelocity - Velocity).Magnitude < math.max(35, Velocity.Magnitude * 0.6)
+    local VelocityInvalid: boolean = (VelocityChange.Magnitude > math.max(70, State.velocity.Magnitude * 2 + 35) or Velocity.Magnitude > 260)
+        and not Marked
+        and not DamageChanged
+        and not MeasuredAgreement
+    if VelocityInvalid then
+        local Candidate = State.velocityCandidate
+        if Candidate and Time - State.velocityCandidateTime < 0.12 and (Candidate - Velocity).Magnitude < math.max(12, Velocity.Magnitude * 0.2) then
+            State.velocityCandidate = nil
+            State.velocityCandidateTime = nil
+        else
+            State.velocityCandidate = Velocity
+            State.velocityCandidateTime = Time
+            Velocity = State.assembly
+        end
+    else
+        State.velocityCandidate = nil
+        State.velocityCandidateTime = nil
+    end
+
+    local AssemblyHorizontal: Vector3 = Velocity * HorizontalMask
+    local MeasuredHorizontal: Vector3? = MeasuredVelocity and MeasuredVelocity * HorizontalMask
+    local HorizontalVelocity: Vector3 = AssemblyHorizontal
+    local MeasuredAccepted: boolean?
+    if MeasuredHorizontal then
+        local Difference: number = (MeasuredHorizontal - AssemblyHorizontal).Magnitude
+        if Difference < math.max(6, AssemblyHorizontal.Magnitude * 0.35) then
+            HorizontalVelocity = AssemblyHorizontal:Lerp(MeasuredHorizontal, 0.15)
+            MeasuredAccepted = true
+        elseif AssemblyHorizontal.Magnitude < 2 and MeasuredHorizontal.Magnitude > 2 then
+            local Candidate = State.measuredCandidate
+            local Consistent = Candidate
+                and Time - State.measuredCandidateTime < 0.15
+                and Candidate.Magnitude > Epsilon
+                and MeasuredHorizontal.Magnitude > Epsilon
+                and Candidate.Unit:Dot(MeasuredHorizontal.Unit) > 0.8
+                and math.abs(Candidate.Magnitude - MeasuredHorizontal.Magnitude) < math.max(12, MeasuredHorizontal.Magnitude * 0.35)
+            if MeasuredHorizontal.Magnitude < 45 or Consistent then
+                HorizontalVelocity = MeasuredHorizontal
+                MeasuredAccepted = true
+                State.measuredCandidate = nil
+                State.measuredCandidateTime = nil
+            else
+                State.measuredCandidate = MeasuredHorizontal
+                State.measuredCandidateTime = Time
+                HorizontalVelocity = State.velocity * HorizontalMask
+            end
+        else
+            State.measuredCandidate = nil
+            State.measuredCandidateTime = nil
+        end
+    end
+
+    local VerticalVelocity: number = Velocity.Y
+    if MeasuredAccepted and MeasuredVelocity then
+        if math.abs(VerticalVelocity - MeasuredVelocity.Y) < 8 then
+            VerticalVelocity = VerticalVelocity + (MeasuredVelocity.Y - VerticalVelocity) * 0.15
+        elseif RecentVelocity and math.abs(VerticalVelocity) < 1 and (State.flying or math.abs(RecentVelocity.Y) < 45) then
+            VerticalVelocity = RecentVelocity.Y
+        end
+    end
+    if not Airborne and math.abs(VerticalVelocity) < 2 then
+        VerticalVelocity = 0
+    end
+
+    local CombinedVelocity: Vector3 = Vector3.new(HorizontalVelocity.X, VerticalVelocity, HorizontalVelocity.Z)
+    local PreviousVelocity: Vector3 = State.velocity
+    local Difference: number = (CombinedVelocity - PreviousVelocity).Magnitude
+    local PreviousHorizontal: Vector3 = PreviousVelocity * HorizontalMask
+    local DirectionChanged: boolean = HorizontalVelocity.Magnitude > 2
+        and PreviousHorizontal.Magnitude > 2
+        and HorizontalVelocity.Unit:Dot(PreviousHorizontal.Unit) < 0.65
+    local Shift: number = Difference / math.max(PreviousVelocity.Magnitude * 0.35, 7)
+    local Changed: boolean = Shift >= 1 or DirectionChanged
+    local CurrentVelocity: Vector3
+    if Changed then
+        CurrentVelocity = CombinedVelocity
+    else
+        local Alpha: number = math.clamp(Delta * 20, 0.2, 1)
+        CurrentVelocity = PreviousVelocity:Lerp(CombinedVelocity, Alpha + (1 - Alpha) * Shift * Shift)
+    end
+
+    local Humanoid: Humanoid? = Root.Parent and Root.Parent:FindFirstChildWhichIsA("Humanoid")
+    local HumanoidState = Humanoid and Humanoid:GetState()
+    State.leaping = HumanoidState == Enum.HumanoidStateType.Jumping or HumanoidState == Enum.HumanoidStateType.Freefall
+    local ImpulseChange: Vector3 = (CurrentVelocity - PreviousVelocity) * HorizontalMask
+    local KnockbackStarted: boolean = (Marked or DamageChanged)
+        and (ImpulseChange.Magnitude > 1.5 or math.abs(CurrentVelocity.Y - PreviousVelocity.Y) > 1.5)
+    if not KnockbackStarted and Humanoid and Humanoid.PlatformStand then
+        KnockbackStarted = ImpulseChange.Magnitude > 5 or math.abs(CurrentVelocity.Y - PreviousVelocity.Y) > 5
+    end
+
+    if State.expectedTime then
+        if KnockbackStarted or Time > State.expectedTime + 0.35 then
+            State.expectedImpulse, State.expectedTime, State.expectedMultiplier, State.expectedLift = nil, nil, nil, nil
+        elseif Time >= State.expectedTime then
+            State.knockbackHint = State.expectedImpulse
+            State.knockbackHintTime = Time
+            State.knockbackMark = Time
+            State.knockbackMultiplier = State.expectedMultiplier
+            State.expectedImpulse, State.expectedTime, State.expectedMultiplier, State.expectedLift = nil, nil, nil, nil
+        end
+    end
+
+    local Hint = State.knockbackHint
+    if Hint and Time - (State.knockbackHintTime or -math.huge) > 0.25 then
+        Hint, State.knockbackHint, State.knockbackHintTime = nil, nil, nil
+    end
+    if Hint and not KnockbackStarted and not State.knockbackUntil then
+        KnockbackStarted = true
+    end
+    if KnockbackStarted then
+        State.knockbackBase = State.stableVelocity * HorizontalMask
+        State.knockbackDecay = Airborne and 1.8 or 3.5
+        State.knockbackSeed = Hint
+        State.knockbackStart = Time
+        State.knockbackUntil = Time + 0.6
+    end
+
+    local Knockback = State.knockbackUntil and Time < State.knockbackUntil
+    local KnockbackImpulse: Vector3?
+    if Knockback then
+        KnockbackImpulse = CurrentVelocity * HorizontalMask - State.knockbackBase
+        local Seed = State.knockbackSeed
+        if Seed and Time - State.knockbackStart < 0.12 and Seed.Magnitude > KnockbackImpulse.Magnitude then
+            KnockbackImpulse = Seed
+        end
+        local PreviousImpulse = State.knockbackImpulse
+        if PreviousImpulse
+            and PreviousImpulse.Magnitude > 4
+            and KnockbackImpulse.Magnitude > 4
+            and PreviousImpulse.Unit:Dot(KnockbackImpulse.Unit) < 0.35
+        then
+            State.knockbackUntil = nil
+            Knockback = false
+        end
+        if PreviousImpulse
+            and Knockback
+            and PreviousImpulse.Magnitude > 3
+            and KnockbackImpulse.Magnitude > 3
+            and PreviousImpulse.Unit:Dot(KnockbackImpulse.Unit) > 0.8
+            and KnockbackImpulse.Magnitude < PreviousImpulse.Magnitude
+        then
+            local Decay: number = -math.log(KnockbackImpulse.Magnitude / PreviousImpulse.Magnitude) / Delta
+            if ValidNumber(Decay) and Decay > 0 then
+                State.knockbackDecay = State.knockbackDecay + (math.clamp(Decay, 0.75, 8) - State.knockbackDecay) * 0.35
+            end
+        end
+        if KnockbackImpulse.Magnitude < 3 and Time - State.knockbackStart > 0.1 then
+            State.knockbackSeed = nil
+            State.knockbackUntil = nil
+            Knockback = false
+        else
+            State.knockbackImpulse = KnockbackImpulse
+        end
+    end
+
+    if Airborne then
+        local VerticalChange: number = (CurrentVelocity.Y - PreviousVelocity.Y) / Delta
+        if ValidNumber(VerticalChange) then
+            State.verticalAcceleration = State.verticalAcceleration
+                and State.verticalAcceleration + (VerticalChange - State.verticalAcceleration) * 0.25
+                or VerticalChange
+        end
+        State.airTime = (State.airTime or 0) + Delta
+        if State.airTime > 0.6 and State.verticalAcceleration and ValidNumber(PlayerGravity) and PlayerGravity > 0 then
+            if State.verticalAcceleration > -PlayerGravity * 0.4 then
+                local FloorY: number? = TraceFloor(Position, nil, Root)
+                State.flying = FloorY and Position.Y - FloorY > 12 or false
+            else
+                State.flying = false
+            end
+        end
+    else
+        State.airTime = nil
+        State.verticalAcceleration = nil
+        State.flying = nil
+    end
+
+    local TakeoffBase: number = State.position.Y
+    local MissedLanding: boolean?
+    if Airborne and State.airborne and PreviousVelocity.Y <= 0 and CurrentVelocity.Y > 8 and not Knockback then
+        local FloorY: number? = TraceFloor(Position, nil, Root)
+        local Height: number = Humanoid and Humanoid.HipHeight + Root.Size.Y * 0.5 or 3
+        if FloorY and Position.Y - FloorY <= Height + 3 then
+            MissedLanding = true
+            TakeoffBase = FloorY + Height
+        end
+    end
+    if Airborne and (not State.airborne or MissedLanding) and CurrentVelocity.Y > 5 and not Knockback then
+        local Takeoff: number = CurrentVelocity.Y
+        local Reference: number = State.jumpVelocity or Takeoff
+        if Takeoff < Reference * 1.5 and Takeoff > Reference * 0.5 then
+            State.jumpVelocity = State.jumpVelocity and (State.jumpVelocity + (Takeoff - State.jumpVelocity) * 0.35) or Takeoff
+            if State.jumpStart then
+                local Period: number = Time - State.jumpStart
+                local Rise: number? = State.jumpBase and TakeoffBase - State.jumpBase
+                if Period > 0.15 and Period < 1.5 then
+                    if State.jumpPeriod then
+                        local Drift: number = math.abs(Period - State.jumpPeriod) / State.jumpPeriod
+                        State.jumpDrift = State.jumpDrift and (State.jumpDrift + (Drift - State.jumpDrift) * 0.35) or Drift
+                    end
+                    State.jumpPeriod = State.jumpPeriod and (State.jumpPeriod + (Period - State.jumpPeriod) * 0.35) or Period
+                    State.jumpSeen = math.min((State.jumpSeen or 0) + 1, 6)
+                else
+                    State.jumpSeen, State.jumpPeriod = nil, nil
+                end
+                if Period > 0.15 and Period < 1.5 and Rise and Rise > 1 and Rise < 8 then
+                    State.climbStep = State.climbStep and (State.climbStep + (Rise - State.climbStep) * 0.35) or Rise
+                    State.climbSeen = math.min((State.climbSeen or 0) + 1, 6)
+                else
+                    State.climbStep, State.climbSeen = nil, nil
+                end
+            end
+            State.jumpStart = Time
+            State.jumpBase = TakeoffBase
+        elseif not State.jumpVelocity then
+            State.jumpVelocity = Takeoff
+            State.jumpStart = Time
+            State.jumpBase = TakeoffBase
+        end
+    end
+    State.airborne = Airborne
+    if State.jumpPeriod and Time - (State.jumpStart or 0) > State.jumpPeriod + math.max(0.1, State.jumpPeriod * (State.jumpDrift or 0) * 2) then
+        State.jumpPeriod, State.jumpSeen, State.climbStep, State.climbSeen = nil, nil, nil, nil
+    end
+
+    local StrafeHorizontal: Vector3 = CurrentVelocity * HorizontalMask
+    if StrafeHorizontal.Magnitude > 4 and not Knockback then
+        State.strafeSlow = nil
+        State.strafeSpeed = State.strafeSpeed and (State.strafeSpeed + (StrafeHorizontal.Magnitude - State.strafeSpeed) * 0.2) or StrafeHorizontal.Magnitude
+        local Unit: Vector3 = StrafeHorizontal.Unit
+        local Previous: Vector3? = State.strafeDirection
+        if Previous and math.abs(Unit:Dot(Previous)) < 0.65 then
+            State.strafeHalf, State.strafeReversal, State.strafeSeen = nil, nil, nil
+            State.strafeDirection = Unit
+        elseif Previous and Unit:Dot(Previous) < -0.5 then
+            local LastReversal: number? = State.strafeReversal
+            if LastReversal then
+                local Half: number = Time - LastReversal
+                if Half > 0.08 and Half < 1.2 then
+                    State.strafeHalf = State.strafeHalf and (State.strafeHalf + (Half - State.strafeHalf) * 0.35) or Half
+                    State.strafeSeen = math.min((State.strafeSeen or 0) + 1, 6)
+                end
+            end
+            State.strafeDirection = Unit
+            State.strafeReversal = Time
+        elseif not Previous or Unit:Dot(Previous) > 0.5 then
+            State.strafeDirection = Unit
+        end
+    elseif StrafeHorizontal.Magnitude < 1 then
+        State.strafeSlow = State.strafeSlow or Time
+        if Time - State.strafeSlow > 0.2 then
+            State.strafeDirection, State.strafeHalf, State.strafeSeen, State.strafeSpeed = nil, nil, nil, nil
+        end
+    end
+    if State.strafeReversal and Time - State.strafeReversal > (State.strafeHalf and State.strafeHalf * 1.5 or 2.5) then
+        State.strafeHalf, State.strafeReversal, State.strafeSeen, State.strafeSpeed = nil, nil, nil, nil
+    end
+
+    local PreviousTurn: Vector3? = State.turnUnit
+    if StrafeHorizontal.Magnitude > 5 and not Knockback then
+        local Unit: Vector3 = StrafeHorizontal.Unit
+        if PreviousTurn and Delta > Epsilon then
+            local Cross: number = PreviousTurn.X * Unit.Z - PreviousTurn.Z * Unit.X
+            local Angle: number = math.atan2(Cross, math.clamp(PreviousTurn:Dot(Unit), -1, 1))
+            if math.abs(Angle) < 1.4 then
+                local Rate: number = Angle / Delta
+                local Settled: number? = State.turnRate
+                if Settled and Settled * Rate > 0 and math.abs(Rate) > 0.25 then
+                    State.turnSeen = math.min((State.turnSeen or 0) + 1, 12)
+                elseif math.abs(Rate) < 0.25 then
+                    State.turnSeen = math.max((State.turnSeen or 0) - 1, 0)
+                else
+                    State.turnSeen = 0
+                end
+                State.turnRate = Settled and Settled + (Rate - Settled) * 0.3 or Rate
+            else
+                State.turnRate, State.turnSeen = nil, 0
+            end
+        end
+        State.turnUnit = Unit
+    else
+        State.turnRate, State.turnSeen, State.turnUnit = nil, 0, nil
+    end
+    if State.strafeReversal and Time - State.strafeReversal < Delta * 1.5 then
+        State.turnRate, State.turnSeen = nil, 0
+    end
+
+    if StrafeHorizontal.Magnitude > 4 then
+        if Displacement.Magnitude > Epsilon then
+            State.updateTime = Time
+        end
+    else
+        State.updateTime = nil
+    end
+
+    local Pending = State.pending
+    if Pending then
+        while Pending[1] and Pending[1].arrival <= Time do
+            local Entry = table.remove(Pending, 1)
+            local Observed: Vector3 = State.position:Lerp(Position, math.clamp((Entry.arrival - State.time) / Delta, 0, 1))
+            local Miss: number = ((Observed - Entry.position) * HorizontalMask).Magnitude / Entry.horizon
+            if Entry.candidates then
+                State.scores = State.scores or {}
+                local Scores = State.scores[Entry.bucket] or {count = 0}
+                for i: number, v: Vector3 in Entry.candidates do
+                    local Difference: Vector3 = (Observed - v) * HorizontalMask
+                    local Loss: number = math.min(Difference:Dot(Difference) / 9, 4)
+                    Scores[i] = Scores[i] and Scores[i] + (Loss - Scores[i]) * 0.2 or Loss
+                end
+                Scores.count += 1
+                State.scores[Entry.bucket] = Scores
+            end
+            if State.missRate then
+                Miss = math.min(Miss, State.missRate * 1.5)
+            end
+            State.missRate = State.missRate and (State.missRate + (Miss - State.missRate) * 0.3) or Miss
+        end
+    end
+
+    local Acceleration: Vector3 = Vector3.zero
+    if not Knockback and HorizontalVelocity.Magnitude > 1 then
+        local Change: Vector3 = (CurrentVelocity - PreviousVelocity) * HorizontalMask / Delta
+        local Parallel: number = Change:Dot(HorizontalVelocity.Unit)
+        local Perpendicular: number = (Change - HorizontalVelocity.Unit * Parallel).Magnitude
+        if Parallel < -8 and Perpendicular < math.abs(Parallel) * 0.6 then
+            Acceleration = HorizontalVelocity.Unit * math.max(Parallel, -400)
+        end
+    end
+
+    if not Knockback then
+        State.stableVelocity = CurrentVelocity
+        State.knockbackImpulse = nil
+    end
+    State.assembly = Velocity
+    State.acceleration = Acceleration
+    State.damageTime = DamageTime
+    State.position = Position
+    State.time = Time
+    State.velocity = CurrentVelocity
+    UpdatePattern(State, Position, Time, Knockback)
+    UpdateInputs(State, Humanoid, Time, CurrentVelocity * HorizontalMask, Knockback)
+    return {
+        acceleration = Acceleration,
+        changed = Changed or KnockbackStarted,
+        decay = State.knockbackDecay,
+        flying = State.flying,
+        impulse = Knockback and KnockbackImpulse,
+        knockback = Knockback,
+        knockbackBase = Knockback and State.knockbackBase,
+        expectedImpulse = State.expectedImpulse,
+        expectedLift = State.expectedLift,
+        expectedTime = State.expectedTime,
+        missRate = State.missRate,
+        position = Position,
+        state = State,
+        stale = State.updateTime and math.clamp(Time - State.updateTime, 0, 0.2) or nil,
+        strafeElapsed = State.strafeReversal and Time - State.strafeReversal or nil,
+        strafeHalf = State.strafeHalf,
+        strafeSeen = State.strafeSeen,
+        strafeSpeed = State.strafeSpeed,
+        strafeDirection = State.strafeDirection,
+        turnRate = State.turnRate,
+        turnSeen = State.turnSeen,
+        velocity = CurrentVelocity
+    }
 end
 
-local calc_landing_t = function(start_y, ground_y, vert_vel, plr_grav)
-	local tall = start_y - ground_y
-	if tall <= epsilon and vert_vel <= 0 then
-		return nil, true
-	end
+local GradeSpeed, GradeGravity, GradeInterval = 240, 35, 0.1
 
-	local disc = vert_vel * vert_vel + 2 * plr_grav * tall
-	if disc < 0 then
-		return nil
-	end
+function Prediction.Observe(Root, Position, Velocity, Airborne, PlayerGravity, Origin, PlayerHeight, PlayerJump)
+    if typeof(Root) ~= "Instance" then
+        return
+    end
 
-	local landing = (vert_vel + math.sqrt(disc)) / plr_grav
-	return valid_number(landing) and landing > epsilon and landing or nil
+    local Motion = GetTargetMotion(Root, Position, Velocity, Airborne, PlayerGravity)
+    local State = Motion.state
+    if not State or not ValidVector(Origin) then
+        return
+    end
+
+    local Now: number = workspace:GetServerTimeNow()
+    if Now - (State.gradeTime or -math.huge) < GradeInterval then
+        return
+    end
+
+    Prediction.SolveTrajectory(Origin, GradeSpeed, GradeGravity, Position, Velocity, PlayerGravity, PlayerHeight, PlayerJump, nil, Airborne, Position, Root, nil, true)
 end
 
-local function calc_static_fire(from2, foe, spd, accel)
-	local delta = foe - from2
-	if spd <= epsilon then
-		return
-	end
+local PatternInterval: number = 1 / 30
+local PatternVelocities: {Vector3} = {}
 
-	local pull = -accel.Y
-	if math.abs(pull) <= epsilon then
-		local dist = delta.Magnitude
-		if dist <= epsilon then
-			return
-		end
-		local t2 = dist / spd
-		return delta / t2, t2
-	end
+UpdatePattern = function(State, Position: Vector3, Time: number, Knockback)
+    if Knockback then
+        State.pattern = nil
+        return
+    end
 
-	local a = 0.25 * pull * pull
-	local b = (pull * delta.Y) - (spd * spd)
-	local c = delta:Dot(delta)
-	local disc = (b * b) - (4 * a * c)
-	if disc < 0 then
-		return
-	end
+    local Pattern = State.pattern
+    if not Pattern or Time - Pattern.observed > 0.25 then
+        State.pattern = {samples = {Position * HorizontalMask}, time = Time, observed = Time, position = Position}
+        return
+    end
 
-	local core = math.sqrt(disc)
-	local first, second = (-b - core) / (2 * a), (-b + core) / (2 * a)
-	local squared = first > epsilon and first or (second > epsilon and second or nil)
-	if not squared then
-		return
-	end
+    local Samples: {Vector3} = Pattern.samples
+    local Elapsed: number = Time - Pattern.observed
+    while Time - Pattern.time >= PatternInterval do
+        Pattern.time += PatternInterval
+        local Alpha: number = math.clamp((Pattern.time - Pattern.observed) / math.max(Elapsed, Epsilon), 0, 1)
+        table.insert(Samples, Pattern.position:Lerp(Position, Alpha) * HorizontalMask)
+        if #Samples > 128 then
+            table.remove(Samples, 1)
+        end
+    end
+    Pattern.observed, Pattern.position = Time, Position
+    if Time - (Pattern.checked or 0) < 0.1 then
+        return
+    end
+    Pattern.checked = Time
 
-	local t2 = math.sqrt(squared)
-	if not valid_number(t2) or t2 <= epsilon then
-		return
-	end
+    local Count: number = #Samples
+    for i: number = 3, Count do
+        PatternVelocities[i] = (Samples[i] - Samples[i - 2]) / (PatternInterval * 2)
+    end
 
-	local vel = (delta + Vector3.new(0, 0.5 * pull * t2 * t2, 0)) / t2
-	if not valid_vector(vel) then
-		return
-	end
+    local Best, BestError, BestVariance
+    for Period: number = 9, math.min(66, math.floor((Count - 3) / 2)) do
+        local Span: number = math.min(Period, 30)
+        local Error, Energy, Average = 0, 0, Vector3.zero
+        for i: number = Count - Span + 1, Count do
+            local Current: Vector3 = PatternVelocities[i]
+            local Previous: Vector3 = PatternVelocities[i - Period]
+            local Difference: Vector3 = Current - Previous
+            Error += Difference:Dot(Difference)
+            Energy += Current:Dot(Current)
+            Average += Current
+        end
+        Average /= Span
+        local Variance: number = Energy / Span - Average:Dot(Average)
+        Error /= Span
+        if Variance > 16 and Error < Variance * 0.12 and (not BestError or Error < BestError * 0.85) then
+            Best, BestError, BestVariance = Period, Error, Variance
+        end
+    end
 
-	return vel, t2
+    if Best then
+        local Current: Vector3 = (Samples[Count] - Samples[Count - 3]) / (PatternInterval * 3)
+        local Previous: Vector3 = (Samples[Count - Best] - Samples[Count - Best - 3]) / (PatternInterval * 3)
+        local Difference: Vector3 = Current - Previous
+        if Difference:Dot(Difference) < math.max(9, BestVariance * 0.2) then
+            Pattern.seen = Pattern.period and math.abs(Pattern.period - Best) <= 2 and (Pattern.seen or 0) + 1 or 1
+            Pattern.period = Best
+            Pattern.error = BestError / BestVariance
+            return
+        end
+    end
+    Pattern.period, Pattern.seen = nil, nil
 end
 
-local cover_lift = 2
-local aim_lift = 0.5
-local TERMINAL_FALL = 150
-
-aimlib.SolveTrajectory = function(from2, shot_spd, grav, foe_pos, foe_vel, plr_grav, plr_tall, plr_hop, cast, foe_inair, foe_core_pos, foe_core, lo_t, strict)
-	resolve_rounds()
-	foe_vel = foe_vel or Vector3.zero
-	shot_spd = tonumber(shot_spd) or 0
-	grav = tonumber(grav) or 0
-	plr_grav = tonumber(plr_grav) or 0
-	plr_tall = tonumber(plr_tall) or 0
-	if typeof(foe_core_pos) == 'Instance' and foe_core_pos:IsA('BasePart') then
-		foe_core = foe_core_pos
-		foe_core_pos = foe_core.Position
-	end
-	if not valid_vector(from2)
-		or not valid_vector(foe_pos)
-		or not valid_vector(foe_vel)
-		or not valid_number(shot_spd)
-		or shot_spd <= epsilon
-		or not valid_number(grav)
-		or not valid_number(plr_grav)
-		or not valid_number(plr_tall)
-	then
-		local track = foe_core and foe_move[foe_core]
-		local last_answer = track and track.lastSolution
-		local now_pos = typeof(foe_core) == 'Instance' and foe_core:IsA('BasePart') and foe_core.Position
-		if last_answer
-			and valid_vector(from2)
-			and valid_vector(now_pos)
-			and workspace:GetServerTimeNow() - last_answer.time < 0.08
-			and math.abs(last_answer.projectileSpeed - shot_spd) < 0.01
-			and math.abs(last_answer.gravity - grav) < 0.01
-			and (last_answer.origin - from2).Magnitude < 4
-			and (last_answer.targetPosition - now_pos).Magnitude < 6
-		then
-			return from2 + last_answer.velocity, last_answer.impact, last_answer.travelTime
-		end
-		if strict then
-			return nil
-		end
-		return foe_pos, foe_pos
-	end
-	if not valid_vector(foe_core_pos) then
-		foe_core_pos = foe_pos
-	end
-	local body_aim = false
-	if (foe_pos - foe_core_pos).Magnitude < 0.1 then
-		foe_pos += Vector3.new(0, aim_lift, 0)
-		body_aim = true
-	end
-	local foe_shift = foe_pos - foe_core_pos
-	if type(foe_inair) ~= 'boolean' then
-		foe_inair = nil
-	end
-	if foe_inair == nil then
-		foe_inair = math.abs(foe_vel.Y) > 0.01
-	end
-
-	local move = get_foe_move(foe_core, foe_core_pos, foe_vel, foe_inair, plr_grav)
-	if move.invalid and strict then
-		return nil
-	end
-	foe_core_pos = move.position
-	foe_pos = foe_core_pos + foe_shift
-	foe_vel = move.velocity
-	local answer_foe_pos = foe_core_pos
-	local seen_pos, seen_vel = foe_pos, foe_vel
-	if leftover_count >= 8 then
-		local ahead = foe_vel * flat_mask
-		if ahead.Magnitude > 6 then
-			foe_pos -= ahead.Unit * math.clamp(leftover_scatter * 0.5, 0, 2)
-		end
-	end
-	local ahead_trust = 1
-	local miss_rate = move.missRate
-	if miss_rate and miss_rate > epsilon and not move.knockback then
-		local spd = (foe_vel * flat_mask).Magnitude
-		if spd > epsilon then
-			ahead_trust = (spd * spd) / (spd * spd + miss_rate * miss_rate)
-		end
-	end
-	local foe_accel = Vector3.zero
-	if plr_grav > 0 and (foe_inair or foe_vel.Y < -1) and not move.flying then
-		foe_accel = Vector3.new(0, -plr_grav, 0)
-	end
-	local flat_accel = move.acceleration
-	local flat_vel = foe_vel * flat_mask
-	local stop_t
-	if flat_accel.Magnitude > epsilon and flat_vel.Magnitude > epsilon then
-		local slowdown = flat_accel:Dot(flat_vel.Unit)
-		stop_t = math.abs(slowdown) > epsilon and -flat_vel.Magnitude / slowdown or nil
-		if not valid_number(stop_t) or stop_t <= epsilon or stop_t > 0.35 then
-			flat_accel = Vector3.zero
-			stop_t = nil
-		end
-	end
-
-	local zig_mid, zig_left, zig_vel
-	if move.strafeHalf and (move.strafeSeen or 0) >= 2 then
-		if flat_vel.Magnitude > 4 then
-			zig_mid, zig_vel = move.strafeHalf, flat_vel
-		elseif move.strafeDirection and (move.strafeSpeed or 0) > 4 then
-			zig_mid, zig_vel = move.strafeHalf, move.strafeDirection * move.strafeSpeed
-		end
-		if zig_mid then
-			zig_left = math.clamp(zig_mid - (move.strafeElapsed or 0), 0, zig_mid)
-		end
-	end
-
-	local turn_rate
-	if not zig_mid
-		and (move.turnSeen or 0) >= 4
-		and valid_number(move.turnRate)
-		and flat_vel.Magnitude > 5
-		and flat_accel.Magnitude <= epsilon
-	then
-		turn_rate = math.clamp(move.turnRate, -5, 5)
-		if math.abs(turn_rate) < 0.25 then
-			turn_rate = nil
-		end
-	end
-
-	local hop_vel, hop_period, climb_step
-	if not plr_hop and move.state and (move.state.jumpSeen or 0) >= 2 and move.state.jumpPeriod and workspace:GetServerTimeNow() - (move.state.jumpStart or 0) < move.state.jumpPeriod * 1.5 then
-		plr_hop = move.state.jumpVelocity
-	end
-	if not plr_hop and (foe_vel * flat_mask).Magnitude > 8 then
-		plr_hop = 42.6
-	end
-	if not plr_hop and move.state and move.state.leaping then
-		plr_hop = move.state.jumpVelocity or 42.6
-	end
-	if valid_number(plr_hop) and plr_hop > 0 and plr_grav > 0 and not move.flying then
-		hop_vel = plr_hop
-		local seen = move.state and move.state.jumpVelocity
-		if valid_number(seen) and seen > 0 then
-			hop_vel = math.clamp(seen, plr_hop * 0.6, plr_hop * 1.6)
-		end
-		local period = move.state and move.state.jumpPeriod
-		if valid_number(period) and period > 0 then
-			hop_period = period
-		end
-		local climb = move.state and move.state.climbStep
-		if hop_period
-			and valid_number(climb)
-			and (move.state.climbSeen or 0) >= 1
-			and climb < hop_vel * hop_vel / (2 * plr_grav)
-			and workspace:GetServerTimeNow() - (move.state.jumpStart or -math.huge) < hop_period * 2
-		then
-			climb_step = climb
-		end
-	end
-
-	local ground_y2, landing_t, ground_limit
-	if plr_tall > 0 then
-		local ground_y = trace_ground(foe_core_pos, cast, foe_core)
-		local jump_state = move.state
-		if not ground_y
-			and foe_inair
-			and plr_grav > 0
-			and not move.knockback
-			and not move.flying
-			and jump_state
-			and jump_state.jumpBase
-			and jump_state.jumpStart
-			and workspace:GetServerTimeNow() - jump_state.jumpStart < 2 * (jump_state.jumpVelocity or 42.6) / plr_grav + 0.3
-			and foe_core_pos.Y > jump_state.jumpBase - 3
-		then
-			ground_y = jump_state.jumpBase - plr_tall
-		end
-		if not ground_y and plr_grav > 0 and not move.flying and foe_accel.Y == 0 then
-			foe_accel = Vector3.new(0, -plr_grav, 0)
-		end
-		if ground_y then
-			ground_limit = ground_y + plr_tall + foe_shift.Y
-			if foe_inair and not move.knockback and not move.flying and math.abs(foe_vel.Y) < 1 and foe_core_pos.Y - (ground_y + plr_tall) < 0.6 then
-				foe_inair = false
-				foe_accel = Vector3.zero
-			end
-		end
-		if ground_y and (foe_accel.Y < 0 or hop_vel) and not move.flying then
-			local landing, grounded = calc_landing_t(foe_core_pos.Y, ground_y + plr_tall, foe_vel.Y, plr_grav)
-			local flat = foe_vel * flat_mask
-			local ground_route = not move.knockback and not move.flying and get_key_route(move.state, workspace:GetServerTimeNow())
-			if landing and flat.Magnitude * landing > 2 then
-				local settled
-				for step = 1, 4 do
-					local one_t = landing * (step / 4)
-					local one_ground = trace_ground(foe_core_pos + (ground_route and key_displacement(ground_route, one_t) or flat * one_t), cast, foe_core)
-					if one_ground then
-						local tall = foe_core_pos.Y + foe_vel.Y * one_t - plr_grav * (0.5 * one_t * one_t)
-						if tall <= one_ground + plr_tall then
-							local solved = calc_landing_t(foe_core_pos.Y, one_ground + plr_tall, foe_vel.Y, plr_grav)
-							if solved then
-								ground_y = one_ground
-								landing = solved
-								settled = true
-								break
-							end
-						end
-					end
-				end
-
-				if not settled then
-					local drifted = trace_ground(foe_core_pos + (ground_route and key_displacement(ground_route, landing) or flat * landing), cast, foe_core)
-					if drifted and math.abs(drifted - ground_y) > epsilon then
-						ground_y = drifted
-						landing, grounded = calc_landing_t(foe_core_pos.Y, ground_y + plr_tall, foe_vel.Y, plr_grav)
-					end
-				end
-			end
-
-			if climb_step and foe_inair and move.state.jumpBase then
-				local raised = move.state.jumpBase + climb_step - plr_tall
-				local rising = math.max(foe_vel.Y, 0)
-				if ground_y < raised - climb_step * 0.5 and foe_core_pos.Y + rising * rising / (2 * plr_grav) >= raised + plr_tall then
-					ground_y = raised
-					landing, grounded = calc_landing_t(foe_core_pos.Y, ground_y + plr_tall, foe_vel.Y, plr_grav)
-				end
-			end
-
-			if grounded then
-				foe_core_pos = Vector3.new(foe_core_pos.X, ground_y + plr_tall, foe_core_pos.Z)
-				foe_pos = foe_core_pos + foe_shift
-				foe_vel = Vector3.new(foe_vel.X, 0, foe_vel.Z)
-				foe_accel = Vector3.zero
-				if hop_vel then
-					ground_y2 = ground_y + plr_tall + foe_shift.Y
-					landing_t = 0
-				end
-			else
-				ground_y2 = ground_y + plr_tall + foe_shift.Y
-				landing_t = landing
-			end
-		end
-	end
-
-	if ground_y2 and (hop_vel or foe_inair) and not move.flying then
-		if body_aim then
-			ground_y2 += cover_lift - foe_shift.Y
-		end
-		hop_vel = nil
-	end
-
-	local lag = aimlib.getlag() + (move.stale or 0)
-	local shot_accel = Vector3.new(0, -grav, 0)
-	local pos_at_t
-	local t2
-	local rhythm = move.state and move.state.pattern
-	local key_route = not move.knockback and not move.flying and get_key_route(move.state, workspace:GetServerTimeNow())
-	if move.knockback and move.impulse and move.knockbackBase then
-		local base_pos = foe_pos
-		local base_vel = move.knockbackBase
-		local push = move.impulse
-		local decay = math.max(move.decay or 1.8, epsilon)
-		pos_at_t = function(val)
-			local sum = lag + val
-			local flat_shift = base_vel * sum + push * ((1 - math.exp(-decay * sum)) / decay)
-			local vert = landing_t and sum >= landing_t
-				and ground_y2
-				or base_pos.Y + foe_vel.Y * sum + foe_accel.Y * (0.5 * sum * sum)
-			return Vector3.new(base_pos.X + flat_shift.X, vert, base_pos.Z + flat_shift.Z)
-		end
-		t2 = calc_move_t(from2, shot_spd, shot_accel, pos_at_t, lo_t)
-	elseif move.expectedImpulse and move.expectedTime then
-		local base_pos = foe_pos
-		local base_vel = flat_vel
-		local push = move.expectedImpulse
-		local decay = math.max(move.decay or (foe_inair and 1.8 or 3.5), epsilon)
-		local push_wait = math.max(move.expectedTime - workspace:GetServerTimeNow(), 0) + lag
-		local lift = valid_number(move.expectedLift) and move.expectedLift > epsilon and move.expectedLift or nil
-		pos_at_t = function(val)
-			local sum = lag + val
-			local flat_shift = base_vel * sum
-			if sum > push_wait then
-				local since2 = sum - push_wait
-				flat_shift += push * ((1 - math.exp(-decay * since2)) / decay)
-			end
-			local vert = landing_t and sum >= landing_t
-				and ground_y2
-				or base_pos.Y + foe_vel.Y * sum + foe_accel.Y * (0.5 * sum * sum)
-			if lift and sum > push_wait then
-				local since2 = sum - push_wait
-				vert += math.max(lift * since2 - plr_grav * (0.5 * since2 * since2), 0)
-			end
-			return Vector3.new(base_pos.X + flat_shift.X, vert, base_pos.Z + flat_shift.Z)
-		end
-		t2 = calc_move_t(from2, shot_spd, shot_accel, pos_at_t, lo_t)
-	elseif key_route then
-		pos_at_t = function(val)
-			local sum = lag + val
-			local shift = key_displacement(key_route, sum)
-			local vert
-			if landing_t and ground_y2 and sum >= landing_t then
-				vert = ground_y2
-			else
-				vert = foe_pos.Y + foe_vel.Y * sum + foe_accel.Y * (0.5 * sum * sum)
-				if ground_y2 then
-					vert = math.max(vert, ground_y2 - 1)
-				end
-			end
-			return Vector3.new(foe_pos.X + shift.X, vert, foe_pos.Z + shift.Z)
-		end
-		ahead_trust = 1
-		t2 = calc_move_t(from2, shot_spd, shot_accel, pos_at_t, lo_t)
-	elseif rhythm and rhythm.period and (rhythm.seen or 0) >= 2 then
-		local phase = math.max(workspace:GetServerTimeNow() - rhythm.time, 0)
-		local prev = rhythm_displacement(rhythm, phase)
-		pos_at_t = function(val)
-			local sum = lag + val
-			local shift = rhythm_displacement(rhythm, phase + sum) - prev
-			local vert
-			if landing_t and ground_y2 and sum >= landing_t then
-				vert = ground_y2
-			else
-				vert = foe_pos.Y + foe_vel.Y * sum + foe_accel.Y * (0.5 * sum * sum)
-			end
-			return Vector3.new(foe_pos.X + shift.X, vert, foe_pos.Z + shift.Z)
-		end
-		ahead_trust = 1
-		t2 = calc_move_t(from2, shot_spd, shot_accel, pos_at_t, lo_t)
-	elseif zig_mid then
-		local base_pos = foe_pos
-		local base_vert = foe_vel.Y
-		local flat = zig_vel
-		local mid, left = zig_mid, zig_left
-		pos_at_t = function(val)
-			local sum = lag + val
-			local shift = flat * zig_displacement(sum, left, mid)
-			local vert
-			if landing_t and ground_y2 and sum >= landing_t then
-				vert = ground_y2
-			else
-				vert = base_pos.Y + base_vert * sum + foe_accel.Y * (0.5 * sum * sum)
-			end
-			return Vector3.new(base_pos.X + shift.X, vert, base_pos.Z + shift.Z)
-		end
-		t2 = calc_move_t(from2, shot_spd, shot_accel, pos_at_t, lo_t)
-	elseif turn_rate then
-		local base_pos = foe_pos
-		local base_vert = foe_vel.Y
-		local spd_along = flat_vel.Magnitude
-		local unit = flat_vel.Unit
-		local normal = Vector3.new(-unit.Z, 0, unit.X)
-		local radius = spd_along / turn_rate
-		local sweep_limit = math.min(2.6 / math.abs(turn_rate), 0.1 * (move.turnSeen or 4))
-		pos_at_t = function(val)
-			local sum = lag + val
-			local swept = math.min(sum, sweep_limit) * turn_rate
-			local shift = unit * (radius * math.sin(swept)) + normal * (radius * (1 - math.cos(swept)))
-			if sum > sweep_limit then
-				local heading = unit * math.cos(swept) + normal * math.sin(swept)
-				shift += heading * (spd_along * (sum - sweep_limit))
-			end
-			local vert
-			if landing_t and ground_y2 and sum >= landing_t then
-				vert = ground_y2
-			else
-				vert = base_pos.Y + base_vert * sum + foe_accel.Y * (0.5 * sum * sum)
-			end
-			return Vector3.new(base_pos.X + shift.X, vert, base_pos.Z + shift.Z)
-		end
-		t2 = calc_move_t(from2, shot_spd, shot_accel, pos_at_t, lo_t)
-	else
-		if lag > epsilon then
-			local flat_t = stop_t and math.min(lag, stop_t) or lag
-			local flat_shift = flat_vel * flat_t + flat_accel * (0.5 * flat_t * flat_t)
-			foe_core_pos += flat_shift
-			foe_pos += flat_shift
-			if stop_t and lag >= stop_t then
-				foe_vel = Vector3.new(0, foe_vel.Y, 0)
-				flat_vel = Vector3.zero
-				flat_accel = Vector3.zero
-				stop_t = nil
-			else
-				flat_vel += flat_accel * lag
-				foe_vel = Vector3.new(flat_vel.X, foe_vel.Y, flat_vel.Z)
-				if stop_t then
-					stop_t -= lag
-				end
-			end
-
-			if landing_t and lag >= landing_t then
-				foe_pos = Vector3.new(foe_pos.X, ground_y2, foe_pos.Z)
-				foe_vel = Vector3.new(foe_vel.X, 0, foe_vel.Z)
-				foe_accel = Vector3.zero
-				landing_t = nil
-			else
-				local vert_shift = Vector3.new(0, foe_vel.Y * lag + foe_accel.Y * (0.5 * lag * lag), 0)
-				foe_core_pos += vert_shift
-				foe_pos += vert_shift
-				foe_vel += Vector3.new(0, foe_accel.Y * lag, 0)
-				if landing_t then
-					landing_t -= lag
-				end
-			end
-		end
-
-		local displacement = foe_pos - from2
-		if displacement:Dot(displacement) <= epsilon then
-			return foe_pos, foe_pos, 0
-		end
-
-		local relative_accel = foe_accel - shot_accel
-		if stop_t then
-			pos_at_t = function(val)
-				local flat_t = math.min(val, stop_t)
-				local flat_shift = flat_vel * flat_t + flat_accel * (0.5 * flat_t * flat_t)
-				local vert = landing_t and val >= landing_t
-					and ground_y2
-					or foe_pos.Y + foe_vel.Y * val + foe_accel.Y * (0.5 * val * val)
-				return Vector3.new(foe_pos.X + flat_shift.X, vert, foe_pos.Z + flat_shift.Z)
-			end
-			t2 = calc_move_t(from2, shot_spd, shot_accel, pos_at_t, lo_t)
-		else
-			t2 = calc_intercept_t(displacement, foe_vel, relative_accel, shot_spd, lo_t)
-		end
-		if not pos_at_t and landing_t and (not t2 or t2 > landing_t) then
-			local landed_pos = Vector3.new(foe_pos.X, ground_y2, foe_pos.Z)
-			local landed_vel = Vector3.new(foe_vel.X, 0, foe_vel.Z)
-			t2 = calc_intercept_t(landed_pos - from2, landed_vel, -shot_accel, shot_spd, math.max(landing_t, lo_t or 0))
-		end
-	end
-
-	if t2 and valid_number(t2) and t2 > epsilon then
-		local future_foe
-		if pos_at_t then
-			future_foe = pos_at_t(t2)
-		elseif landing_t and t2 > landing_t then
-			future_foe = Vector3.new(
-				foe_pos.X + foe_vel.X * t2,
-				ground_y2,
-				foe_pos.Z + foe_vel.Z * t2
-			)
-		else
-			future_foe = foe_pos + foe_vel * t2 + foe_accel * (0.5 * t2 * t2)
-		end
-		local fire_vel = (future_foe - from2 - shot_accel * (0.5 * t2 * t2)) / t2
-		if ground_limit and valid_vector(future_foe) and future_foe.Y < ground_limit then
-			future_foe = Vector3.new(future_foe.X, ground_limit, future_foe.Z)
-			local ground_vel, ground_t = calc_static_fire(from2, future_foe, shot_spd, shot_accel)
-			if ground_vel and ground_t then
-				fire_vel, t2 = ground_vel, ground_t
-			end
-		end
-		local rise_log = move.state and move.state.riseLog
-		if rise_log and #rise_log >= 4 and ground_limit and not move.knockback and not move.flying and foe_vel.Y > 2
-			and (seen_vel * flat_mask).Magnitude < 8 and foe_core_pos.Y + foe_shift.Y - ground_limit <= 1.5 and valid_vector(future_foe) then
-			local first, last = rise_log[1], rise_log[#rise_log]
-			local span = last[2] - first[2]
-			local rate = span >= 0.3 and (last[1] - first[1]) / span or 0
-			if rate > 4 then
-				local tower_y = foe_core_pos.Y + foe_shift.Y + rate * (lag + t2)
-				if future_foe.Y < tower_y then
-					future_foe = Vector3.new(future_foe.X, tower_y, future_foe.Z)
-					local tower_vel, tower_t = calc_static_fire(from2, future_foe, shot_spd, shot_accel)
-					if tower_vel and tower_t then
-						fire_vel, t2 = tower_vel, tower_t
-					end
-				end
-			end
-		end
-		if climb_step and hop_period and hop_period > 0 and move.state and move.state.jumpBase and move.state.jumpStart and valid_vector(future_foe) then
-			local since = math.max(workspace:GetServerTimeNow() - move.state.jumpStart + lag + t2, 0)
-			local cycles = math.floor(since / hop_period)
-			local phase = since - cycles * hop_period
-			local climb_jump = move.state.jumpVelocity or 42.6
-			local climb_y = move.state.jumpBase + foe_shift.Y + cycles * climb_step + math.max(climb_jump * phase - 0.5 * plr_grav * phase * phase, 0)
-			if future_foe.Y < climb_y then
-				future_foe = Vector3.new(future_foe.X, climb_y, future_foe.Z)
-				local climb_vel, climb_t = calc_static_fire(from2, future_foe, shot_spd, shot_accel)
-				if climb_vel and climb_t then
-					fire_vel, t2 = climb_vel, climb_t
-				end
-			end
-		end
-		if zig_mid and zig_vel and not move.knockback and valid_vector(future_foe) then
-			local weight = math.clamp((lag + t2) / zig_mid - 1, 0, 1)
-			if weight > 0 then
-				local center = seen_pos + zig_vel * (zig_left - zig_mid * 0.5)
-				local blended = Vector3.new(future_foe.X, 0, future_foe.Z):Lerp(Vector3.new(center.X, 0, center.Z), weight)
-				future_foe = Vector3.new(blended.X, future_foe.Y, blended.Z)
-				local zig_fire, zig_t = calc_static_fire(from2, future_foe, shot_spd, shot_accel)
-				if zig_fire and zig_t then
-					fire_vel, t2 = zig_fire, zig_t
-				end
-			end
-		end
-		local hop_state = move.state
-		if not climb_step and ground_limit and not move.knockback and not move.flying and plr_grav > 0 and hop_state and (hop_state.jumpSeen or 0) >= 2 and hop_state.jumpPeriod and hop_state.jumpStart and valid_vector(future_foe) then
-			local period = hop_state.jumpPeriod
-			local jv = hop_state.jumpVelocity or 42.6
-			local since = workspace:GetServerTimeNow() - hop_state.jumpStart + lag + t2
-			if period > 0 and since < period * 3 then
-				local phase = since % period
-				local air_t = 2 * jv / plr_grav
-				local arc = phase < air_t and math.max(jv * phase - 0.5 * plr_grav * phase * phase, 0) or 0
-				local hop_y = ground_limit + arc
-				if future_foe.Y < hop_y - 0.3 then
-					future_foe = Vector3.new(future_foe.X, hop_y, future_foe.Z)
-					local hop_fire, hop_t = calc_static_fire(from2, future_foe, shot_spd, shot_accel)
-					if hop_fire and hop_t then
-						fire_vel, t2 = hop_fire, hop_t
-					end
-				end
-			end
-		end
-		if foe_accel.Y < 0 and valid_vector(future_foe) and (not ground_limit or future_foe.Y > ground_limit + 0.05) then
-			local fall_g = -foe_accel.Y
-			local span = lag + t2
-			local vy0 = foe_vel.Y
-			if vy0 - fall_g * span < -TERMINAL_FALL then
-				local t_cap = math.max((vy0 + TERMINAL_FALL) / fall_g, 0)
-				local free = vy0 * span - 0.5 * fall_g * span * span
-				local capped = vy0 * t_cap - 0.5 * fall_g * t_cap * t_cap - TERMINAL_FALL * (span - t_cap)
-				local lift = capped - free
-				if lift > 0.05 then
-					future_foe = future_foe + Vector3.new(0, lift, 0)
-					local cap_vel, cap_t = calc_static_fire(from2, future_foe, shot_spd, shot_accel)
-					if cap_vel and cap_t then
-						fire_vel, t2 = cap_vel, cap_t
-					end
-				end
-			end
-		end
-
-		local trust = ahead_trust
-		if trust < 1 and valid_vector(future_foe) then
-			local present = pos_at_t and pos_at_t(0) or foe_pos
-			if not valid_vector(present) then
-				present = foe_pos
-			end
-			local damped = Vector3.new(
-				present.X + (future_foe.X - present.X) * trust,
-				future_foe.Y,
-				present.Z + (future_foe.Z - present.Z) * trust
-			)
-			local damped_vel, damped_t = calc_static_fire(from2, damped, shot_spd, shot_accel)
-			if damped_vel and damped_t then
-				future_foe, fire_vel, t2 = damped, damped_vel, damped_t
-			end
-		end
-		local forecast_t = t2
-		local bucket = t2 + lag < 0.3 and 1 or t2 + lag < 0.7 and 2 or 3
-		local candidates = {
-			future_foe - foe_shift,
-			seen_pos + seen_vel * (lag + t2) - foe_shift,
-			seen_pos + seen_vel * lag - foe_shift
-		}
-		local scores = move.state and move.state.scores and move.state.scores[bucket]
-		if scores and scores.count >= 5 and scores[1] > 1 and not key_route and not move.knockback and not move.expectedImpulse and not (rhythm and rhythm.period and (rhythm.seen or 0) >= 2) then
-			local selected, loss = 1, scores[1] * 0.8
-			for i2 = 2, 3 do
-				if scores[i2] < loss then
-					selected, loss = i2, scores[i2]
-				end
-			end
-			if selected ~= 1 then
-				local vel = selected == 2 and seen_vel * flat_mask or Vector3.zero
-				local present = seen_pos + seen_vel * lag
-				local function alternative(val)
-					local vert
-					if pos_at_t then
-						vert = pos_at_t(val).Y
-					elseif landing_t and val >= landing_t then
-						vert = ground_y2
-					else
-						vert = foe_pos.Y + foe_vel.Y * val + foe_accel.Y * (0.5 * val * val)
-					end
-					local point = present + vel * val
-					return Vector3.new(point.X, vert, point.Z)
-				end
-				local solved = calc_move_t(from2, shot_spd, shot_accel, alternative, lo_t)
-				if solved then
-					t2 = solved
-					future_foe = alternative(t2)
-					fire_vel = (future_foe - from2 - shot_accel * (0.5 * t2 * t2)) / t2
-				end
-			end
-		end
-		if valid_vector(future_foe)
-			and valid_vector(fire_vel)
-			and math.abs(fire_vel.Magnitude - shot_spd) < math.max(0.05, shot_spd * 0.002)
-		then
-			local track = move.state
-			if track then
-				local now2 = workspace:GetServerTimeNow()
-				track.lastSolution = {
-					gravity = grav,
-					impact = future_foe,
-					origin = from2,
-					projectileSpeed = shot_spd,
-					targetPosition = answer_foe_pos,
-					time = now2,
-					travelTime = t2,
-					velocity = fire_vel
-				}
-				if now2 - (track.gradeTime or -math.huge) >= 0.1 then
-					track.gradeTime = now2
-					track.pending = track.pending or {}
-					if #track.pending >= 16 then
-						table.remove(track.pending, 1)
-					end
-					table.insert(track.pending, {
-						arrival = now2 + forecast_t + lag,
-						horizon = forecast_t + lag,
-						position = candidates[1],
-						candidates = candidates,
-						bucket = bucket
-					})
-				end
-			end
-			return from2 + fire_vel, future_foe, t2
-		end
-	end
-
-	local last_answer = move.state and move.state.lastSolution
-	if last_answer
-		and not move.changed
-		and not move.knockback
-		and workspace:GetServerTimeNow() - last_answer.time < 0.08
-		and math.abs(last_answer.projectileSpeed - shot_spd) < 0.01
-		and math.abs(last_answer.gravity - grav) < 0.01
-		and (last_answer.origin - from2).Magnitude < 4
-		and (last_answer.targetPosition - answer_foe_pos).Magnitude < 6
-	then
-		return from2 + last_answer.velocity, last_answer.impact, last_answer.travelTime
-	end
-
-	if strict then
-		return nil
-	end
-	return foe_pos, foe_pos
+local function PatternDisplacement(Pattern, Elapsed: number)
+    local Samples: {Vector3} = Pattern.samples
+    local Count, Period = #Samples, Pattern.period
+    local Phase: number = Elapsed / PatternInterval
+    local Cycles: number = math.floor(Phase / Period)
+    Phase -= Cycles * Period
+    local Index: number = math.floor(Phase)
+    local Position: Vector3 = Samples[Count - Period + Index]:Lerp(Samples[Count - Period + Index + 1], Phase - Index)
+    local Drift: Vector3 = Samples[Count] - Samples[Count - Period]
+    return Position - Samples[Count - Period] + Drift * Cycles
 end
 
-aimlib.GetSpawnPosition = function(position_from, aim_point, rel_x, rel_y, rel_z)
-	if typeof(position_from) ~= 'Vector3' or typeof(aim_point) ~= 'Vector3' then
-		return position_from
-	end
-	if (aim_point - position_from).Magnitude <= 1e-6 then
-		return position_from
-	end
-	return (CFrame.new(position_from, aim_point) * CFrame.new(rel_x or 0.8, rel_y or -0.6, rel_z or 0)).Position
+local InputDelay: number = 0.18
+local InputDelaySeen: number = 0
+local InputHistory: number = 1
+local InputFresh: number = 0.25
+
+UpdateInputs = function(State, Humanoid: Humanoid?, Time: number, Velocity: Vector3, Knockback)
+    local Move = Humanoid and Humanoid.MoveDirection
+    if not ValidVector(Move) then
+        State.inputs = nil
+        return
+    end
+
+    Move = Move * HorizontalMask
+    local Inputs = State.inputs
+    if not Inputs then
+        Inputs = {}
+        State.inputs = Inputs
+    end
+
+    local Last = Inputs[#Inputs]
+    if not Last or (Last.move - Move).Magnitude > 1e-3 then
+        table.insert(Inputs, {move = Move, time = Time})
+    end
+    while #Inputs > 2 and Inputs[2].time < Time - InputHistory do
+        table.remove(Inputs, 1)
+    end
+    State.inputTime = Time
+
+    local Speed: number = Velocity.Magnitude
+    if not Knockback and Speed > 8 and Speed < 60 and Move.Magnitude > 0.5 then
+        State.cruise = State.cruise and State.cruise + (Speed - State.cruise) * 0.1 or Speed
+    end
+
+    local Change = State.inputChange
+    if Change then
+        if Knockback or Time - Change.time > 0.5 then
+            State.inputChange = nil
+        elseif Speed > 4 and Velocity.Unit:Dot(Change.direction) > 0.8 then
+            local Delay: number = Time - Change.time
+            if Delay > 0.03 and Delay < 0.45 then
+                InputDelay += (Delay - InputDelay) * 0.1
+                InputDelaySeen += 1
+            end
+            State.inputChange = nil
+        end
+    end
+
+    if Last and Last.move ~= Move and Last.move.Magnitude > 0.5 and Move.Magnitude > 0.5 and Last.move.Unit:Dot(Move.Unit) < 0.3 then
+        if Speed < 4 or Velocity.Unit:Dot(Move.Unit) < 0.3 then
+            State.inputChange = {direction = Move.Unit, time = Time}
+        end
+    end
 end
 
-aimlib.GetLatencyLead = function()
-	return math.clamp(aimlib.getlag() * 0.5 + 0.04, 0.02, 0.35)
+local function GetInputPath(State, Now: number)
+    local Inputs = State and State.inputs
+    if not Inputs or #Inputs == 0 or Now - (State.inputTime or -math.huge) > InputFresh then
+        return nil
+    end
+
+    local Speed: number = math.clamp(State.cruise or 20, 8, 60)
+    local Start: number = Now - InputDelay
+    local First: number = 1
+    for i: number = #Inputs, 1, -1 do
+        if Inputs[i].time <= Start then
+            First = i
+            break
+        end
+    end
+
+    local Path = {{0, Inputs[First].move * Speed}}
+    for i: number = First + 1, #Inputs do
+        table.insert(Path, {Inputs[i].time - Start, Inputs[i].move * Speed})
+    end
+    return Path
 end
 
-local inner_solve = aimlib.SolveTrajectory
-aimlib.SolveTrajectory = function(from, spd, grav, foe_pos, foe_vel, plr_grav, tall, hop, cast, inair, core_pos, core, lo_t, strict, ...)
-	spd = tonumber(spd) or 0
-	if spd > 0 and typeof(from) == 'Vector3' and typeof(foe_pos) == 'Vector3' and typeof(foe_vel) == 'Vector3' and foe_vel.Y < -2 and inair ~= false then
-		local below = aimlib.Raycast(foe_pos - Vector3.new(0, 4, 0), Vector3.new(0, -400, 0), cast)
-		local core_inst = typeof(core) == 'Instance' and core or typeof(core_pos) == 'Instance' and core_pos or nil
-		local track = core_inst and foe_move[core_inst]
-		local base_y = typeof(core_pos) == 'Vector3' and core_pos.Y or core_inst and core_inst.Position.Y or foe_pos.Y
-		local fall_g = math.max(tonumber(plr_grav) or workspace.Gravity, 1)
-		local jumped = track and track.jumpStart and track.jumpBase
-			and workspace:GetServerTimeNow() - track.jumpStart < 2 * (track.jumpVelocity or 42.6) / fall_g + 0.3
-			and base_y > track.jumpBase - 3
-		if not below and not jumped then
-			local g = tonumber(plr_grav) or workspace.Gravity
-			local drop = tonumber(grav) or 0
-			local lead = math.clamp(aimlib.getlag() * 0.5 + 0.03, 0.02, 0.3)
-			local t = (foe_pos - from).Magnitude / spd
-			local aim, spot = foe_pos, foe_pos
-			for _ = 1, 8 do
-				local tt = t + lead
-				local fall = foe_vel.Y * tt - 0.5 * g * tt * tt
-				if g > 0 and foe_vel.Y - g * tt < -TERMINAL_FALL then
-					local t_cap = math.max((foe_vel.Y + TERMINAL_FALL) / g, 0)
-					fall = foe_vel.Y * t_cap - 0.5 * g * t_cap * t_cap - TERMINAL_FALL * (tt - t_cap)
-				end
-				spot = foe_pos + Vector3.new(foe_vel.X * tt, fall, foe_vel.Z * tt)
-				local need = spot - from + Vector3.new(0, 0.5 * drop * t * t, 0)
-				aim = from + need
-				t = need.Magnitude / spd
-			end
-			return aim, spot, t
-		end
-	end
-	return inner_solve(from, spd, grav, foe_pos, foe_vel, plr_grav, tall, hop, cast, inair, core_pos, core, lo_t, strict, ...)
+local function InputDisplacement(Path, Elapsed: number)
+    local Offset: Vector3 = Vector3.zero
+    for i: number, v in Path do
+        local From: number = v[1]
+        if Elapsed <= From then
+            break
+        end
+        local Following = Path[i + 1]
+        local To: number = Following and math.min(Following[1], Elapsed) or Elapsed
+        Offset += v[2] * (To - From)
+    end
+    return Offset
 end
 
-return aimlib
+function Prediction.getInputDelay()
+    return InputDelay, InputDelaySeen
+end
+
+local SolveMotionTime = function(Origin: Vector3, Speed: number, ProjectileAcceleration: Vector3, PositionAtTime: (number) -> Vector3, Minimum: number?)
+    local function Evaluate(Time: number)
+        local Offset: Vector3 = PositionAtTime(Time) - Origin - ProjectileAcceleration * (0.5 * Time * Time)
+        return Offset:Dot(Offset) - Speed * Speed * Time * Time
+    end
+
+    local Low: number = Minimum or 0
+    local LowValue: number = Evaluate(Low)
+    if not ValidNumber(LowValue) then
+        return
+    end
+    local Distance: number = (PositionAtTime(Low) - Origin).Magnitude
+    local Start: number = Low
+    local Maximum: number = math.min(math.max(Distance / Speed * 4 + 1, Low + 2), 12)
+    for Step: number = 1, 72 do
+        local Alpha: number = Step / 72
+        local High: number = Start + (Maximum - Start) * math.pow(Alpha, 1.35)
+        local HighValue: number = Evaluate(High)
+        if not ValidNumber(HighValue) then
+            return
+        end
+        if math.abs(HighValue) < math.max(1e-7, Speed * Speed * High * High * 1e-7) then
+            return High
+        end
+        if (HighValue > 0) ~= (LowValue > 0) then
+            for _ = 1, 60 do
+                local Middle: number = (Low + High) * 0.5
+                if (Evaluate(Middle) > 0) == (LowValue > 0) then
+                    Low = Middle
+                else
+                    High = Middle
+                end
+            end
+            return High
+        end
+        Low = High
+        LowValue = HighValue
+    end
+end
+
+local SolveInterceptTime = function(Displacement: Vector3, Velocity: Vector3, Acceleration: Vector3, Speed: number, Minimum: number?)
+    Minimum = Minimum or 0
+    local HalfAcceleration: Vector3 = Acceleration * 0.5
+    if HalfAcceleration:Dot(HalfAcceleration) < Epsilon then
+        local A: number = Velocity:Dot(Velocity) - Speed * Speed
+        local B: number = 2 * Velocity:Dot(Displacement)
+        local C: number = Displacement:Dot(Displacement)
+        if math.abs(A) < Epsilon then
+            local Time: number? = math.abs(B) > Epsilon and -C / B or nil
+            return Time and Time > math.max(Epsilon, Minimum) and Time or nil
+        end
+
+        local Discriminant: number = B * B - 4 * A * C
+        local Tolerance: number = Epsilon * (B * B + math.abs(4 * A * C) + 1)
+        if Discriminant < -Tolerance then
+            return
+        end
+
+        local Root: number = math.sqrt(math.max(Discriminant, 0))
+        local Q: number = -0.5 * (B + (B >= 0 and Root or -Root))
+        local First: number? = Q / A
+        local Second: number? = math.abs(Q) > Epsilon and C / Q or nil
+        First = First and First > math.max(Epsilon, Minimum) and First or nil
+        Second = Second and Second > math.max(Epsilon, Minimum) and Second or nil
+        if First and Second then
+            return math.min(First, Second)
+        end
+        return First or Second
+    end
+
+    local C4: number = HalfAcceleration:Dot(HalfAcceleration)
+    local C3: number = 2 * HalfAcceleration:Dot(Velocity)
+    local C2: number = 2 * HalfAcceleration:Dot(Displacement) + Velocity:Dot(Velocity) - Speed * Speed
+    local C1: number = 2 * Velocity:Dot(Displacement)
+    local C0: number = Displacement:Dot(Displacement)
+    local Root0, Root1, Root2 = SolveCubic(4 * C4, 3 * C3, 2 * C2, C1)
+    local Critical: {number} = {}
+    if ValidNumber(Root0) and Root0 > Minimum then
+        table.insert(Critical, Root0)
+    end
+    if ValidNumber(Root1) and Root1 > Minimum then
+        table.insert(Critical, Root1)
+    end
+    if ValidNumber(Root2) and Root2 > Minimum then
+        table.insert(Critical, Root2)
+    end
+    table.sort(Critical)
+
+    local function Evaluate(Time: number)
+        return ((((C4 * Time + C3) * Time + C2) * Time + C1) * Time + C0)
+    end
+
+    local function Tolerance(Time: number)
+        return math.max(1e-7, Speed * Speed * Time * Time * 1e-7)
+    end
+
+    local function Bisect(Low: number, High: number, LowValue: number)
+        for _ = 1, 60 do
+            local Middle: number = (Low + High) * 0.5
+            local Value: number = Evaluate(Middle)
+            if (Value > 0) == (LowValue > 0) then
+                Low = Middle
+                LowValue = Value
+            else
+                High = Middle
+            end
+        end
+        return High
+    end
+
+    local Previous: number = Minimum
+    local PreviousValue: number = Evaluate(Previous)
+    for _, Time: number in Critical do
+        local Value: number = Evaluate(Time)
+        if PreviousValue * Value < 0 then
+            return Bisect(Previous, Time, PreviousValue)
+        end
+        if math.abs(Value) <= Tolerance(Time) then
+            return Time
+        end
+        Previous = Time
+        PreviousValue = Value
+    end
+
+    if PreviousValue < 0 then
+        local High: number = math.max(Previous * 2, Previous + 1)
+        local HighValue: number = Evaluate(High)
+        while HighValue < 0 do
+            High *= 2
+            HighValue = Evaluate(High)
+        end
+        return Bisect(Previous, High, PreviousValue)
+    end
+    return
+end
+
+local StrafeDisplacement = function(Elapsed: number, Remaining: number, Half: number)
+    local Phase: number = Half - Remaining
+    local Future: number = (Phase + Elapsed) % (Half * 2)
+    return (Future <= Half and Future or Half * 2 - Future) - Phase
+end
+
+local SolveLandingTime = function(StartY: number, FloorY: number, VerticalVelocity: number, PlayerGravity: number)
+    local Height: number = StartY - FloorY
+    if Height <= Epsilon and VerticalVelocity <= 0 then
+        return nil, true
+    end
+
+    local Discriminant: number = VerticalVelocity * VerticalVelocity + 2 * PlayerGravity * Height
+    if Discriminant < 0 then
+        return nil
+    end
+
+    local Landing: number = (VerticalVelocity + math.sqrt(Discriminant)) / PlayerGravity
+    return ValidNumber(Landing) and Landing > Epsilon and Landing or nil
+end
+
+local function SolveStaticLaunch(Origin: Vector3, Target: Vector3, Speed: number, Acceleration: Vector3)
+    local Delta: Vector3 = Target - Origin
+    if Speed <= Epsilon then
+        return
+    end
+
+    local Pull: number = -Acceleration.Y
+    if math.abs(Pull) <= Epsilon then
+        local Distance: number = Delta.Magnitude
+        if Distance <= Epsilon then
+            return
+        end
+        local Time: number = Distance / Speed
+        return Delta / Time, Time
+    end
+
+    local A: number = 0.25 * Pull * Pull
+    local B: number = (Pull * Delta.Y) - (Speed * Speed)
+    local C: number = Delta:Dot(Delta)
+    local Discriminant: number = (B * B) - (4 * A * C)
+    if Discriminant < 0 then
+        return
+    end
+
+    local Root: number = math.sqrt(Discriminant)
+    local First, Second = (-B - Root) / (2 * A), (-B + Root) / (2 * A)
+    local Squared: number? = First > Epsilon and First or (Second > Epsilon and Second or nil)
+    if not Squared then
+        return
+    end
+
+    local Time: number = math.sqrt(Squared)
+    if not ValidNumber(Time) or Time <= Epsilon then
+        return
+    end
+
+    local Velocity: Vector3 = (Delta + Vector3.new(0, 0.5 * Pull * Time * Time, 0)) / Time
+    if not ValidVector(Velocity) then
+        return
+    end
+
+    return Velocity, Time
+end
+
+local CoverLift: number = 2
+local AimLift: number = 0.5
+
+Prediction.SolveTrajectory = function(Origin, ProjectileSpeed, Gravity, TargetPosition, TargetVelocity, PlayerGravity, PlayerHeight, PlayerJump, Params, TargetAirborne, TargetRootPosition, TargetRoot, MinimumTime, Strict)
+    ResolveShots()
+    TargetVelocity = TargetVelocity or Vector3.zero
+    ProjectileSpeed = tonumber(ProjectileSpeed) or 0
+    Gravity = tonumber(Gravity) or 0
+    PlayerGravity = tonumber(PlayerGravity) or 0
+    PlayerHeight = tonumber(PlayerHeight) or 0
+    if typeof(TargetRootPosition) == "Instance" and TargetRootPosition:IsA("BasePart") then
+        TargetRoot = TargetRootPosition
+        TargetRootPosition = TargetRoot.Position
+    end
+    if not ValidVector(Origin)
+        or not ValidVector(TargetPosition)
+        or not ValidVector(TargetVelocity)
+        or not ValidNumber(ProjectileSpeed)
+        or ProjectileSpeed <= Epsilon
+        or not ValidNumber(Gravity)
+        or not ValidNumber(PlayerGravity)
+        or not ValidNumber(PlayerHeight)
+    then
+        local State = TargetRoot and TargetMotion[TargetRoot]
+        local LastSolution = State and State.lastSolution
+        local CurrentPosition = typeof(TargetRoot) == "Instance" and TargetRoot:IsA("BasePart") and TargetRoot.Position
+        if LastSolution
+            and ValidVector(Origin)
+            and ValidVector(CurrentPosition)
+            and workspace:GetServerTimeNow() - LastSolution.time < 0.08
+            and math.abs(LastSolution.projectileSpeed - ProjectileSpeed) < 0.01
+            and math.abs(LastSolution.gravity - Gravity) < 0.01
+            and (LastSolution.origin - Origin).Magnitude < 4
+            and (LastSolution.targetPosition - CurrentPosition).Magnitude < 6
+        then
+            return Origin + LastSolution.velocity, LastSolution.impact, LastSolution.travelTime
+        end
+        if Strict then
+            return nil
+        end
+        return TargetPosition, TargetPosition
+    end
+    if not ValidVector(TargetRootPosition) then
+        TargetRootPosition = TargetPosition
+    end
+    if (TargetPosition - TargetRootPosition).Magnitude < 0.1 then
+        TargetPosition += Vector3.new(0, AimLift, 0)
+    end
+    local TargetOffset: Vector3 = TargetPosition - TargetRootPosition
+    if type(TargetAirborne) ~= "boolean" then
+        TargetAirborne = nil
+    end
+    if TargetAirborne == nil then
+        TargetAirborne = math.abs(TargetVelocity.Y) > 0.01
+    end
+
+    local Motion = GetTargetMotion(TargetRoot, TargetRootPosition, TargetVelocity, TargetAirborne, PlayerGravity)
+    if Motion.invalid and Strict then
+        return nil
+    end
+    TargetRootPosition = Motion.position
+    TargetPosition = TargetRootPosition + TargetOffset
+    TargetVelocity = Motion.velocity
+    local SolutionTargetPosition: Vector3 = TargetRootPosition
+    local ObservedPosition, ObservedVelocity = TargetPosition, TargetVelocity
+    if ResidualSamples >= 8 then
+        local Lead: Vector3 = TargetVelocity * HorizontalMask
+        if Lead.Magnitude > 6 then
+            TargetPosition -= Lead.Unit * math.clamp(ResidualSpread * 0.5, 0, 2)
+        end
+    end
+    local LeadConfidence: number = 1
+    local MissRate = Motion.missRate
+    if MissRate and MissRate > Epsilon and not Motion.knockback then
+        local Speed: number = (TargetVelocity * HorizontalMask).Magnitude
+        if Speed > Epsilon then
+            LeadConfidence = (Speed * Speed) / (Speed * Speed + MissRate * MissRate)
+        end
+    end
+    local TargetAcceleration: Vector3 = Vector3.zero
+    if PlayerGravity > 0 and (TargetAirborne or TargetVelocity.Y < -1) and not Motion.flying then
+        TargetAcceleration = Vector3.new(0, -PlayerGravity, 0)
+    end
+    local HorizontalAcceleration: Vector3 = Motion.acceleration
+    local HorizontalVelocity: Vector3 = TargetVelocity * HorizontalMask
+    local StopTime: number?
+    if HorizontalAcceleration.Magnitude > Epsilon and HorizontalVelocity.Magnitude > Epsilon then
+        local Slowdown: number = HorizontalAcceleration:Dot(HorizontalVelocity.Unit)
+        StopTime = math.abs(Slowdown) > Epsilon and -HorizontalVelocity.Magnitude / Slowdown or nil
+        if not ValidNumber(StopTime) or StopTime <= Epsilon or StopTime > 0.35 then
+            HorizontalAcceleration = Vector3.zero
+            StopTime = nil
+        end
+    end
+
+    local StrafeHalf, StrafeRemaining, StrafeVelocity
+    if Motion.strafeHalf and (Motion.strafeSeen or 0) >= 2 then
+        if HorizontalVelocity.Magnitude > 4 then
+            StrafeHalf, StrafeVelocity = Motion.strafeHalf, HorizontalVelocity
+        elseif Motion.strafeDirection and (Motion.strafeSpeed or 0) > 4 then
+            StrafeHalf, StrafeVelocity = Motion.strafeHalf, Motion.strafeDirection * Motion.strafeSpeed
+        end
+        if StrafeHalf then
+            StrafeRemaining = math.clamp(StrafeHalf - (Motion.strafeElapsed or 0), 0, StrafeHalf)
+        end
+    end
+
+    local TurnRate: number?
+    if not StrafeHalf
+        and (Motion.turnSeen or 0) >= 4
+        and ValidNumber(Motion.turnRate)
+        and HorizontalVelocity.Magnitude > 5
+        and HorizontalAcceleration.Magnitude <= Epsilon
+    then
+        TurnRate = math.clamp(Motion.turnRate, -5, 5)
+        if math.abs(TurnRate) < 0.25 then
+            TurnRate = nil
+        end
+    end
+
+    local JumpVelocity, JumpPeriod, ClimbStep
+    if not PlayerJump and Motion.state and (Motion.state.jumpSeen or 0) >= 2 and Motion.state.jumpPeriod and workspace:GetServerTimeNow() - (Motion.state.jumpStart or 0) < Motion.state.jumpPeriod * 1.5 then
+        PlayerJump = Motion.state.jumpVelocity
+    end
+    if not PlayerJump and (TargetVelocity * HorizontalMask).Magnitude > 8 then
+        PlayerJump = 42.6
+    end
+    if not PlayerJump and Motion.state and Motion.state.leaping then
+        PlayerJump = Motion.state.jumpVelocity or 42.6
+    end
+    if ValidNumber(PlayerJump) and PlayerJump > 0 and PlayerGravity > 0 and not Motion.flying then
+        JumpVelocity = PlayerJump
+        local Observed = Motion.state and Motion.state.jumpVelocity
+        if ValidNumber(Observed) and Observed > 0 then
+            JumpVelocity = math.clamp(Observed, PlayerJump * 0.6, PlayerJump * 1.6)
+        end
+        local Period = Motion.state and Motion.state.jumpPeriod
+        if ValidNumber(Period) and Period > 0 then
+            JumpPeriod = Period
+        end
+        local Climb = Motion.state and Motion.state.climbStep
+        if JumpPeriod
+            and ValidNumber(Climb)
+            and (Motion.state.climbSeen or 0) >= 2
+            and Climb < JumpVelocity * JumpVelocity / (2 * PlayerGravity)
+            and workspace:GetServerTimeNow() - (Motion.state.jumpStart or -math.huge) < JumpPeriod * 2
+        then
+            ClimbStep = Climb
+        end
+    end
+
+    local GroundY, LandingTime, FloorLimit
+    if PlayerHeight > 0 then
+        local FloorY: number? = TraceFloor(TargetRootPosition, Params, TargetRoot)
+        if FloorY then
+            FloorLimit = FloorY + PlayerHeight + TargetOffset.Y
+        end
+        if FloorY and (TargetAcceleration.Y < 0 or JumpVelocity) and not Motion.flying then
+            local Landing, Grounded = SolveLandingTime(TargetRootPosition.Y, FloorY + PlayerHeight, TargetVelocity.Y, PlayerGravity)
+            local Horizontal: Vector3 = TargetVelocity * HorizontalMask
+            local FloorPath = not Motion.knockback and not Motion.flying and GetInputPath(Motion.state, workspace:GetServerTimeNow())
+            if Landing and Horizontal.Magnitude * Landing > 2 then
+                local Settled: boolean?
+                for Step: number = 1, 4 do
+                    local SampleTime: number = Landing * (Step / 4)
+                    local SampleFloor: number? = TraceFloor(TargetRootPosition + (FloorPath and InputDisplacement(FloorPath, SampleTime) or Horizontal * SampleTime), Params, TargetRoot)
+                    if SampleFloor then
+                        local Height: number = TargetRootPosition.Y + TargetVelocity.Y * SampleTime - PlayerGravity * (0.5 * SampleTime * SampleTime)
+                        if Height <= SampleFloor + PlayerHeight then
+                            local Solved: number? = SolveLandingTime(TargetRootPosition.Y, SampleFloor + PlayerHeight, TargetVelocity.Y, PlayerGravity)
+                            if Solved then
+                                FloorY = SampleFloor
+                                Landing = Solved
+                                Settled = true
+                                break
+                            end
+                        end
+                    end
+                end
+
+                if not Settled then
+                    local Drifted: number? = TraceFloor(TargetRootPosition + (FloorPath and InputDisplacement(FloorPath, Landing) or Horizontal * Landing), Params, TargetRoot)
+                    if Drifted and math.abs(Drifted - FloorY) > Epsilon then
+                        FloorY = Drifted
+                        Landing, Grounded = SolveLandingTime(TargetRootPosition.Y, FloorY + PlayerHeight, TargetVelocity.Y, PlayerGravity)
+                    end
+                end
+            end
+
+            if ClimbStep and TargetAirborne and Motion.state.jumpBase then
+                local Raised: number = Motion.state.jumpBase + ClimbStep - PlayerHeight
+                local Rising: number = math.max(TargetVelocity.Y, 0)
+                if FloorY < Raised - ClimbStep * 0.5 and TargetRootPosition.Y + Rising * Rising / (2 * PlayerGravity) >= Raised + PlayerHeight then
+                    FloorY = Raised
+                    Landing, Grounded = SolveLandingTime(TargetRootPosition.Y, FloorY + PlayerHeight, TargetVelocity.Y, PlayerGravity)
+                end
+            end
+
+            if Grounded then
+                TargetRootPosition = Vector3.new(TargetRootPosition.X, FloorY + PlayerHeight, TargetRootPosition.Z)
+                TargetPosition = TargetRootPosition + TargetOffset
+                TargetVelocity = Vector3.new(TargetVelocity.X, 0, TargetVelocity.Z)
+                TargetAcceleration = Vector3.zero
+                if JumpVelocity then
+                    GroundY = FloorY + PlayerHeight + TargetOffset.Y
+                    LandingTime = 0
+                end
+            else
+                GroundY = FloorY + PlayerHeight + TargetOffset.Y
+                LandingTime = Landing
+            end
+        end
+    end
+
+    if GroundY and (JumpVelocity or TargetAirborne) and not Motion.flying then
+        GroundY += CoverLift - TargetOffset.Y
+        JumpVelocity = nil
+    end
+
+    local Latency: number = Prediction.getLatency() + (Motion.stale or 0)
+    local ProjectileAcceleration: Vector3 = Vector3.new(0, -Gravity, 0)
+    local PositionAtTime: ((number) -> Vector3)?
+    local Time: number?
+    local Pattern = Motion.state and Motion.state.pattern
+    local InputPath = not Motion.knockback and not Motion.flying and GetInputPath(Motion.state, workspace:GetServerTimeNow())
+    if Motion.knockback and Motion.impulse and Motion.knockbackBase then
+        local BasePosition: Vector3 = TargetPosition
+        local BaseVelocity: Vector3 = Motion.knockbackBase
+        local Impulse: Vector3 = Motion.impulse
+        local Decay: number = math.max(Motion.decay or 1.8, Epsilon)
+        PositionAtTime = function(Value: number)
+            local Total: number = Latency + Value
+            local HorizontalOffset: Vector3 = BaseVelocity * Total + Impulse * ((1 - math.exp(-Decay * Total)) / Decay)
+            local Vertical: number = LandingTime and Total >= LandingTime
+                and GroundY
+                or BasePosition.Y + TargetVelocity.Y * Total + TargetAcceleration.Y * (0.5 * Total * Total)
+            return Vector3.new(BasePosition.X + HorizontalOffset.X, Vertical, BasePosition.Z + HorizontalOffset.Z)
+        end
+        Time = SolveMotionTime(Origin, ProjectileSpeed, ProjectileAcceleration, PositionAtTime, MinimumTime)
+    elseif Motion.expectedImpulse and Motion.expectedTime then
+        local BasePosition: Vector3 = TargetPosition
+        local BaseVelocity: Vector3 = HorizontalVelocity
+        local Impulse: Vector3 = Motion.expectedImpulse
+        local Decay: number = math.max(Motion.decay or (TargetAirborne and 1.8 or 3.5), Epsilon)
+        local ImpulseDelay: number = math.max(Motion.expectedTime - workspace:GetServerTimeNow(), 0) + Latency
+        local Lift: number? = ValidNumber(Motion.expectedLift) and Motion.expectedLift > Epsilon and Motion.expectedLift or nil
+        PositionAtTime = function(Value: number)
+            local Total: number = Latency + Value
+            local HorizontalOffset: Vector3 = BaseVelocity * Total
+            if Total > ImpulseDelay then
+                local Since: number = Total - ImpulseDelay
+                HorizontalOffset += Impulse * ((1 - math.exp(-Decay * Since)) / Decay)
+            end
+            local Vertical: number = LandingTime and Total >= LandingTime
+                and GroundY
+                or BasePosition.Y + TargetVelocity.Y * Total + TargetAcceleration.Y * (0.5 * Total * Total)
+            if Lift and Total > ImpulseDelay then
+                local Since: number = Total - ImpulseDelay
+                Vertical += math.max(Lift * Since - PlayerGravity * (0.5 * Since * Since), 0)
+            end
+            return Vector3.new(BasePosition.X + HorizontalOffset.X, Vertical, BasePosition.Z + HorizontalOffset.Z)
+        end
+        Time = SolveMotionTime(Origin, ProjectileSpeed, ProjectileAcceleration, PositionAtTime, MinimumTime)
+    elseif InputPath then
+        PositionAtTime = function(Value: number)
+            local Total: number = Latency + Value
+            local Offset: Vector3 = InputDisplacement(InputPath, Total)
+            local Vertical: number
+            if LandingTime and GroundY and Total >= LandingTime then
+                Vertical = GroundY
+            else
+                Vertical = TargetPosition.Y + TargetVelocity.Y * Total + TargetAcceleration.Y * (0.5 * Total * Total)
+                if GroundY then
+                    Vertical = math.max(Vertical, GroundY - 1)
+                end
+            end
+            return Vector3.new(TargetPosition.X + Offset.X, Vertical, TargetPosition.Z + Offset.Z)
+        end
+        LeadConfidence = 1
+        Time = SolveMotionTime(Origin, ProjectileSpeed, ProjectileAcceleration, PositionAtTime, MinimumTime)
+    elseif Pattern and Pattern.period and (Pattern.seen or 0) >= 2 then
+        local Phase: number = math.max(workspace:GetServerTimeNow() - Pattern.time, 0)
+        local Previous: Vector3 = PatternDisplacement(Pattern, Phase)
+        PositionAtTime = function(Value: number)
+            local Total: number = Latency + Value
+            local Offset: Vector3 = PatternDisplacement(Pattern, Phase + Total) - Previous
+            local Vertical: number
+            if LandingTime and GroundY and Total >= LandingTime then
+                Vertical = GroundY
+            else
+                Vertical = TargetPosition.Y + TargetVelocity.Y * Total + TargetAcceleration.Y * (0.5 * Total * Total)
+            end
+            return Vector3.new(TargetPosition.X + Offset.X, Vertical, TargetPosition.Z + Offset.Z)
+        end
+        LeadConfidence = 1
+        Time = SolveMotionTime(Origin, ProjectileSpeed, ProjectileAcceleration, PositionAtTime, MinimumTime)
+    elseif StrafeHalf then
+        local BasePosition: Vector3 = TargetPosition
+        local BaseVertical: number = TargetVelocity.Y
+        local Horizontal: Vector3 = StrafeVelocity
+        local Half, Remaining = StrafeHalf, StrafeRemaining
+        PositionAtTime = function(Value: number)
+            local Total: number = Latency + Value
+            local Offset: Vector3 = Horizontal * StrafeDisplacement(Total, Remaining, Half)
+            local Vertical: number
+            if LandingTime and GroundY and Total >= LandingTime then
+                Vertical = GroundY
+            else
+                Vertical = BasePosition.Y + BaseVertical * Total + TargetAcceleration.Y * (0.5 * Total * Total)
+            end
+            return Vector3.new(BasePosition.X + Offset.X, Vertical, BasePosition.Z + Offset.Z)
+        end
+        Time = SolveMotionTime(Origin, ProjectileSpeed, ProjectileAcceleration, PositionAtTime, MinimumTime)
+    elseif TurnRate then
+        local BasePosition: Vector3 = TargetPosition
+        local BaseVertical: number = TargetVelocity.Y
+        local SpeedAlong: number = HorizontalVelocity.Magnitude
+        local Unit: Vector3 = HorizontalVelocity.Unit
+        local Normal: Vector3 = Vector3.new(-Unit.Z, 0, Unit.X)
+        local Radius: number = SpeedAlong / TurnRate
+        local SweepLimit: number = math.min(2.6 / math.abs(TurnRate), 0.1 * (Motion.turnSeen or 4))
+        PositionAtTime = function(Value: number)
+            local Total: number = Latency + Value
+            local Swept: number = math.min(Total, SweepLimit) * TurnRate
+            local Offset: Vector3 = Unit * (Radius * math.sin(Swept)) + Normal * (Radius * (1 - math.cos(Swept)))
+            if Total > SweepLimit then
+                local Heading: Vector3 = Unit * math.cos(Swept) + Normal * math.sin(Swept)
+                Offset += Heading * (SpeedAlong * (Total - SweepLimit))
+            end
+            local Vertical: number
+            if LandingTime and GroundY and Total >= LandingTime then
+                Vertical = GroundY
+            else
+                Vertical = BasePosition.Y + BaseVertical * Total + TargetAcceleration.Y * (0.5 * Total * Total)
+            end
+            return Vector3.new(BasePosition.X + Offset.X, Vertical, BasePosition.Z + Offset.Z)
+        end
+        Time = SolveMotionTime(Origin, ProjectileSpeed, ProjectileAcceleration, PositionAtTime, MinimumTime)
+    else
+        if Latency > Epsilon then
+            local HorizontalTime: number = StopTime and math.min(Latency, StopTime) or Latency
+            local HorizontalOffset: Vector3 = HorizontalVelocity * HorizontalTime + HorizontalAcceleration * (0.5 * HorizontalTime * HorizontalTime)
+            TargetRootPosition += HorizontalOffset
+            TargetPosition += HorizontalOffset
+            if StopTime and Latency >= StopTime then
+                TargetVelocity = Vector3.new(0, TargetVelocity.Y, 0)
+                HorizontalVelocity = Vector3.zero
+                HorizontalAcceleration = Vector3.zero
+                StopTime = nil
+            else
+                HorizontalVelocity += HorizontalAcceleration * Latency
+                TargetVelocity = Vector3.new(HorizontalVelocity.X, TargetVelocity.Y, HorizontalVelocity.Z)
+                if StopTime then
+                    StopTime -= Latency
+                end
+            end
+
+            if LandingTime and Latency >= LandingTime then
+                TargetPosition = Vector3.new(TargetPosition.X, GroundY, TargetPosition.Z)
+                TargetVelocity = Vector3.new(TargetVelocity.X, 0, TargetVelocity.Z)
+                TargetAcceleration = Vector3.zero
+                LandingTime = nil
+            else
+                local VerticalOffset: Vector3 = Vector3.new(0, TargetVelocity.Y * Latency + TargetAcceleration.Y * (0.5 * Latency * Latency), 0)
+                TargetRootPosition += VerticalOffset
+                TargetPosition += VerticalOffset
+                TargetVelocity += Vector3.new(0, TargetAcceleration.Y * Latency, 0)
+                if LandingTime then
+                    LandingTime -= Latency
+                end
+            end
+        end
+
+        local Displacement: Vector3 = TargetPosition - Origin
+        if Displacement:Dot(Displacement) <= Epsilon then
+            return TargetPosition, TargetPosition, 0
+        end
+
+        local RelativeAcceleration: Vector3 = TargetAcceleration - ProjectileAcceleration
+        if StopTime then
+            PositionAtTime = function(Value: number)
+                local HorizontalTime: number = math.min(Value, StopTime)
+                local HorizontalOffset: Vector3 = HorizontalVelocity * HorizontalTime + HorizontalAcceleration * (0.5 * HorizontalTime * HorizontalTime)
+                local Vertical: number = LandingTime and Value >= LandingTime
+                    and GroundY
+                    or TargetPosition.Y + TargetVelocity.Y * Value + TargetAcceleration.Y * (0.5 * Value * Value)
+                return Vector3.new(TargetPosition.X + HorizontalOffset.X, Vertical, TargetPosition.Z + HorizontalOffset.Z)
+            end
+            Time = SolveMotionTime(Origin, ProjectileSpeed, ProjectileAcceleration, PositionAtTime, MinimumTime)
+        else
+            Time = SolveInterceptTime(Displacement, TargetVelocity, RelativeAcceleration, ProjectileSpeed, MinimumTime)
+        end
+        if not PositionAtTime and LandingTime and (not Time or Time > LandingTime) then
+            local LandedPosition: Vector3 = Vector3.new(TargetPosition.X, GroundY, TargetPosition.Z)
+            local LandedVelocity: Vector3 = Vector3.new(TargetVelocity.X, 0, TargetVelocity.Z)
+            Time = SolveInterceptTime(LandedPosition - Origin, LandedVelocity, -ProjectileAcceleration, ProjectileSpeed, math.max(LandingTime, MinimumTime or 0))
+        end
+    end
+
+    if Time and ValidNumber(Time) and Time > Epsilon then
+        local FutureTarget: Vector3
+        if PositionAtTime then
+            FutureTarget = PositionAtTime(Time)
+        elseif LandingTime and Time > LandingTime then
+            FutureTarget = Vector3.new(
+                TargetPosition.X + TargetVelocity.X * Time,
+                GroundY,
+                TargetPosition.Z + TargetVelocity.Z * Time
+            )
+        else
+            FutureTarget = TargetPosition + TargetVelocity * Time + TargetAcceleration * (0.5 * Time * Time)
+        end
+        local LaunchVelocity: Vector3 = (FutureTarget - Origin - ProjectileAcceleration * (0.5 * Time * Time)) / Time
+        if FloorLimit and ValidVector(FutureTarget) and FutureTarget.Y < FloorLimit then
+            FutureTarget = Vector3.new(FutureTarget.X, FloorLimit, FutureTarget.Z)
+            local FloorVelocity, FloorTime = SolveStaticLaunch(Origin, FutureTarget, ProjectileSpeed, ProjectileAcceleration)
+            if FloorVelocity and FloorTime then
+                LaunchVelocity, Time = FloorVelocity, FloorTime
+            end
+        end
+
+        local Confidence: number = LeadConfidence
+        if Confidence < 1 and ValidVector(FutureTarget) then
+            local Present: Vector3 = PositionAtTime and PositionAtTime(0) or TargetPosition
+            if not ValidVector(Present) then
+                Present = TargetPosition
+            end
+            local Damped: Vector3 = Vector3.new(
+                Present.X + (FutureTarget.X - Present.X) * Confidence,
+                FutureTarget.Y,
+                Present.Z + (FutureTarget.Z - Present.Z) * Confidence
+            )
+            local DampedVelocity, DampedTime = SolveStaticLaunch(Origin, Damped, ProjectileSpeed, ProjectileAcceleration)
+            if DampedVelocity and DampedTime then
+                FutureTarget, LaunchVelocity, Time = Damped, DampedVelocity, DampedTime
+            end
+        end
+        local ForecastTime: number = Time
+        local Bucket: number = Time + Latency < 0.3 and 1 or Time + Latency < 0.7 and 2 or 3
+        local Candidates: {Vector3} = {
+            FutureTarget - TargetOffset,
+            ObservedPosition + ObservedVelocity * (Latency + Time) - TargetOffset,
+            ObservedPosition + ObservedVelocity * Latency - TargetOffset
+        }
+        local Scores = Motion.state and Motion.state.scores and Motion.state.scores[Bucket]
+        if Scores and Scores.count >= 5 and Scores[1] > 1 and not StrafeHalf and not InputPath and not Motion.knockback and not Motion.expectedImpulse and not (Pattern and Pattern.period and (Pattern.seen or 0) >= 2) then
+            local Selected, Loss = 1, Scores[1] * 0.8
+            for i: number = 2, 3 do
+                if Scores[i] < Loss then
+                    Selected, Loss = i, Scores[i]
+                end
+            end
+            if Selected ~= 1 then
+                local Velocity: Vector3 = Selected == 2 and ObservedVelocity * HorizontalMask or Vector3.zero
+                local Present: Vector3 = ObservedPosition + ObservedVelocity * Latency
+                local function Alternative(Value: number)
+                    local Vertical: number
+                    if PositionAtTime then
+                        Vertical = PositionAtTime(Value).Y
+                    elseif LandingTime and Value >= LandingTime then
+                        Vertical = GroundY
+                    else
+                        Vertical = TargetPosition.Y + TargetVelocity.Y * Value + TargetAcceleration.Y * (0.5 * Value * Value)
+                    end
+                    local Point: Vector3 = Present + Velocity * Value
+                    return Vector3.new(Point.X, Vertical, Point.Z)
+                end
+                local Solved: number? = SolveMotionTime(Origin, ProjectileSpeed, ProjectileAcceleration, Alternative, MinimumTime)
+                if Solved then
+                    Time = Solved
+                    FutureTarget = Alternative(Time)
+                    LaunchVelocity = (FutureTarget - Origin - ProjectileAcceleration * (0.5 * Time * Time)) / Time
+                end
+            end
+        end
+        if ValidVector(FutureTarget)
+            and ValidVector(LaunchVelocity)
+            and math.abs(LaunchVelocity.Magnitude - ProjectileSpeed) < math.max(0.05, ProjectileSpeed * 0.002)
+        then
+            local State = Motion.state
+            if State then
+                local Now: number = workspace:GetServerTimeNow()
+                State.lastSolution = {
+                    gravity = Gravity,
+                    impact = FutureTarget,
+                    origin = Origin,
+                    projectileSpeed = ProjectileSpeed,
+                    targetPosition = SolutionTargetPosition,
+                    time = Now,
+                    travelTime = Time,
+                    velocity = LaunchVelocity
+                }
+                if Now - (State.gradeTime or -math.huge) >= 0.1 then
+                    State.gradeTime = Now
+                    State.pending = State.pending or {}
+                    if #State.pending >= 16 then
+                        table.remove(State.pending, 1)
+                    end
+                    table.insert(State.pending, {
+                        arrival = Now + ForecastTime + Latency,
+                        horizon = ForecastTime + Latency,
+                        position = Candidates[1],
+                        candidates = Candidates,
+                        bucket = Bucket
+                    })
+                end
+            end
+            return Origin + LaunchVelocity, FutureTarget, Time
+        end
+    end
+
+    local LastSolution = Motion.state and Motion.state.lastSolution
+    if LastSolution
+        and not Motion.changed
+        and not Motion.knockback
+        and workspace:GetServerTimeNow() - LastSolution.time < 0.08
+        and math.abs(LastSolution.projectileSpeed - ProjectileSpeed) < 0.01
+        and math.abs(LastSolution.gravity - Gravity) < 0.01
+        and (LastSolution.origin - Origin).Magnitude < 4
+        and (LastSolution.targetPosition - SolutionTargetPosition).Magnitude < 6
+    then
+        return Origin + LastSolution.velocity, LastSolution.impact, LastSolution.travelTime
+    end
+
+    if Strict then
+        return nil
+    end
+    return TargetPosition, TargetPosition
+end
+
+return Prediction

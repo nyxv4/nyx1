@@ -1,352 +1,226 @@
-repeat task.wait() until game:IsLoaded()
-if shared.vape then shared.vape:Uninject() end
+local License = ... or {}
+if shared.vapedeveloper ~= nil then
+    shared.VapeDeveloper = shared.vapedeveloper
+end
+local Directory: string = shared.VapeDeveloper and "nyxdev" or "nyx"
+if not game:IsLoaded() then
+    game.Loaded:Wait()
+end
+if shared.vapeloading and coroutine.status(shared.vapeloading) ~= "dead" then
+    return
+end
+shared.vapeloading = coroutine.running()
+if shared.vape then
+    shared.vape:Uninject()
+end
+License.Key = License.Key or "_key"
+local Executor: string = identifyexecutor ~= nil and ({identifyexecutor()})[1] or ""
+local IsMadium: boolean = Executor == "Madium"
+local CanHook: boolean = not table.find({"Madium", "Solara", "Xeno"}, Executor)
 
-local LOADER_URL = "https://raw.githubusercontent.com/n6yx/nyx/main/downloader.lua" 
-local _initArgs = ...
-if type(_initArgs) ~= "table" then _initArgs = {} end
-shared.nyxUser = "n6yx"
-
-if identifyexecutor then
-	if table.find({'Wave', 'Seliware', 'Volt'}, ({identifyexecutor()})[1]) then
-		getgenv().setthreadidentity = nil
-	end
+for _, Folder: string in {Directory, `{Directory}/games`, `{Directory}/profiles`, `{Directory}/assets`, `{Directory}/libraries`, `{Directory}/guis`} do
+    if not isfolder(Folder) then
+        makefolder(Folder)
+    end
 end
 
-local args = _initArgs
-if type(args) == "table" and args.Closet then
-	getgenv().Closet = true
-else
-	if getgenv().Closet == nil then
-		getgenv().Closet = false
-	end
+if not shared.VapeDeveloper and isfolder("catrewrite") and isfolder("catrewrite/profiles") then
+    for _, v: string in listfiles("catrewrite/profiles") do
+        if not v:find("commit.txt") then
+            local OldPath: string = v
+            v = v:gsub("catrewrite", Directory)
+            writefile(v, readfile(OldPath))
+        end
+    end
+    delfolder("catrewrite/profiles")
 end
 
-local vape
+getgenv().matchDodgeActive = false
+for _, Flag: string in {"matchdodge", "regionlock"} do
+    if isfile(`{Directory}/profiles/{Flag}.txt`) and readfile(`{Directory}/profiles/{Flag}.txt`) == "true" then
+        getgenv().matchDodgeActive = true
+    end
+end
+if getgenv().matchDodgeActive and not getgenv().runv2 and hookmetamethod and CanHook then
+    getgenv().runv2 = true
+    getgenv().matchDodgeHold = {Held = true, Started = os.clock()}
+    getgenv().matchDodgeHold.Release = function()
+        local Hold = getgenv().matchDodgeHold
+        if not Hold.Held then
+            return
+        end
+        Hold.Held = false
+        Hold.Block = nil
+        getgenv().dodged = false
+        getgenv().Dodged = false
+        if Hold.Connect then
+            local Connect = Hold.Connect
+            Hold.Connect = nil
+            Connect.Remote:FireServer(table.unpack(Connect.Args, 1, Connect.Args.n))
+        end
+        if Hold.Remote then
+            Hold.Remote:FireServer()
+            Hold.Remote = nil
+        end
+    end
+    local Old
+    Old = hookmetamethod(game, "__namecall", newcclosure(function(self, ...)
+        local Hold = getgenv().matchDodgeHold
+        if Hold.Held and not checkcaller() and getnamecallmethod() == "FireServer" then
+            local Name: string = tostring(self)
+            if Name == "PlayerConnect" then
+                Hold.Connect = {Remote = self, Args = table.pack(...)}
+                getgenv().Dodged = true
+                return
+            elseif Name == "PlayerReady" then
+                Hold.Remote = self
+                getgenv().dodged = true
+                return
+            end
+        end
+        return Old(self, ...)
+    end))
+    task.delay(45, function()
+        if not getgenv().matchDodgeHold.Claimed then
+            getgenv().matchDodgeHold.Release()
+        end
+    end)
+end
+
+local vape, RunPremium
 local loadstring = function(...)
-	local res, err = loadstring(...)
-	if err and vape then
-		vape:CreateNotification('Vape', 'Failed to load : '..err, 30, 'alert')
-	end
-	return res
+    local Chunk, Error = loadstring(...)
+    if Error and vape then
+        vape:CreateNotification("Vape", `Failed to load : {Error}`, 30, "alert")
+    end
+    return Chunk
 end
 local queue_on_teleport = queue_on_teleport or function() end
-local clear_teleport_queue = clear_teleport_queue or clearteleportqueue or function() end
-local isfile = isfile or function(file)
-	local suc, res = pcall(function()
-		return readfile(file)
-	end)
-	return suc and res ~= nil and res ~= ''
+local isfile = isfile or function(FilePath: string)
+    local Success, Contents = pcall(function()
+        return readfile(FilePath)
+    end)
+    return Success and Contents ~= nil and Contents ~= ""
+end
+local cloneref = cloneref or function(Reference: Instance)
+    return Reference
+end
+local Players: Players = cloneref(game:GetService("Players"))
+local HttpService: HttpService = cloneref(game:GetService("HttpService"))
+
+if IsMadium and game.GameId == 2619619496 and not Players.LocalPlayer:GetAttribute("PlayerConnected") then
+    local LogService: LogService = cloneref(game:GetService("LogService"))
+    local SetupLine: string = "[SETUP] Set up Flamework Client"
+    local SetupDone: boolean = false
+    local SetupConnection = LogService.MessageOut:Connect(function(Message: string)
+        if string.find(Message, SetupLine, 1, true) then
+            SetupDone = true
+        end
+    end)
+
+    for _, Entry: any in LogService:GetLogHistory() do
+        if string.find(Entry.message, SetupLine, 1, true) then
+            SetupDone = true
+            break
+        end
+    end
+
+    local WaitStarted: number = os.clock()
+    repeat
+        task.wait(0.25)
+    until SetupDone or os.clock() - WaitStarted > 20
+    SetupConnection:Disconnect()
 end
 
-local function checkForUpdates()
-	local watermark = '--This watermark is used to delete the file if its cached, remove it to make the file persist after vape updates.'
-	for _, folder in {'nyx', 'nyx/games', 'nyx/profiles', 'nyx/assets', 'nyx/libraries', 'nyx/guis'} do
-		if not isfolder(folder) then makefolder(folder) end
-	end
-	local current = isfile('nyx/profiles/commit.txt') and readfile('nyx/profiles/commit.txt') or ''
-	local ok, res = pcall(function()
-		return game:HttpGet('https://api.github.com/repos/n6yx/nyx/commits/main', true)
-	end)
-	local latest = ok and type(res) == 'string' and res:match('"sha"%s*:%s*"(%x+)"')
-	if not latest or #latest ~= 40 then
-		if current == '' then writefile('nyx/profiles/commit.txt', 'main') end
-		return
-	end
-	if latest == current then return end
-	for _, folder in {'nyx', 'nyx/games', 'nyx/guis', 'nyx/libraries'} do
-		for _, file in listfiles(folder) do
-			if isfile(file) and readfile(file):sub(1, #watermark) == watermark then
-				pcall(delfile, file)
-			end
-		end
-	end
-	writefile('nyx/profiles/commit.txt', latest)
-	pcall(writefile, 'nyx/profiles/latest.txt', latest)
+local function DownloadFile(FilePath: string, Reader)
+    if not isfile(FilePath) then
+        local Success, Response = pcall(function()
+            return game:HttpGet(`https://raw.githubusercontent.com/n6yx/nyx/main/{select(1, FilePath:gsub(`^{Directory}/`, ""))}`, true)
+        end)
+        if not Success or Response == "404: Not Found" then
+            error(Response)
+        end
+        if FilePath:find(".lua") then
+            Response = `--This watermark is used to delete the file if its cached, remove it to make the file persist after vape updates.\n{Response}`
+        end
+        writefile(FilePath, Response)
+    end
+    return (Reader or readfile)(FilePath)
 end
 
-if not shared.VapeDeveloper then
-	pcall(checkForUpdates)
-end
+local function FinishLoading()
+    vape.Init = nil
+    vape:Load()
+    shared.vapeloading = nil
 
-if identifyexecutor and table.find({'Madium', 'Medium'}, ({identifyexecutor()})[1]) then
-	local realgca = getcustomasset or getsynasset
-	if realgca then
-		getgenv().getcustomasset = function(path, ...)
-			local args = {...}
-			local function try()
-				if not isfile(path) then return nil end
-				local ok, res = pcall(function() return realgca(path, table.unpack(args)) end)
-				if ok and res and res ~= '' then return res end
-				return nil
-			end
-			local res = try()
-			if res then return res end
-			for _ = 1, 60 do
-				task.wait(0.05)
-				res = try()
-				if res then return res end
-			end
-			return 'rbxassetid://0'
-		end
-	end
-end
-local cloneref = cloneref or function(obj)
-	return obj
-end
-local playersService = cloneref(game:GetService('Players'))
-local httpService = cloneref(game:GetService('HttpService'))
-local teleportService = cloneref(game:GetService('TeleportService'))
-
-local function downloadFile(path, func)
-	if not isfile(path) then
-		local res
-		local success = false
-		for attempt = 1, 3 do
-			local suc, result = pcall(function()
-				return game:HttpGet('https://raw.githubusercontent.com/n6yx/nyx/' .. readfile('nyx/profiles/commit.txt') .. '/' .. select(1, path:gsub('nyx/', '')), true)
-			end)
-			if suc and result ~= '404: Not Found' then
-				res = result
-				success = true
-				break
-			end
-			task.wait(1)
-		end
-		if not success then
-			error('Failed to download ' .. path .. ' after 3 attempts')
-		end
-		if path:find('%.lua') then
-			res = '--This watermark is used to delete the file if its cached, remove it to make the file persist after vape updates.\n' .. res
-		end
-		writefile(path, res)
-	end
-	return (func or readfile)(path)
-end
-
-local function migrateProfiles()
-	if isfile('nyx/profiles/migrated_placeid.txt') then return end
-
-	local oldId = tostring(game.GameId)
-	local newId = tostring(game.PlaceId)
-
-	if oldId == newId then
-		pcall(writefile, 'nyx/profiles/migrated_placeid.txt', 'done')
-		return
-	end
-
-	local suffix = oldId .. '.txt'
-	for _, path in ipairs(listfiles('nyx/profiles')) do
-		local name = path:gsub('\\', '/')
-		if name:sub(-#suffix) == suffix then
-			local newPath = name:sub(1, -#suffix - 1) .. newId .. '.txt'
-			if not isfile(newPath) then
-				pcall(function() writefile(newPath, readfile(path)) end)
-			end
-		end
-	end
-
-	if isfolder('nyx/profiles/premade') then
-		for _, path in ipairs(listfiles('nyx/profiles/premade')) do
-			local name = path:gsub('\\', '/')
-			if name:sub(-#suffix) == suffix then
-				local newPath = name:sub(1, -#suffix - 1) .. newId .. '.txt'
-				if not isfile(newPath) then
-					pcall(function() writefile(newPath, readfile(path)) end)
+    local TeleportedServers: boolean?
+    vape:Clean(Players.LocalPlayer.OnTeleport:Connect(function()
+        if (not TeleportedServers) and (not shared.VapeIndependent) then
+            TeleportedServers = true
+            local TeleportScript: string = [[
+				shared.vapereload = true
+				if shared.VapeDeveloper then
+					loadstring(readfile('nyxdev/main.lua'), 'main')(_scriptconfig)
+				else
+					loadstring(game:HttpGet('https://raw.githubusercontent.com/n6yx/nyx/main/init.lua', true), 'init')(_scriptconfig)
 				end
-			end
-		end
-	end
+			]]
+            local TeleportConfig: string = HttpService:JSONEncode(License)
+            TeleportConfig = TeleportConfig:gsub('":true', "=true"):gsub('{"', "{")
+            TeleportConfig = TeleportConfig:gsub(',"', ","):gsub('":', "=")
+            TeleportConfig = TeleportConfig:gsub("%[", "{"):gsub("%]", "}")
+            TeleportScript = TeleportScript:gsub("_key", tostring(License.Key or "_key"))
+            TeleportScript = TeleportScript:gsub("_scriptconfig", TeleportConfig)
+            if shared.VapeDeveloper then
+                TeleportScript = `shared.VapeDeveloper = true\n{TeleportScript}`
+            end
+            if shared.VapeCustomProfile then
+                TeleportScript = `shared.VapeCustomProfile = "{shared.VapeCustomProfile}"\n{TeleportScript}`
+            end
+            vape:Save()
+            queue_on_teleport(TeleportScript)
+        end
+    end))
 
-	pcall(writefile, 'nyx/profiles/migrated_placeid.txt', 'done')
+    if not shared.vapereload then
+        vape:CreateNotification("Finished Loading", (getgenv().catuser and `Authenticated as {getgenv().catuser} with {getgenv().catrole}, ` or "") .. (vape.VapeButton and "Press the button in the top right" or `Press {table.concat(vape.GUIBind and vape.GUIBind.Keys or {"RightShift"}, " + "):upper()}`) .. " to open GUI", 5)
+        task.delay(0.05, function()
+            if shared.updated then
+                vape:CreateNotification("Cat", `Script has updated from {(shared.updated or ""):sub(1, 8)} to {(readfile(`{Directory}/profiles/commit.txt`) or ""):sub(1, 8)}`, 10, "info")
+            end
+        end)
+    end
 end
 
-pcall(migrateProfiles)
-
-local function finishLoading()
-	vape.Init = nil
-	if not vape.Load then
-		warn('[nyx] vape.Load is nil skipping load')
-		return
-	end
-	vape:Load()
-	vape:Clean(task.spawn(function()
-		repeat
-			pcall(vape.Save, vape)
-			task.wait(10)
-		until vape.Loaded == nil
-	end))
-
-	local function buildTeleportScript()
-		if shared.VapeIndependent then return nil end
-
-		local closetArg = getgenv().Closet and '({Closet=true})' or '()'
-		local teleportScript = 'shared.vapereload = true\nloadstring(game:HttpGet("' .. LOADER_URL .. '", true), "loader")' .. closetArg
-
-		if identifyexecutor and ({identifyexecutor()})[1] == 'Potassium' then
-			teleportScript = 'task.wait(12)\n' .. teleportScript
-		end
-		if shared.VapeDeveloper then
-			teleportScript = 'shared.VapeDeveloper = true\n' .. teleportScript
-		end
-		if shared.VapeCustomProfile then
-			teleportScript = 'shared.VapeCustomProfile = "' .. shared.VapeCustomProfile .. '"\n' .. teleportScript
-		end
-		return teleportScript
-	end
-
-	local function queueTeleport()
-		local teleportScript = buildTeleportScript()
-		if not teleportScript then return end
-		pcall(clear_teleport_queue)
-		pcall(queue_on_teleport, teleportScript)
-	end
-
-	queueTeleport()
-
-	vape:Clean(playersService.LocalPlayer.OnTeleport:Connect(function(state)
-		if state == Enum.TeleportState.Failed then return end
-		pcall(function() vape:Save() end)
-		queueTeleport()
-	end))
-
-	vape:Clean(function()
-		pcall(clear_teleport_queue)
-	end)
-
-	if not shared.vapereload then
-		if not vape.Categories then return end
-		if vape.Categories.Main.Options['GUI bind indicator'].Enabled then
-			vape:CreateNotification('[nyx] Finished Loading', 'wsg ' .. shared.nyxUser .. ' ' .. (vape.VapeButton and 'Press the button in the top right to open GUI' or 'Press ' .. table.concat(vape.Keybind, ' + '):upper() .. ' to open GUI'), 5)
-		end
-	end
+if not isfile(`{Directory}/profiles/gui.txt`) then
+    writefile(`{Directory}/profiles/gui.txt`, "new")
 end
+local Gui: string = "new"
 
-if not isfile('nyx/profiles/gui.txt') then
-	writefile('nyx/profiles/gui.txt', 'new')
+if not isfolder(`{Directory}/assets/{Gui}`) then
+    makefolder(`{Directory}/assets/{Gui}`)
 end
-local gui = readfile('nyx/profiles/gui.txt')
-
-if not isfolder('nyx/assets/' .. gui) then
-	makefolder('nyx/assets/' .. gui)
-end
-
-local guiSource = downloadFile('nyx/guis/' .. gui .. '.lua')
-local guiFunc, guiErr = loadstring(guiSource, 'gui')
-if not guiFunc then
-	local errMsg = tostring(guiErr)
-	local lineNum = errMsg:match(':(%d+):')
-	local context = ''
-	if lineNum then
-		local n = tonumber(lineNum)
-		local lines = guiSource:split('\n')
-		local from = math.max(1, n - 2)
-		local to   = math.min(#lines, n + 2)
-		local parts = {}
-		for i = from, to do
-			local marker = i == n and '>>> ' or '    '
-			table.insert(parts, marker .. i .. ': ' .. (lines[i] or ''))
-		end
-		context = '\n\nContext:\n' .. table.concat(parts, '\n')
-	end
-	error('[nyx] syntax error in ' .. gui .. '.lua' .. '\n' .. errMsg .. context)
-end
-vape = guiFunc()
-if not vape then
-	error('[nyx] GUI returned nil file may be corrupted try deleting nyx/guis/' .. gui .. '.lua and reinjecting.')
-end
-if not vape.Load then
-	if delfile then pcall(function() delfile('nyx/guis/' .. gui .. '.lua') end) end
-	error('[nyx] gui file corrupted (missing load) reinject..')
-end
-if not vape.Init and not vape.Load then
-	error('[nyx] failed to initialize properly reinject to fix this bs')
-end
+vape, RunPremium = loadstring(DownloadFile(`{Directory}/guis/{Gui}.lua`), "gui")(License)
 shared.vape = vape
-task.wait(0.1)
+shared.vapesmooth = false
+_G.vape = vape
+getgenv().used_init = true
 
-if getgenv().Closet then
-	local LogService = cloneref(game:GetService('LogService'))
-	local originals = {}
-	local function hook(funcName)
-		if typeof(getgenv()[funcName]) == 'function' then
-			local original = hookfunction(getgenv()[funcName], function() end)
-			originals[funcName] = original
-		end
-	end
-	hook('print')
-	hook('warn')
-	hook('error')
-	hook('info')
-	pcall(function() LogService:ClearOutput() end)
-	local conn = LogService.MessageOut:Connect(function()
-		LogService:ClearOutput()
-	end)
-	getgenv()._vape_log_connection = conn
-	getgenv()._vape_originals = originals
+if shared.maincat then
+    redirect()
+    Players.LocalPlayer:Kick("Your script is outdated, get new one at discord.gg/nyx")
+    return
 end
 
 if not shared.VapeIndependent then
-	loadstring(downloadFile('nyx/games/universal.lua'), 'universal')()
-	local gameFileId = (game.GameId == 2619619496) and (game.PlaceId == 6872265039 and 6872265039 or 6872274481) or (game.GameId == 10516888336 and 10516888336 or game.PlaceId)
-
-	if isfile('nyx/games/' .. gameFileId .. '.lua') then
-		local gameSrc = downloadFile('nyx/games/' .. gameFileId .. '.lua')
-		local gameFunc, gameErr = loadstring(gameSrc, tostring(gameFileId))
-		if not gameFunc then
-			local ls = gameSrc:split('\n')
-			local msg = gameErr and tostring(gameErr) or 'executor didnt say why'
-			local n = tonumber(msg:match(':(%d+):'))
-			local where = ''
-			if not n then
-				local starts = {1}
-				for i = 2, #ls do
-					if ls[i]:match('^run%(function%(%)') then
-						table.insert(starts, i)
-					end
-				end
-				for idx, s in starts do
-					local e = (starts[idx + 1] or (#ls + 1)) - 1
-					if not loadstring(table.concat(ls, '\n', s, e), 'check') then
-						local name
-						for i = s, e do
-							name = ls[i]:match("Name = '([^']+)'")
-							if name then break end
-						end
-						where = '\nbroken part is lines ' .. s .. ' to ' .. e .. (name and ' in ' .. name or '')
-						break
-					end
-				end
-				if where == '' then
-					where = '\ncouldnt find the broken part, prob a missing end between 2 modules'
-				end
-			end
-			local ctx = ''
-			if n then
-				local parts = {}
-				for i = math.max(1, n - 3), math.min(#ls, n + 3) do
-					table.insert(parts, (i == n and '>>> ' or '    ') .. i .. ': ' .. (ls[i] or ''):gsub('\r', ''))
-				end
-				ctx = '\n\naround here:\n' .. table.concat(parts, '\n')
-			end
-			error('[nyx] syntax error in ' .. gameFileId .. '.lua\n' .. msg .. where .. ctx)
-		end
-		gameFunc(...)
-	else
-		if not shared.VapeDeveloper then
-			local suc, res = pcall(function()
-				return game:HttpGet('https://raw.githubusercontent.com/n6yx/nyx/' .. readfile('nyx/profiles/commit.txt') .. '/games/' .. gameFileId .. '.lua', true)
-			end)
-			if suc and res and res ~= '404: Not Found' then
-				local path = 'nyx/games/' .. gameFileId .. '.lua'
-				if not isfile(path) then
-					writefile(path, '--This watermark is used to delete the file if its cached, remove it to make the file persist after vape updates.\n' .. res)
-				end
-				loadstring(readfile(path), tostring(gameFileId))(...)
-			end
-		end
-	end
-	finishLoading()
+    loadstring(DownloadFile(`{Directory}/games/universal.lua`), "universal")(License)
+    local GameFileSuccess = pcall(DownloadFile, `{Directory}/games/{game.PlaceId}.lua`)
+    if GameFileSuccess then
+        loadstring(readfile(`{Directory}/games/{game.PlaceId}.lua`), tostring(game.PlaceId))(License)
+    end
+    loadstring(DownloadFile(`{Directory}/libraries/main.lua`), "main")(License)
+    FinishLoading()
 else
-	vape.Init = finishLoading
-	return vape
+    vape.Init = FinishLoading
+    return vape
 end
