@@ -108,6 +108,17 @@ end
 local Players: Players = cloneref(game:GetService("Players"))
 local HttpService: HttpService = cloneref(game:GetService("HttpService"))
 
+if not shared.VapeDeveloper then
+    local Disabled: boolean = false
+    pcall(function()
+        Disabled = HttpService:JSONDecode(game:HttpGet("https://script-whitelist.nyx178bedwars.workers.dev/status", true)).enabled == false
+    end)
+    if Disabled then
+        Players.LocalPlayer:Kick("nyx is temporarily disabled")
+        return
+    end
+end
+
 if IsMadium and game.GameId == 2619619496 and not Players.LocalPlayer:GetAttribute("PlayerConnected") then
     local LogService: LogService = cloneref(game:GetService("LogService"))
     local SetupLine: string = "[SETUP] Set up Flamework Client"

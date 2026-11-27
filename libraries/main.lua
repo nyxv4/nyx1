@@ -1,4 +1,7 @@
-local License = ... or {Key = "_key"}
+local License = ... or {}
+if not License.Key or License.Key == "_key" then
+    return
+end
 local vape = shared.vape
 local Run = function(Callback)
     Callback()

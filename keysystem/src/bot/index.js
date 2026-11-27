@@ -140,6 +140,13 @@ async function resetHwid(discordId) {
   return `HWID reset. Resets used this week: **${result.key.resets}/10**. Your next valid loader request will bind the new HWID.`;
 }
 
+async function setScriptEnabled(enabled) {
+  await callWorker('/api/admin/status', { enabled });
+  return enabled
+    ? 'NYX script re-enabled. Users can load it again.'
+    : 'NYX script disabled. Users will be blocked on their next load.';
+}
+
 // ---- catvape-style button panel ----
 
 const PANEL_CONTENT = [
@@ -700,7 +707,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
   if (!interaction.isChatInputCommand()) return;
 
   const command = interaction.commandName;
-  const adminOnly = command === 'createkeys' || command === 'keyinfo';
+  const adminOnly = ['createkeys', 'keyinfo', 'shutdown', 'enable'].includes(command);
   if (adminOnly && !adminIds.has(interaction.user.id)) {
     return interaction.reply(privateReply('You are not allowed to use this command.'));
   }
@@ -730,6 +737,10 @@ client.on(Events.InteractionCreate, async (interaction) => {
           files: [file],
         });
       }
+      case 'shutdown':
+        return await interaction.editReply(await setScriptEnabled(false));
+      case 'enable':
+        return await interaction.editReply(await setScriptEnabled(true));
       case 'keyinfo':
         return await handleKeyInfo(interaction);
       default:

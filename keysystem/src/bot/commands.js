@@ -41,6 +41,12 @@ export const commands = [
         ),
     ),
   new SlashCommandBuilder()
+    .setName('shutdown')
+    .setDescription('Disable the NYX script for everyone (admins only)'),
+  new SlashCommandBuilder()
+    .setName('enable')
+    .setDescription('Re-enable the NYX script (admins only)'),
+  new SlashCommandBuilder()
     .setName('keyinfo')
     .setDescription('Show details for a NYX key (admins only)')
     .addStringOption((option) =>

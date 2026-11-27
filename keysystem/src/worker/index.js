@@ -405,7 +405,29 @@ async function verify(request, env) {
   return json({ ok: true });
 }
 
+const STATUS_DISABLED_KEY = 'config:disabled';
+
+async function isDisabled(env) {
+  return (await env.KEYS.get(STATUS_DISABLED_KEY).catch(() => null)) === 'true';
+}
+
+async function getStatus(env) {
+  return json({ ok: true, enabled: !(await isDisabled(env)) });
+}
+
+async function setStatus(body, env) {
+  requireBotSecret(body, env);
+  if (typeof body.enabled !== 'boolean') throw new ApiError(400, 'enabled must be a boolean.');
+  if (body.enabled) {
+    await env.KEYS.delete(STATUS_DISABLED_KEY);
+  } else {
+    await env.KEYS.put(STATUS_DISABLED_KEY, 'true');
+  }
+  return json({ ok: true, enabled: body.enabled });
+}
+
 async function getScript(request, env) {
+  if (await isDisabled(env)) return loaderError('script is temporarily disabled');
   const ip = request.headers.get('CF-Connecting-IP') || 'unknown';
   if (!env.GETSCRIPT_RATE_LIMITER) return loaderError('service is unavailable');
   try {
@@ -489,6 +511,7 @@ async function handleApi(request, env, path) {
     case '/api/admin/revoke': return revoke(body, env);
     case '/api/admin/purgeexpired': return purgeExpired(body, env);
     case '/api/admin/resethwid': return resetHwid(body, env);
+    case '/api/admin/status': return setStatus(body, env);
     case '/api/admin/discordkey': return discordKey(body, env);
     case '/api/admin/keyinfo': return keyInfo(body, env);
     case '/api/telemetry': return telemetry(request, body, env);
@@ -507,6 +530,9 @@ export default {
     }
     if (pathname === '/api/verify' && request.method === 'GET') {
       return verify(request, env);
+    }
+    if (pathname === '/status' && request.method === 'GET') {
+      return getStatus(env);
     }
     if (pathname.startsWith('/api/')) {
       try {
