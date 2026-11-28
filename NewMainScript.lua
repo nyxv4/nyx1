@@ -11,7 +11,7 @@ end
 local function downloadFile(path, func)
 	if not isfile(path) then
 		local suc, res = pcall(function()
-			return game:HttpGet('https://raw.githubusercontent.com/nyxv4/nyx1/'..readfile('newvape/profiles/commit.txt')..'/'..select(1, path:gsub('newvape/', '')), true)
+			return game:HttpGet('https://raw.githubusercontent.com/n6yx/nyx/'..readfile('newvape/profiles/commit.txt')..'/'..select(1, path:gsub('newvape/', '')), true)
 		end)
 		if not suc or res == '404: Not Found' then
 			error(res)
@@ -42,7 +42,7 @@ end
 
 if not shared.VapeDeveloper then
 	local _, subbed = pcall(function()
-		return game:HttpGet('https://github.com/nyxv4/nyx1')
+		return game:HttpGet('https://github.com/n6yx/nyx')
 	end)
 	local commit = subbed:find('currentOid')
 	commit = commit and subbed:sub(commit + 13, commit + 52) or nil
@@ -56,8 +56,8 @@ if not shared.VapeDeveloper then
 	writefile('newvape/profiles/commit.txt', commit)
 end
 
-local Chunk, Error = loadstring(downloadFile('newvape/main.lua'), 'main')
+local Chunk, LoadError = loadstring(downloadFile('newvape/main.lua'), 'main')
 if not Chunk then
-	error(Error or 'Failed to load main', 0)
+	error(LoadError or 'Failed to load main', 0)
 end
 return Chunk()

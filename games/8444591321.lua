@@ -1,30 +1,46 @@
 local vape = shared.vape
 local loadstring = function(...)
-    local Chunk, Message = loadstring(...)
-    if not Chunk then
-        if Message and vape then
-            vape:CreateNotification("Vape", `Failed to load : {Message}`, 30, "alert")
-        end
-        error(Message or "Failed to load script", 0)
-    end
-    return Chunk
+	local res, err = loadstring(...)
+	if not res then
+		if vape then
+			vape:CreateNotification('Vape', 'Failed to load : '..(err or 'unknown error'), 30, 'alert')
+		end
+		error(err or 'loadstring failed', 0)
+	end
+	return res
 end
-local isfile = isfile or function(File: string)
-    local Success, Result = pcall(function()
-        return readfile(File)
-    end)
-    return Success and Result ~= nil and Result ~= ""
+local isfile = isfile or function(file)
+	local suc, res = pcall(function() 
+		return readfile(file) 
+	end)
+	return suc and res ~= nil and res ~= ''
 end
-vape.Place = 6872274481
-local FilePath: string = `{vape.Directory}/games/{vape.Place}.lua`
-if not isfile(FilePath) then
-    local Success, Result = pcall(function()
-        return game:HttpGet(`https://raw.githubusercontent.com/n6yx/nyx/main/{select(1, FilePath:gsub(`^{vape.Directory}/`, ""))}`, true)
-    end)
-    if not Success or Result == "404: Not Found" then
-        error(Result)
-    end
+local function downloadFile(path, func)
+	if not isfile(path) then
+		local suc, res = pcall(function() 
+			return game:HttpGet('https://raw.githubusercontent.com/n6yx/nyx/'..readfile('newvape/profiles/commit.txt')..'/'..select(1, path:gsub('newvape/', '')), true) 
+		end)
+		if not suc or res == '404: Not Found' then 
+			error(res) 
+		end
+		if path:find('.lua') then 
+			res = '--This watermark is used to delete the file if its cached, remove it to make the file persist after vape updates.\n'..res 
+		end
+		writefile(path, res)
+	end
+	return (func or readfile)(path)
+end
 
-    writefile(FilePath, `--This watermark is used to delete the file if its cached, remove it to make the file persist after vape updates.\n{Result}`)
+vape.Place = 6872274481
+if isfile('newvape/games/'..vape.Place..'.lua') then
+	loadstring(readfile('newvape/games/'..vape.Place..'.lua'), 'bedwars')()
+else
+	if not shared.VapeDeveloper then
+		local suc, res = pcall(function() 
+			return game:HttpGet('https://raw.githubusercontent.com/n6yx/nyx/'..readfile('newvape/profiles/commit.txt')..'/games/'..vape.Place..'.lua', true) 
+		end)
+		if suc and res ~= '404: Not Found' then
+			loadstring(downloadFile('newvape/games/'..vape.Place..'.lua'), 'bedwars')()
+		end
+	end
 end
-loadstring(readfile(FilePath), "bedwars")()

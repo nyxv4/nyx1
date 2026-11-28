@@ -1,617 +1,440 @@
-local Entity = {
-    isAlive = false,
-    character = {},
-    List = {},
-    Connections = {},
-    PlayerConnections = {},
-    EntityThreads = {},
-    Running = false,
-    Events = setmetatable({}, {
-        __index = function(self, Name: string)
-            self[Name] = {
-                Connections = {},
-                Connect = function(Event, Callback)
-                    local Wrapped = function(...)
-                        if setthreadidentity then
-                            setthreadidentity(8)
-                        end
-                        Callback(...)
-                    end
-                    table.insert(Event.Connections, Wrapped)
-                    return {
-                        Disconnect = function()
-                            local Index: number? = table.find(Event.Connections, Wrapped)
-                            if Index then
-                                table.remove(Event.Connections, Index)
-                            end
-                        end
-                    }
-                end,
-                Fire = function(Event, ...)
-                    for _, v: (...any) -> ...any in Event.Connections do
-                        task.spawn(v, ...)
-                    end
-                end,
-                Destroy = function(Event)
-                    table.clear(Event.Connections)
-                    table.clear(Event)
-                end
-            }
+local entitylib = {
+	isAlive = false,
+	character = {},
+	List = {},
+	Connections = {},
+	PlayerConnections = {},
+	EntityThreads = {},
+	Running = false,
+	Events = setmetatable({}, {
+		__index = function(self, ind)
+			self[ind] = {
+				Connections = {},
+				Connect = function(rself, func)
+					table.insert(rself.Connections, func)
+					return {
+						Disconnect = function()
+							local rind = table.find(rself.Connections, func)
+							if rind then
+								table.remove(rself.Connections, rind)
+							end
+						end
+					}
+				end,
+				Fire = function(rself, ...)
+					for _, v in rself.Connections do
+						task.spawn(v, ...)
+					end
+				end,
+				Destroy = function(rself)
+					table.clear(rself.Connections)
+					table.clear(rself)
+				end
+			}
 
-            return self[Name]
-        end
-    })
+			return self[ind]
+		end
+	})
 }
 
-local cloneref = cloneref or function(Reference: Instance)
-    return Reference
+local cloneref = cloneref or function(obj)
+	return obj
 end
-local Players: Players = cloneref(game:GetService("Players"))
-local UserInputService: UserInputService = cloneref(game:GetService("UserInputService"))
-local LocalPlayer: Player = Players.LocalPlayer
-local GameCamera: Camera = workspace.CurrentCamera
+local playersService = cloneref(game:GetService('Players'))
+local inputService = cloneref(game:GetService('UserInputService'))
+local lplr = playersService.LocalPlayer
+local gameCamera = workspace.CurrentCamera
 
-local function GetMousePosition()
-    if UserInputService.TouchEnabled then
-        return GameCamera.ViewportSize / 2
-    end
-
-    return UserInputService.GetMouseLocation(UserInputService)
-end
-
-local function LoopClean(Table)
-    for Key: any, v: any in Table do
-        if type(v) == "table" then
-            LoopClean(v)
-        end
-
-        Table[Key] = nil
-    end
+local function getMousePosition()
+	if inputService.TouchEnabled then
+		return gameCamera.ViewportSize / 2
+	end
+	return inputService.GetMouseLocation(inputService)
 end
 
-local function WaitForChildOfType(Object: Instance, Name: string, Timeout: number, Property: boolean?)
-    local Deadline: number = tick() + Timeout
-    local Returned
-    repeat
-        Returned = Property and Object[Name] or Object:FindFirstChildOfClass(Name)
-        if Returned or Deadline < tick() then
-            break
-        end
-        task.wait()
-    until false
-    return Returned
+local function loopClean(tbl)
+	for i, v in tbl do
+		if type(v) == 'table' then
+			loopClean(v)
+		end
+		tbl[i] = nil
+	end
 end
 
-Entity.targetCheck = function(Entity)
-    if Entity.TeamCheck then
-        return Entity:TeamCheck()
-    end
-    if Entity.NPC then
-        return true
-    end
-    if not LocalPlayer.Team then
-        return true
-    end
-    if not Entity.Player.Team then
-        return true
-    end
-    if Entity.Player.Team ~= LocalPlayer.Team then
-        return true
-    end
-    return #Entity.Player.Team:GetPlayers() == #Players:GetPlayers()
+local function waitForChildOfType(obj, name, timeout, prop)
+	local checktick = tick() + timeout
+	local returned
+	repeat
+		returned = prop and obj[name] or obj:FindFirstChildOfClass(name)
+		if returned or checktick < tick() then break end
+		task.wait()
+	until false
+	return returned
 end
 
-Entity.getUpdateConnections = function(Entity)
-    local Humanoid: Humanoid = Entity.Humanoid
-    return {
-        Humanoid:GetPropertyChangedSignal("Health"),
-        Humanoid:GetPropertyChangedSignal("MaxHealth")
-    }
+entitylib.targetCheck = function(ent)
+	if ent.TeamCheck then
+		return ent:TeamCheck()
+	end
+	if ent.NPC then return true end
+	if not lplr.Team then return true end
+	if not ent.Player.Team then return true end
+	if ent.Player.Team ~= lplr.Team then return true end
+	return #ent.Player.Team:GetPlayers() == #playersService:GetPlayers()
 end
 
-local ForceFields = setmetatable({}, {__mode = "k"})
-
-Entity.isVulnerable = function(Entity)
-    if Entity.Health <= 0 then
-        return false
-    end
-
-    local Character: Model = Entity.Character
-    local Entry = ForceFields[Character]
-    if not Entry then
-        Entry = {Clock = 0, Value = false}
-        ForceFields[Character] = Entry
-    end
-
-    local Now: number = os.clock()
-    if (Now - Entry.Clock) >= 0.05 then
-        Entry.Clock = Now
-        Entry.Value = Character.FindFirstChildWhichIsA(Character, "ForceField") ~= nil
-    end
-
-    return not Entry.Value
+entitylib.getUpdateConnections = function(ent)
+	local hum = ent.Humanoid
+	return {
+		hum:GetPropertyChangedSignal('Health'),
+		hum:GetPropertyChangedSignal('MaxHealth')
+	}
 end
 
-Entity.getEntityColor = function(Entity)
-    Entity = Entity.Player
-    return Entity and tostring(Entity.TeamColor) ~= "White" and Entity.TeamColor.Color or nil
+entitylib.isVulnerable = function(ent)
+	return ent.Health > 0 and not ent.Character.FindFirstChildWhichIsA(ent.Character, 'ForceField')
 end
 
-Entity.IgnoreObject = RaycastParams.new()
-Entity.IgnoreObject.RespectCanCollide = true
-local IgnoreList: {Instance} = {}
-Entity.Raycast = function(Origin: Vector3, Direction: Vector3, Params: RaycastParams?)
-    return workspace:Raycast(Origin, Direction, Params)
-end
-Entity.buildIgnore = function(Extra)
-    table.clear(IgnoreList)
-    table.insert(IgnoreList, GameCamera)
-    table.insert(IgnoreList, LocalPlayer.Character)
-
-    for _, Entity: any in Entity.List do
-        if Entity.Targetable then
-            table.insert(IgnoreList, Entity.Character)
-        end
-    end
-
-    if typeof(Extra) == "table" then
-        for _, v: Instance in Extra do
-            table.insert(IgnoreList, v)
-        end
-    end
-
-    Entity.IgnoreObject.FilterDescendantsInstances = IgnoreList
-    return Entity.IgnoreObject
-end
-Entity.Wallcheck = function(Origin: Vector3, Position: Vector3, Ignore)
-    if typeof(Ignore) ~= "RaycastParams" then
-        Ignore = Entity.buildIgnore(Ignore)
-    end
-    return Entity.Raycast(Origin, Position - Origin, Ignore)
+entitylib.getEntityColor = function(ent)
+	ent = ent.Player
+	return ent and tostring(ent.TeamColor) ~= 'White' and ent.TeamColor.Color or nil
 end
 
-Entity.Priorities = {
-    Players = function(v)
-        return v.Entity.Player and 0 or 1
-    end,
-    NPCs = function(v)
-        return v.Entity.Player and 1 or 0
-    end,
-    Closest = function(v)
-        return v.Magnitude
-    end,
-    Farthest = function(v)
-        return -v.Magnitude
-    end,
-    ["Lowest health"] = function(v)
-        return v.Entity.Health
-    end,
-    ["Highest health"] = function(v)
-        return -v.Entity.Health
-    end,
-    Crosshair = function(v)
-        local Position, Visible = GameCamera.WorldToViewportPoint(GameCamera, v.Entity.RootPart.Position)
-        return Visible and (Vector2.new(Position.X, Position.Y) - (GameCamera.ViewportSize / 2)).Magnitude or math.huge
-    end
-}
+entitylib.IgnoreObject = RaycastParams.new()
+entitylib.IgnoreObject.RespectCanCollide = true
+entitylib.Wallcheck = function(origin, position, ignoreobject)
+	if typeof(ignoreobject) ~= 'Instance' then
+		local ignorelist = {gameCamera, lplr.Character}
+		for _, v in entitylib.List do
+			if v.Targetable then
+				table.insert(ignorelist, v.Character)
+			end
+		end
 
-local function DefaultSort(A, B)
-    return A.Magnitude < B.Magnitude
+		if typeof(ignoreobject) == 'table' then
+			for _, v in ignoreobject do
+				table.insert(ignorelist, v)
+			end
+		end
+
+		ignoreobject = entitylib.IgnoreObject
+		ignoreobject.FilterDescendantsInstances = ignorelist
+	end
+	return workspace.Raycast(workspace, origin, (position - origin), ignoreobject)
 end
 
-local RankedSort, RankedRank
-local function RankedCompare(A, B)
-    local RankA, RankB = RankedRank(A), RankedRank(B)
-    if RankA ~= RankB then
-        return RankA < RankB
-    end
-    return RankedSort(A, B)
+entitylib.EntityMouse = function(entitysettings)
+	if entitylib.isAlive then
+		local mouseLocation, sortingTable = entitysettings.MouseOrigin or getMousePosition(), {}
+		for _, v in entitylib.List do
+			if not entitysettings.Players and v.Player then continue end
+			if not entitysettings.NPCs and v.NPC then continue end
+			if not v.Targetable then continue end
+			local position, vis = gameCamera.WorldToViewportPoint(gameCamera, v[entitysettings.Part].Position)
+			if not vis then continue end
+			local mag = (mouseLocation - Vector2.new(position.x, position.y)).Magnitude
+			if mag > entitysettings.Range then continue end
+			if entitylib.isVulnerable(v) then
+				table.insert(sortingTable, {
+					Entity = v,
+					Magnitude = v.Target and -1 or mag
+				})
+			end
+		end
+
+		table.sort(sortingTable, entitysettings.Sort or function(a, b)
+			return a.Magnitude < b.Magnitude
+		end)
+
+		for _, v in sortingTable do
+			if entitysettings.Wallcheck then
+				if entitylib.Wallcheck(entitysettings.Origin, v.Entity[entitysettings.Part].Position, entitysettings.Wallcheck) then continue end
+			end
+			table.clear(entitysettings)
+			table.clear(sortingTable)
+			return v.Entity
+		end
+		table.clear(sortingTable)
+	end
+	table.clear(entitysettings)
 end
 
-local Scratch, ScratchDepth = {}, 0
+entitylib.EntityPosition = function(entitysettings)
+	if entitylib.isAlive then
+		local localPosition, sortingTable = entitysettings.Origin or entitylib.character.HumanoidRootPart.Position, {}
+		for _, v in entitylib.List do
+			if not entitysettings.Players and v.Player then continue end
+			if not entitysettings.NPCs and v.NPC then continue end
+			if not v.Targetable then continue end
+			local mag = (v[entitysettings.Part].Position - localPosition).Magnitude
+			if mag > entitysettings.Range then continue end
+			if entitylib.isVulnerable(v) then
+				table.insert(sortingTable, {
+					Entity = v,
+					Magnitude = v.Target and -1 or mag
+				})
+			end
+		end
 
-local function OpenScratch()
-    ScratchDepth += 1
-    local Slot = Scratch[ScratchDepth]
-    if not Slot then
-        Slot = {List = {}, Pool = {}}
-        Scratch[ScratchDepth] = Slot
-    end
-    table.clear(Slot.List)
-    return Slot
+		table.sort(sortingTable, entitysettings.Sort or function(a, b)
+			return a.Magnitude < b.Magnitude
+		end)
+
+		for _, v in sortingTable do
+			if entitysettings.Wallcheck then
+				if entitylib.Wallcheck(localPosition, v.Entity[entitysettings.Part].Position, entitysettings.Wallcheck) then continue end
+			end
+			table.clear(entitysettings)
+			table.clear(sortingTable)
+			return v.Entity
+		end
+		table.clear(sortingTable)
+	end
+	table.clear(entitysettings)
 end
 
-local function CloseScratch(Slot)
-    table.clear(Slot.List)
-    ScratchDepth -= 1
+entitylib.AllPosition = function(entitysettings)
+	local returned = {}
+	if entitylib.isAlive then
+		local localPosition, sortingTable = entitysettings.Origin or entitylib.character.HumanoidRootPart.Position, {}
+		for _, v in entitylib.List do
+			if not entitysettings.Players and v.Player then continue end
+			if not entitysettings.NPCs and v.NPC then continue end
+			if not v.Targetable then continue end
+			local mag = (v[entitysettings.Part].Position - localPosition).Magnitude
+			if mag > entitysettings.Range then continue end
+			if entitylib.isVulnerable(v) then
+				table.insert(sortingTable, {Entity = v, Magnitude = v.Target and -1 or mag})
+			end
+		end
+
+		table.sort(sortingTable, entitysettings.Sort or function(a, b)
+			return a.Magnitude < b.Magnitude
+		end)
+
+		for _, v in sortingTable do
+			if entitysettings.Wallcheck then
+				if entitylib.Wallcheck(localPosition, v.Entity[entitysettings.Part].Position, entitysettings.Wallcheck) then continue end
+			end
+			table.insert(returned, v.Entity)
+			if #returned >= (entitysettings.Limit or math.huge) then break end
+		end
+		table.clear(sortingTable)
+	end
+	table.clear(entitysettings)
+	return returned
 end
 
-local function AddCandidate(Slot, Entity, Magnitude: number)
-    local Count: number = #Slot.List + 1
-    local Entry = Slot.Pool[Count]
-    if not Entry then
-        Entry = {}
-        Slot.Pool[Count] = Entry
-    end
-    Entry.Entity = Entity
-    Entry.Magnitude = Magnitude
-    Slot.List[Count] = Entry
+entitylib.getEntity = function(char)
+	for i, v in entitylib.List do
+		if v.Player == char or v.Character == char then
+			return v, i
+		end
+	end
 end
 
-Entity.getSort = function(EntitySettings)
-    local Sort = EntitySettings.Sort or DefaultSort
-    local Rank = Entity.Priorities[EntitySettings.Priority]
-    if not Rank then
-        return Sort
-    end
+entitylib.addEntity = function(char, plr, teamfunc)
+	if not char then return end
+	entitylib.EntityThreads[char] = task.spawn(function()
+		local hum = waitForChildOfType(char, 'Humanoid', 10)
+		local humrootpart = hum and waitForChildOfType(hum, 'RootPart', workspace.StreamingEnabled and 9e9 or 10, true)
+		local head = char:WaitForChild('Head', 10) or humrootpart
 
-    RankedSort, RankedRank = Sort, Rank
-    return RankedCompare
+		if hum and humrootpart then
+			local entity = {
+				Connections = {},
+				Character = char,
+				Health = hum.Health,
+				Head = head,
+				Humanoid = hum,
+				HumanoidRootPart = humrootpart,
+				HipHeight = hum.HipHeight + (humrootpart.Size.Y / 2) + (hum.RigType == Enum.HumanoidRigType.R6 and 2 or 0),
+				MaxHealth = hum.MaxHealth,
+				NPC = plr == nil,
+				Player = plr,
+				RootPart = humrootpart,
+				TeamCheck = teamfunc
+			}
+
+			if plr == lplr then
+				entitylib.character = entity
+				entitylib.isAlive = true
+				entitylib.Events.LocalAdded:Fire(entity)
+			else
+				entity.Targetable = entitylib.targetCheck(entity)
+
+				for _, v in entitylib.getUpdateConnections(entity) do
+					table.insert(entity.Connections, v:Connect(function()
+						entity.Health = hum.Health
+						entity.MaxHealth = hum.MaxHealth
+						entitylib.Events.EntityUpdated:Fire(entity)
+					end))
+				end
+
+				table.insert(entitylib.List, entity)
+				entitylib.Events.EntityAdded:Fire(entity)
+			end
+			--[[table.insert(entity.Connections, char.ChildRemoved:Connect(function(part)
+				if (part == humrootpart or part == hum or part == head) then
+					local found = char:FindFirstChild(part.Name)
+					if found then
+						if part == humrootpart then
+							entity.HumanoidRootPart = found
+							entity.RootPart = found
+							humrootpart = found
+							return
+						elseif part == head then
+							entity.Head = found
+							head = found
+							return
+						end
+					end
+					entitylib.removeEntity(char, plr == lplr)
+				end
+			end))]]
+		end
+		entitylib.EntityThreads[char] = nil
+	end)
 end
 
-Entity.EntityMouse = function(EntitySettings)
-    if Entity.isAlive then
-        local Slot = OpenScratch()
-        local MouseLocation, SortingTable = EntitySettings.MouseOrigin or GetMousePosition(), Slot.List
-        for _, Ent: any in Entity.List do
-            if not EntitySettings.Players and Ent.Player then
-                continue
-            end
-            if not EntitySettings.NPCs and Ent.NPC then
-                continue
-            end
-            if not Ent.Targetable then
-                continue
-            end
-            local Position, Visible = GameCamera.WorldToViewportPoint(GameCamera, Ent[EntitySettings.Part].Position)
-            if not Visible then
-                continue
-            end
-            local Magnitude: number = (MouseLocation - Vector2.new(Position.x, Position.y)).Magnitude
-            if Magnitude > EntitySettings.Range then
-                continue
-            end
-            if Entity.isVulnerable(Ent) then
-                AddCandidate(Slot, Ent, Ent.Target and -1 or Magnitude)
-            end
-        end
+entitylib.removeEntity = function(char, localcheck)
+	if localcheck then
+		if entitylib.isAlive then
+			entitylib.isAlive = false
+			for _, v in entitylib.character.Connections do
+				v:Disconnect()
+			end
+			table.clear(entitylib.character.Connections)
+			entitylib.Events.LocalRemoved:Fire(entitylib.character)
+			--table.clear(entitylib.character)
+		end
+		return
+	end
 
-        table.sort(SortingTable, Entity.getSort(EntitySettings))
-        local WallParams = EntitySettings.Wallcheck and Entity.buildIgnore(EntitySettings.Wallcheck) or nil
-        local Found
+	if char then
+		if entitylib.EntityThreads[char] then
+			task.cancel(entitylib.EntityThreads[char])
+			entitylib.EntityThreads[char] = nil
+		end
 
-        for _, v: {Entity: any, Magnitude: number} in SortingTable do
-            if WallParams then
-                if Entity.Wallcheck(EntitySettings.Origin, v.Entity[EntitySettings.Part].Position, WallParams) then
-                    continue
-                end
-            end
-            if EntitySettings.Check and not EntitySettings.Check(v.Entity) then
-                continue
-            end
-            Found = v.Entity
-            break
-        end
-
-        CloseScratch(Slot)
-        table.clear(EntitySettings)
-        return Found
-    end
-    table.clear(EntitySettings)
+		local entity, ind = entitylib.getEntity(char)
+		if ind then
+			for _, v in entity.Connections do
+				v:Disconnect()
+			end
+			table.clear(entity.Connections)
+			table.remove(entitylib.List, ind)
+			entitylib.Events.EntityRemoved:Fire(entity)
+		end
+	end
 end
 
-Entity.EntityPosition = function(EntitySettings)
-    if Entity.isAlive then
-        local Slot = OpenScratch()
-        local LocalPosition, SortingTable = EntitySettings.Origin or Entity.character.HumanoidRootPart.Position, Slot.List
-        for _, Ent: any in Entity.List do
-            if not EntitySettings.Players and Ent.Player then
-                continue
-            end
-            if not EntitySettings.NPCs and Ent.NPC then
-                continue
-            end
-            if not Ent.Targetable then
-                continue
-            end
-            local Magnitude: number = (Ent[EntitySettings.Part].Position - LocalPosition).Magnitude
-            if Magnitude > EntitySettings.Range then
-                continue
-            end
-            if Entity.isVulnerable(Ent) then
-                AddCandidate(Slot, Ent, Ent.Target and -1 or Magnitude)
-            end
-        end
-
-        table.sort(SortingTable, Entity.getSort(EntitySettings))
-        local WallParams = EntitySettings.Wallcheck and Entity.buildIgnore(EntitySettings.Wallcheck) or nil
-        local Found
-
-        for _, v: {Entity: any, Magnitude: number} in SortingTable do
-            if WallParams then
-                if Entity.Wallcheck(LocalPosition, v.Entity[EntitySettings.Part].Position, WallParams) then
-                    continue
-                end
-            end
-            Found = v.Entity
-            break
-        end
-
-        CloseScratch(Slot)
-        table.clear(EntitySettings)
-        return Found
-    end
-    table.clear(EntitySettings)
+entitylib.refreshEntity = function(char, plr)
+	entitylib.removeEntity(char)
+	entitylib.addEntity(char, plr)
 end
 
-Entity.AllPosition = function(EntitySettings)
-    local Returned = {}
-    if Entity.isAlive then
-        local Slot = OpenScratch()
-        local LocalPosition, SortingTable = EntitySettings.Origin or Entity.character.HumanoidRootPart.Position, Slot.List
-        for _, Ent: any in Entity.List do
-            if not EntitySettings.Players and Ent.Player then
-                continue
-            end
-            if not EntitySettings.NPCs and Ent.NPC then
-                continue
-            end
-            if not Ent.Targetable then
-                continue
-            end
-            local Magnitude: number = (Ent[EntitySettings.Part].Position - LocalPosition).Magnitude
-            if Magnitude > EntitySettings.Range then
-                continue
-            end
-            if Entity.isVulnerable(Ent) then
-                AddCandidate(Slot, Ent, Ent.Target and -1 or Magnitude)
-            end
-        end
+entitylib.addPlayer = function(plr)
+	if plr.Character then
+		entitylib.refreshEntity(plr.Character, plr)
+	end
+	entitylib.PlayerConnections[plr] = {
+		plr.CharacterAdded:Connect(function(char)
+			entitylib.refreshEntity(char, plr)
+		end),
+		plr.CharacterRemoving:Connect(function(char)
+			entitylib.removeEntity(char, plr == lplr)
+		end),
+		plr:GetPropertyChangedSignal('Team'):Connect(function()
+			for _, v in entitylib.List do
+				if v.Targetable ~= entitylib.targetCheck(v) then
+					entitylib.refreshEntity(v.Character, v.Player)
+				end
+			end
 
-        table.sort(SortingTable, Entity.getSort(EntitySettings))
-        local WallParams = EntitySettings.Wallcheck and Entity.buildIgnore(EntitySettings.Wallcheck) or nil
-        local Limit: number = EntitySettings.Limit or math.huge
-
-        for _, v: {Entity: any, Magnitude: number} in SortingTable do
-            if WallParams then
-                if Entity.Wallcheck(LocalPosition, v.Entity[EntitySettings.Part].Position, WallParams) then
-                    continue
-                end
-            end
-            table.insert(Returned, v.Entity)
-            if #Returned >= Limit then
-                break
-            end
-        end
-        CloseScratch(Slot)
-    end
-    table.clear(EntitySettings)
-    return Returned
+			if plr == lplr then
+				entitylib.start()
+			else
+				entitylib.refreshEntity(plr.Character, plr)
+			end
+		end)
+	}
 end
 
-Entity.getEntity = function(Character)
-    for i: number, Ent: any in Entity.List do
-        if Ent.Player == Character or Ent.Character == Character then
-            return Ent, i
-        end
-    end
+entitylib.removePlayer = function(plr)
+	if entitylib.PlayerConnections[plr] then
+		for _, v in entitylib.PlayerConnections[plr] do
+			v:Disconnect()
+		end
+		table.clear(entitylib.PlayerConnections[plr])
+		entitylib.PlayerConnections[plr] = nil
+	end
+	entitylib.removeEntity(plr)
 end
 
-Entity.addEntity = function(Character: Model?, Player: Player?, TeamFunction, SpawnTime: number?)
-    if not Character then
-        return
-    end
-
-    Entity.EntityThreads[Character] = task.spawn(function()
-        local Humanoid: Humanoid? = WaitForChildOfType(Character, "Humanoid", 10)
-        local RootPart: BasePart? = Humanoid and WaitForChildOfType(Humanoid, "RootPart", workspace.StreamingEnabled and 9e9 or 10, true)
-        local Head: Instance? = Character:WaitForChild("Head", 10) or RootPart
-
-        if Humanoid and RootPart then
-            local Ent = {
-                Connections = {},
-                Character = Character,
-                Health = Humanoid.Health,
-                Head = Head,
-                Humanoid = Humanoid,
-                HumanoidRootPart = RootPart,
-                HipHeight = Humanoid.HipHeight + (RootPart.Size.Y / 2) + (Humanoid.RigType == Enum.HumanoidRigType.R6 and 2 or 0),
-                MaxHealth = Humanoid.MaxHealth,
-                NPC = Player == nil,
-                Player = Player,
-                RootPart = RootPart,
-                SpawnTime = SpawnTime or 0,
-                TeamCheck = TeamFunction
-            }
-
-            if Player == LocalPlayer then
-                Entity.character = Ent
-                Entity.isAlive = true
-                Entity.Events.LocalAdded:Fire(Ent)
-            else
-                Ent.Targetable = Entity.targetCheck(Ent)
-
-                for _, Signal: RBXScriptSignal in Entity.getUpdateConnections(Ent) do
-                    table.insert(Ent.Connections, Signal:Connect(function()
-                        Ent.Health = Humanoid.Health
-                        Ent.MaxHealth = Humanoid.MaxHealth
-                        Entity.Events.EntityUpdated:Fire(Ent)
-                    end))
-                end
-
-                table.insert(Entity.List, Ent)
-                Entity.Events.EntityAdded:Fire(Ent)
-            end
-        end
-
-        Entity.EntityThreads[Character] = nil
-    end)
+entitylib.start = function()
+	if entitylib.Running then
+		entitylib.stop()
+	end
+	table.insert(entitylib.Connections, playersService.PlayerAdded:Connect(function(v)
+		entitylib.addPlayer(v)
+	end))
+	table.insert(entitylib.Connections, playersService.PlayerRemoving:Connect(function(v)
+		entitylib.removePlayer(v)
+	end))
+	for _, v in playersService:GetPlayers() do
+		entitylib.addPlayer(v)
+	end
+	table.insert(entitylib.Connections, workspace:GetPropertyChangedSignal('CurrentCamera'):Connect(function()
+		gameCamera = workspace.CurrentCamera or workspace:FindFirstChildWhichIsA('Camera')
+	end))
+	entitylib.Running = true
 end
 
-Entity.removeEntity = function(Character, IsLocal: boolean?)
-    for Key: any, Thread: thread in Entity.EntityThreads do
-        if coroutine.status(Thread) == "dead" then
-            Entity.EntityThreads[Key] = nil
-        end
-    end
-
-    if IsLocal then
-        if Entity.isAlive then
-            Entity.isAlive = false
-            for _, v: RBXScriptConnection in Entity.character.Connections do
-                v:Disconnect()
-            end
-            table.clear(Entity.character.Connections)
-            Entity.Events.LocalRemoved:Fire(Entity.character)
-        end
-
-        return
-    end
-
-    if Character then
-        if Entity.EntityThreads[Character] then
-            task.cancel(Entity.EntityThreads[Character])
-            Entity.EntityThreads[Character] = nil
-        end
-
-        local Ent, Index = Entity.getEntity(Character)
-        if Index then
-            for _, v: RBXScriptConnection in Ent.Connections do
-                v:Disconnect()
-            end
-
-            table.clear(Ent.Connections)
-            table.remove(Entity.List, Index)
-            Entity.Events.EntityRemoved:Fire(Ent)
-        end
-    end
+entitylib.stop = function()
+	for _, v in entitylib.Connections do
+		v:Disconnect()
+	end
+	for _, v in entitylib.PlayerConnections do
+		for _, v2 in v do
+			v2:Disconnect()
+		end
+		table.clear(v)
+	end
+	entitylib.removeEntity(nil, true)
+	local cloned = table.clone(entitylib.List)
+	for _, v in cloned do
+		entitylib.removeEntity(v.Character)
+	end
+	for _, v in entitylib.EntityThreads do
+		task.cancel(v)
+	end
+	table.clear(entitylib.PlayerConnections)
+	table.clear(entitylib.EntityThreads)
+	table.clear(entitylib.Connections)
+	table.clear(cloned)
+	entitylib.Running = false
 end
 
-Entity.refreshEntity = function(Character, Player: Player?, SpawnTime: number?)
-    local Ent = Entity.getEntity(Player)
-    Entity.removeEntity(Character)
-    Entity.addEntity(Character, Player, Ent and Ent.TeamCheck or nil, SpawnTime)
+entitylib.kill = function()
+	if entitylib.Running then
+		entitylib.stop()
+	end
+	for _, v in entitylib.Events do
+		v:Destroy()
+	end
+	entitylib.IgnoreObject:Destroy()
+	loopClean(entitylib)
 end
 
-Entity.addPlayer = function(Player: Player)
-    if Player.Character then
-        Entity.refreshEntity(Player.Character, Player)
-    end
-
-    Entity.PlayerConnections[Player] = {
-        Player.CharacterAdded:Connect(function(Character: Model)
-            Entity.refreshEntity(Character, Player, os.clock() + 0.4)
-        end),
-        Player.CharacterRemoving:Connect(function(Character: Model)
-            Entity.removeEntity(Character, Player == LocalPlayer)
-        end),
-        Player:GetPropertyChangedSignal("Team"):Connect(function()
-            if Player == LocalPlayer then
-                local Cloned = table.clone(Entity.List)
-                for _, Ent: any in Cloned do
-                    if Ent.Targetable ~= Entity.targetCheck(Ent) then
-                        Entity.refreshEntity(Ent.Character, Ent.Player)
-                    end
-                end
-
-                table.clear(Cloned)
-            else
-                local Ent = Entity.getEntity(Player)
-                if Ent then
-                    Entity.refreshEntity(Ent.Character, Player)
-                end
-            end
-        end)
-    }
+entitylib.refresh = function()
+	local cloned = table.clone(entitylib.List)
+	for _, v in cloned do
+		entitylib.refreshEntity(v.Character, v.Player)
+	end
+	table.clear(cloned)
 end
 
-Entity.removePlayer = function(Player: Player)
-    if Entity.PlayerConnections[Player] then
-        for _, v: RBXScriptConnection in Entity.PlayerConnections[Player] do
-            v:Disconnect()
-        end
+entitylib.start()
 
-        table.clear(Entity.PlayerConnections[Player])
-        Entity.PlayerConnections[Player] = nil
-    end
-
-    Entity.removeEntity(Player)
-end
-
-Entity.start = function()
-    if Entity.Running then
-        Entity.stop()
-    end
-
-    Entity.Connections = {
-        Players.PlayerAdded:Connect(function(Player: Player)
-            Entity.addPlayer(Player)
-        end),
-        Players.PlayerRemoving:Connect(function(Player: Player)
-            Entity.removePlayer(Player)
-        end),
-        workspace:GetPropertyChangedSignal("CurrentCamera"):Connect(function()
-            GameCamera = workspace.CurrentCamera or workspace:FindFirstChildWhichIsA("Camera")
-        end)
-    }
-
-    for _, Player: Player in Players:GetPlayers() do
-        Entity.addPlayer(Player)
-    end
-
-    Entity.Running = true
-end
-
-Entity.stop = function()
-    for _, v: RBXScriptConnection in Entity.Connections do
-        v:Disconnect()
-    end
-
-    for _, Connections: {RBXScriptConnection} in Entity.PlayerConnections do
-        for _, v: RBXScriptConnection in Connections do
-            v:Disconnect()
-        end
-        table.clear(Connections)
-    end
-
-    Entity.removeEntity(nil, true)
-    local Cloned = table.clone(Entity.List)
-    for _, Ent: any in Cloned do
-        Entity.removeEntity(Ent.Character)
-    end
-
-    for _, Thread: thread in Entity.EntityThreads do
-        task.cancel(Thread)
-    end
-
-    table.clear(Entity.PlayerConnections)
-    table.clear(Entity.EntityThreads)
-    table.clear(Entity.Connections)
-    table.clear(Cloned)
-    Entity.Running = false
-end
-
-Entity.kill = function()
-    if Entity.Running then
-        Entity.stop()
-    end
-
-    for _, Event: any in Entity.Events do
-        Event:Destroy()
-    end
-
-    Entity.IgnoreObject:Destroy()
-    LoopClean(Entity)
-end
-
-Entity.refresh = function()
-    local Cloned = table.clone(Entity.List)
-    for _, Ent: any in Cloned do
-        Entity.refreshEntity(Ent.Character, Ent.Player)
-    end
-    table.clear(Cloned)
-end
-
-Entity.start()
-
-return Entity
+return entitylib
