@@ -71,7 +71,8 @@ local BuildBudget: number = 0.03
 
 local function YieldBuild(Budget: number?)
     if os.clock() - BuildClock > (Budget or BuildBudget) then
-        BuildBudget = math.clamp(task.wait(), 0.03, 0.07)
+        local Success, Delta = pcall(task.wait)
+        BuildBudget = math.clamp(Success and Delta or 0.03, 0.03, 0.07)
         BuildClock = os.clock()
     end
 end
