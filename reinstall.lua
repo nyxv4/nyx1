@@ -28,4 +28,8 @@ end)
 
 task.wait(0.67)
 
-loadstring(game:HttpGet('https://raw.githubusercontent.com/n6yx/nyx/main/main.lua', true))()
+local Chunk, Error = loadstring(game:HttpGet('https://raw.githubusercontent.com/n6yx/nyx/main/main.lua', true))
+if not Chunk then
+	error(Error or 'Failed to load main', 0)
+end
+Chunk()

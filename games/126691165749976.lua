@@ -1,8 +1,11 @@
 local vape = shared.vape
 local loadstring = function(...)
     local Chunk, Message = loadstring(...)
-    if Message and vape then
-        vape:CreateNotification("Vape", `Failed to load : {Message}`, 30, "alert")
+    if not Chunk then
+        if Message and vape then
+            vape:CreateNotification("Vape", `Failed to load : {Message}`, 30, "alert")
+        end
+        error(Message or "Failed to load script", 0)
     end
     return Chunk
 end

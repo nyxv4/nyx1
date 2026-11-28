@@ -93,8 +93,11 @@ end
 local vape, RunPremium
 local loadstring = function(...)
     local Chunk, Error = loadstring(...)
-    if Error and vape then
-        vape:CreateNotification("Vape", `Failed to load : {Error}`, 30, "alert")
+    if not Chunk then
+        if Error and vape then
+            vape:CreateNotification("Vape", `Failed to load : {Error}`, 30, "alert")
+        end
+        error(Error or "Failed to load script", 0)
     end
     return Chunk
 end
