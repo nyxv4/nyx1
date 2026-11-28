@@ -54,9 +54,7 @@ else
         local Decoded: {errors: {string}}? = HttpService:JSONDecode(Response.Body)
         if Decoded and typeof(Decoded) == "table" then
             for _, v: any in Decoded.errors[1] do
-                if v == "HWID_MISMATCH" then
-                    vape:CreateNotification("Cat", "HWID MISMATCH, Go to the script panel to reset hwid", 25, "alert")
-                elseif IsTamperError(v) then
+                if IsTamperError(v) then
                     FailAuth(v)
                 elseif not v:find("using a key") then
                     vape:CreateNotification("Cat", `Authentication error: {v}`, 20, "alert")
@@ -66,10 +64,7 @@ else
     elseif Response.StatusCode == 404 then
         local Decoded = HttpService:JSONDecode(Response.Body)
         if typeof(Decoded) == "table" and Decoded.response then
-            if Decoded.response.name == "HWID_MISMATCH" then
-                getgenv().catrole = ""
-                vape:CreateNotification("Cat", "HWID MISMATCH, Go to the script panel to reset hwid", 25, "alert")
-            elseif IsTamperError(Decoded.response.name) or IsTamperError(Decoded.response.message) then
+            if IsTamperError(Decoded.response.name) or IsTamperError(Decoded.response.message) then
                 FailAuth(Decoded.response.message)
             else
                 vape:CreateNotification(Decoded.response.name, Decoded.response.message, 20, "alert")

@@ -116,8 +116,8 @@ function expiryText(record) {
 }
 
 function buildLoader(key) {
-  const endpoint = `${workerUrl}/getscript?key=${key}&hwid=`;
-  return `loadstring(game:HttpGet("${endpoint}"..tostring((function()local ok,r=pcall(function()return crypt and crypt.hash and crypt.hash('sha256',game:GetService('RbxAnalyticsService'):GetClientId())end)return ok and type(r)=='string' and #r>0 and r or tostring(game:GetService('RbxAnalyticsService'):GetClientId())end)())))()`;
+  const endpoint = `${workerUrl}/getscript?key=${key}`;
+  return `loadstring(game:HttpGet("${endpoint}"))()`;
 }
 
 async function fetchOwnKey(discordId) {
@@ -135,11 +135,6 @@ async function redeemKey(discordId, key) {
     : `Key redeemed. Tier: **${result.key.tier}**. Press **Get Script** below for your loader.`;
 }
 
-async function resetHwid(discordId) {
-  const result = await callWorker('/api/admin/resethwid', { discord_id: discordId });
-  return `HWID reset. Resets used this week: **${result.key.resets}/10**. Your next valid loader request will bind the new HWID.`;
-}
-
 async function setScriptEnabled(enabled) {
   await callWorker('/api/admin/status', { enabled });
   return enabled
@@ -151,7 +146,7 @@ async function setScriptEnabled(enabled) {
 
 const PANEL_CONTENT = [
   '**nyx**',
-  '**get your script, reset your hwid or check your key below.**',
+  '**get your script or check your key below.**',
   '',
   'Update: had to revert the killaura update because it had lots of bugs.',
 ].join('\n');
@@ -162,7 +157,6 @@ function buildPanel() {
     components: [
       new ActionRowBuilder().addComponents(
         new ButtonBuilder().setCustomId('nyx:getscript').setLabel('Get Script').setStyle(ButtonStyle.Success),
-        new ButtonBuilder().setCustomId('nyx:resethwid').setLabel('Reset HWID').setStyle(ButtonStyle.Secondary),
         new ButtonBuilder().setCustomId('nyx:mykey').setLabel('My Key').setStyle(ButtonStyle.Secondary),
         new ButtonBuilder().setCustomId('nyx:redeem').setLabel('Redeem Key').setStyle(ButtonStyle.Primary),
       ),
@@ -215,7 +209,7 @@ const PURCHASE_PLANS = [
 const TICKET_TYPES = [
   { label: 'General Support', value: 'general', description: 'Questions and help' },
   { label: 'Bug Report', value: 'bug', description: 'Report a bug' },
-  { label: 'Key Issue', value: 'key', description: 'Key, HWID or loader problems' },
+  { label: 'Key Issue', value: 'key', description: 'Key or loader problems' },
   { label: 'Purchase Help', value: 'purchase', description: 'Buying or payment questions' },
   { label: 'Other', value: 'other', description: 'Anything else' },
 ];
@@ -414,7 +408,6 @@ async function handleButton(interaction) {
   await interaction.deferReply({ flags: MessageFlags.Ephemeral });
   try {
     if (id === 'nyx:getscript') return await handleGetScript(interaction);
-    if (id === 'nyx:resethwid') return await interaction.editReply(await resetHwid(interaction.user.id));
     if (id === 'nyx:mykey') return await handleMyKey(interaction);
     if (id === 'nyx:ticket') return await handleTicketOpen(interaction);
     if (id === 'nyx:close_ticket') return await handleTicketClose(interaction);
@@ -485,8 +478,6 @@ async function handleMyKey(interaction) {
     `**Tier:** ${record.tier}`,
     `**Expires:** ${expiryText(record)}`,
     `**Injected:** ${record.injected_at ? dateText(record.injected_at) : 'Not injected yet'}`,
-    `**HWID:** ${record.hwid ? 'Bound' : 'Not bound yet'}`,
-    `**HWID resets:** ${record.resets}/10 this week`,
   ].join('\n'));
 }
 
@@ -499,8 +490,6 @@ async function handleKeyInfo(interaction) {
     `**Key:** \`${record.key}\``,
     `**Status:** ${visibleStatus(record)}`,
     `**Discord ID:** ${record.discord_id || '—'}`,
-    `**HWID:** ${record.hwid ? 'Bound' : 'Not bound'}`,
-    `**Resets:** ${record.resets}/10 this week`,
     `**Tier:** ${record.tier}`,
     `**Created:** ${dateText(record.created)}`,
     `**Expires:** ${expiryText(record)}`,
@@ -724,8 +713,6 @@ client.on(Events.InteractionCreate, async (interaction) => {
       }
       case 'mykey':
         return await handleMyKey(interaction);
-      case 'resethwid':
-        return await interaction.editReply(await resetHwid(interaction.user.id));
       case 'createkeys': {
         const amount = interaction.options.getInteger('amount', true);
         const tier = interaction.options.getString('tier', true);

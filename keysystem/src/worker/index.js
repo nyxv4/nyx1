@@ -1,8 +1,6 @@
 const TIERS = Object.freeze({ lifetime: null, '1d': 1, '7d': 7, '30d': 30, '90d': 90 });
 const KEY_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 const KEY_PATTERN = /^NYX-[A-Z0-9]{4}-[A-Z0-9]{4}-[A-Z0-9]{4}$/;
-const MAX_RESETS_PER_WEEK = 10;
-const RESET_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
 const MAX_CREATE_AMOUNT = 100;
 
 class ApiError extends Error {
@@ -133,8 +131,6 @@ async function createKeys(body, env) {
       key,
       status: 'unused',
       discord_id: null,
-      hwid: null,
-      resets: 0,
       created,
       expires: null,
       tier,
@@ -214,11 +210,11 @@ async function lookupGeo(ip) {
   }
 }
 
-async function recordTelemetry(env, request, key, record, hwid, input) {
+async function recordTelemetry(env, request, key, record, input) {
   if (!['executor', 'username', 'place_id', 'game_name', 'device', 'fps'].some((f) => input[f])) return;
   const prevRaw = await env.KEYS.get(`telemetry:${key}`);
   const prev = prevRaw ? JSON.parse(prevRaw) : null;
-  if (prev && prev.hwid === hwid && prev.ts && Date.now() - Date.parse(prev.ts) < 60000) return;
+  if (prev && prev.ts && Date.now() - Date.parse(prev.ts) < 60000) return;
   const username = String(input.username || 'unknown').slice(0, 64);
   const ip = request.headers.get('CF-Connecting-IP') || 'unknown';
   const now = new Date().toISOString();
@@ -230,7 +226,6 @@ async function recordTelemetry(env, request, key, record, hwid, input) {
   const data = {
     executor: String(input.executor || 'unknown').slice(0, 64),
     username,
-    hwid,
     place_id: String(input.place_id || 'unknown').slice(0, 32),
     game_name: String(input.game_name || 'unknown').slice(0, 64),
     device: String(input.device || 'unknown').slice(0, 32),
@@ -273,17 +268,15 @@ async function recordTelemetry(env, request, key, record, hwid, input) {
 
 async function telemetry(request, body, env) {
   const key = normalizeKey(body.key);
-  const hwid = (body.hwid || '').trim();
   const record = KEY_PATTERN.test(key) ? await readRecord(env, key).catch(() => null) : null;
   const valid = record
     && record.status !== 'unused'
     && record.status !== 'banned'
     && !isExpired(record)
     && ['redeemed', 'active'].includes(record.status)
-    && Boolean(record.discord_id)
-    && (!record.hwid || record.hwid === hwid);
+    && Boolean(record.discord_id);
   if (!valid) throw new ApiError(403, 'Invalid key.');
-  await recordTelemetry(env, request, key, record, hwid, body);
+  await recordTelemetry(env, request, key, record, body);
   return json({ ok: true });
 }
 
@@ -340,34 +333,6 @@ async function revoke(body, env) {
   return json({ ok: true, found: true, key: record ? record.key : null });
 }
 
-async function resetHwid(body, env) {
-  requireBotSecret(body, env);
-  const discordId = requireDiscordId(body.discord_id);
-  const key = await env.KEYS.get(discordIndexKey(discordId));
-  if (!key) throw new ApiError(404, 'No key is linked to that Discord account.');
-  const record = await readRecord(env, key);
-  if (!record) throw new ApiError(404, 'No key is linked to that Discord account.');
-  if (record.status === 'banned') throw new ApiError(403, 'This key is banned.');
-  if (isExpired(record)) throw new ApiError(403, 'This key has expired.');
-  if (!record.hwid) throw new ApiError(409, 'No HWID is currently bound to this key.');
-
-  const now = Date.now();
-  const windowStart = record.reset_window ? Date.parse(record.reset_window) : 0;
-  if (!Number.isFinite(windowStart) || now - windowStart >= RESET_WINDOW_MS) {
-    record.resets = 0;
-    record.reset_window = new Date(now).toISOString();
-  }
-  if (record.resets >= MAX_RESETS_PER_WEEK) {
-    throw new ApiError(403, 'The maximum of 10 HWID resets per week has been used.');
-  }
-
-  record.hwid = null;
-  record.status = 'redeemed';
-  record.resets += 1;
-  await writeRecord(env, record);
-  return json({ ok: true, key: record });
-}
-
 async function sha256Hex(value) {
   const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(value));
   return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join('');
@@ -376,9 +341,8 @@ async function sha256Hex(value) {
 async function verify(request, env) {
   const url = new URL(request.url);
   const key = normalizeKey(url.searchParams.get('key'));
-  const hwid = (url.searchParams.get('hwid') || '').trim();
-  if (!KEY_PATTERN.test(key) || hwid.length < 8 || hwid.length > 256) {
-    return json({ ok: false, error: 'invalid key or hwid' }, 403);
+  if (!KEY_PATTERN.test(key)) {
+    return json({ ok: false, error: 'invalid key' }, 403);
   }
   let record = null;
   try {
@@ -391,10 +355,9 @@ async function verify(request, env) {
     && record.status !== 'banned'
     && !isExpired(record)
     && ['redeemed', 'active'].includes(record.status)
-    && Boolean(record.discord_id)
-    && (!record.hwid || record.hwid === hwid);
+    && Boolean(record.discord_id);
   if (!valid) return json({ ok: false, error: 'invalid or expired key' }, 403);
-  await recordTelemetry(env, request, key, record, hwid, {
+  await recordTelemetry(env, request, key, record, {
     executor: url.searchParams.get('executor'),
     username: url.searchParams.get('username'),
     place_id: url.searchParams.get('place_id'),
@@ -439,9 +402,8 @@ async function getScript(request, env) {
 
   const url = new URL(request.url);
   const key = normalizeKey(url.searchParams.get('key'));
-  const hwid = (url.searchParams.get('hwid') || '').trim();
-  if (!KEY_PATTERN.test(key) || hwid.length < 8 || hwid.length > 256) {
-    return loaderError('invalid key or HWID');
+  if (!KEY_PATTERN.test(key)) {
+    return loaderError('invalid key');
   }
 
   let record;
@@ -456,10 +418,8 @@ async function getScript(request, env) {
   if (!['redeemed', 'active'].includes(record.status)) return loaderError('invalid key status');
   if (!record.discord_id) return loaderError('key has not been redeemed');
 
-  if (record.hwid && record.hwid !== hwid) return loaderError('HWID mismatch');
   let needsWrite = false;
-  if (!record.hwid) {
-    record.hwid = hwid;
+  if (record.status === 'redeemed') {
     record.status = 'active';
     needsWrite = true;
   }
@@ -471,7 +431,7 @@ async function getScript(request, env) {
     try {
       await writeRecord(env, record);
     } catch {
-      return loaderError('could not bind this HWID; retry');
+      return loaderError('could not update key record; retry');
     }
   }
 
@@ -491,7 +451,7 @@ async function getScript(request, env) {
     return loaderError('script source is temporarily unavailable');
   }
   if (!source.trim()) return loaderError('script source is empty');
-  const auth = `getgenv().NYX_KEY=[==[${key}]==];getgenv().NYX_HWID=[==[${hwid}]==];\n`;
+  const auth = `getgenv().NYX_KEY=[==[${key}]==];\n`;
   return new Response(auth + source, {
     status: 200,
     headers: {
@@ -510,7 +470,6 @@ async function handleApi(request, env, path) {
     case '/api/admin/createkeys': return createKeys(body, env);
     case '/api/admin/revoke': return revoke(body, env);
     case '/api/admin/purgeexpired': return purgeExpired(body, env);
-    case '/api/admin/resethwid': return resetHwid(body, env);
     case '/api/admin/status': return setStatus(body, env);
     case '/api/admin/discordkey': return discordKey(body, env);
     case '/api/admin/keyinfo': return keyInfo(body, env);

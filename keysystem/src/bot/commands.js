@@ -14,9 +14,6 @@ export const commands = [
     .setName('mykey')
     .setDescription('Show your NYX key status'),
   new SlashCommandBuilder()
-    .setName('resethwid')
-    .setDescription('Reset your HWID binding (10 times per week)'),
-  new SlashCommandBuilder()
     .setName('createkeys')
     .setDescription('Create NYX keys (admins only)')
     .addIntegerOption((option) =>
