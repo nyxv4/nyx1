@@ -4308,10 +4308,10 @@ Run(function()
 	})
 	
 	Hitreg = HitregAdjuster:CreateSlider({
-	    Name = "Hitreg",
+	    Name = "Hitreg CPS",
 	    Min = 1,
 	    Max = 36,
-	    Default = 35,
+	    Default = 36,
 	    Suffix = function(Val: number)
 	        return Val == 1 and "hit / 10s" or "hits / 10s"
 	    end,
@@ -5169,7 +5169,7 @@ Run(function()
 	                                SwingCooldown = math.max(SwingCooldown + HitDelay, tick())
 	                                LastHit = tick()
 	
-	                                if (not Airborne) or RandomGenerator:NextNumber(0, 100) <= AirHits:GetRandomValue() then
+	                                if (not Airborne) or RandomGenerator:NextNumber(0, 100) <= 100 then
 	                                    if Locked then
 	                                        local Now: number = os.clock()
 	                                        if LockTarget == 0 or math.abs(Now - LockTarget) > 0.05 then
@@ -5259,14 +5259,6 @@ Run(function()
 	    Min = 1,
 	    Max = 360,
 	    Default = 180
-	})
-	AirHits = SilentAura:CreateTwoSlider({
-	    Name = "Air hit chance",
-	    Min = 0,
-	    Max = 100,
-	    DefaultMin = 100,
-	    DefaultMax = 100,
-	    Tooltip = "Chance to land a hit while the target is off the ground, rolled fresh between the two values on every swing"
 	})
 	local Methods: {string} = {"Health", "Damage", "Distance"}
 	for _, v: string in sortlist do
@@ -7375,7 +7367,7 @@ Run(function()
 	local AttackRemote = {FireServer = function() end}
 	local SwordSwingMiss = {FireServer = function() end}
 	local ProjectileRemote = bedwars.Handler:Get("ProjectileFire")
-	local FastHitPending, LastShot = nil, 0
+	local FastHitPending, LastShot, ProjectileIndex = nil, 0, 1
 	local ArrivalFloor: number = SwordTiming.ArrivalFloor
 	local HitBudget, HitFloor, GapFloor = 0.2, SwordTiming.HitFloor, SwordTiming.GapFloor
 	local CleanFloor: number = SwordTiming.HighSpacing
@@ -7498,7 +7490,112 @@ Run(function()
 	    table.insert(Shots, {Lasso, "lasso", Source.projectileType("lasso"), Source})
 	    return Shots
 	end
-	
+
+	local function TryFastHits(v: any, SendPosition: Vector3)
+	    if not (FastHits.Enabled and not FastHitPending and tick() > LastShot and v and v.RootPart) then
+	        return
+	    end
+	    local Projectiles = GetShots()
+	    if #Projectiles == 0 then
+	        return
+	    end
+	    ProjectileIndex += 1
+	    if not Projectiles[ProjectileIndex] then
+	        ProjectileIndex = 1
+	    end
+
+	    local Item, Ammo, Projectile, ItemMeta = unpack(Projectiles[ProjectileIndex])
+	    local ProjectileMeta = bedwars.ProjectileMeta[Projectile]
+	    if not (tick() > (FireRates[Item.itemType] or 0) and ProjectileMeta and type(ProjectileMeta.launchVelocity) == "number") then
+	        return
+	    end
+	    local ProjectileSpeed, Gravity = ProjectileMeta.launchVelocity, ProjectileMeta.gravitationalAcceleration or 196.2
+	    local OldHotbar, OldTool = store.inventory.hotbarSlot, store.hand.tool
+	    local Hotbar = getHotbar(Item.tool)
+	    local LegitSwap: boolean = false
+	    if Hotbar then
+	        if Legit.Enabled then
+	            LegitSwap = hotbarSwitch(Hotbar) == true
+	            if LegitSwap then
+	                task.wait(0.05)
+	            else
+	                switchItem(Item.tool, 0.1)
+	            end
+	        else
+	            switchItem(Item.tool, 0.1)
+	        end
+	    end
+
+	    local RootPosition: Vector3 = v.RootPart.Position
+	    local ShootPosition: Vector3 = (CFrame.new(SendPosition, RootPosition) * CFrame.new(Vector3.new(-bedwars.BowConstantsTable.RelX, -bedwars.BowConstantsTable.RelY, -bedwars.BowConstantsTable.RelZ))).Position
+	    local AimPosition, _, TravelTime = Prediction.SolveTrajectory(ShootPosition, ProjectileSpeed, Gravity, RootPosition, v.RootPart.AssemblyLinearVelocity, workspace.Gravity, v.HipHeight, v.Jumping and 42.6 or nil, nil, v.Humanoid.FloorMaterial == Enum.Material.Air or math.abs(v.RootPart.AssemblyLinearVelocity.Y) > 0.01, v.RootPart.Position, v.RootPart, nil, true)
+	    local Clear: boolean = false
+	    if AimPosition and TravelTime then
+	        local IgnoreList: {Instance} = {Camera, LocalPlayer.Character}
+	        for _, Ent: any in Entity.List do
+	            if Ent.Character then
+	                table.insert(IgnoreList, Ent.Character)
+	            end
+	        end
+	        ArcCheck.FilterDescendantsInstances = IgnoreList
+	        Clear = Prediction.IsTrajectoryClear(ShootPosition, AimPosition - ShootPosition, Gravity, TravelTime, ArcCheck)
+	    end
+	    if AimPosition and Clear then
+	        if LegitSwap then
+	            local IsCrossbow: boolean = Item.itemType ~= nil and Item.itemType:find("crossbow") ~= nil
+	            pcall(function()
+	                bedwars.ViewmodelController:playAnimation(bedwars.AnimationType.FP_CROSSBOW_FIRE)
+	            end)
+	            pcall(function()
+	                bedwars.GameAnimationUtil:playAnimation(LocalPlayer.Character, bedwars.AnimationType[IsCrossbow and "CROSSBOW_FIRE" or "BOW_FIRE"])
+	            end)
+	        end
+	        local ShotDirection, ShotId = CFrame.lookAt(ShootPosition, AimPosition).LookVector, bedwars.IdUtil.generateId(8)
+
+	        FastHitPending = true
+	        watchProjectile(ShotId, ShootPosition, ShotDirection * ProjectileSpeed, Gravity, v, ProjectileMeta.lifetimeSec)
+	        Prediction.trackShot(v.RootPart)
+	        FireRates[Item.itemType] = tick() + (ItemMeta.fireDelaySec or 0.1)
+	        LastShot = tick() + FireRate.Value
+	        task.spawn(function()
+	            local Response = ProjectileRemote:Fire("CallServer",
+	                Item.tool,
+	                Ammo,
+	                Projectile,
+	                ShootPosition,
+	                SendPosition,
+	                ShotDirection * ProjectileSpeed,
+	                ShotId,
+	                bedwars.getShotData(Item.itemType),
+	                workspace:GetServerTimeNow() - ((store.ping.total or 0) / 10)
+	            )
+	            FastHitPending = false
+	            if type(Response) == "table" and Response.accepted then
+	                bedwars.playLaunchSound(Item, ItemMeta)
+	            end
+	        end)
+	    end
+	    if LegitSwap then
+	        local SwordTool = store.tools and store.tools.sword and store.tools.sword.tool
+	        local BackSlot = SwordTool and getHotbar(SwordTool) or OldHotbar
+	        task.spawn(function()
+	            task.wait(0.05)
+	            if BackSlot then
+	                hotbarSwitch(BackSlot)
+	            elseif OldTool then
+	                switchItem(OldTool)
+	            end
+	        end)
+	    elseif OldTool then
+	        switchItem(OldTool)
+	        if Legit.Enabled then
+	            task.spawn(function()
+	                hotbarSwitch(OldHotbar)
+	            end)
+	        end
+	    end
+end
+
 	local function UpdateVisuals(Attacked: {any}, BoxData: {[BoxHandleAdornment]: any})
 	    for i: number, v: BoxHandleAdornment in Boxes do
 	        if BoxData[v] == nil and Attacked[i] then
@@ -7609,7 +7706,7 @@ Run(function()
 	                    return
 	                end
 	                LastEffect = tick()
-	                SwingGap = math.max(SwingTime:GetRandomValue(), 0.11)
+	                SwingGap = 0.11
 	                return PreviousSwing(self, SwordMeta, Charged, Config)
 	            end
 	            SwingHook = Hook
@@ -7839,7 +7936,7 @@ Run(function()
 	            Killaura:Clean(Entity.Events.EntityRemoved:Connect(Rescan))
 	
 	            local Attacked, SwingOnly, AttackedPool = {}, {}, {}
-	            local SwingCooldown, LastHit, ProjectileIndex = 0, 0, 1
+	            local SwingCooldown, LastHit = 0, 0
 	            (function()
 	                repeat
 	                    if vape.ThreadFix then
@@ -7988,7 +8085,7 @@ Run(function()
 	                                    store.attacking = true
 	                                    store.KillauraTarget = v
 	                                    if not Swing.Enabled and AnimDelay < tick() and not LegitAura.Enabled then
-	                                        local SwingDelay: number = math.max(SwingTime:GetRandomValue(), 0.11)
+	                                        local SwingDelay: number = 0.11
 	                                        AnimDelay = tick() + SwingDelay
 	                                        Swung = true
 	                                        local Mount: Model? = getTinkerMount()
@@ -8016,6 +8113,7 @@ Run(function()
 	                                            chargeRatio = 0
 	                                        })
 	                                    end
+	                                    TryFastHits(v, SendPosition)
 	                                    continue
 	                                end
 	
@@ -8092,7 +8190,7 @@ Run(function()
 	                                        continue
 	                                    end
 	                                    local Airborne: boolean = (v.Humanoid and v.Humanoid.FloorMaterial == Enum.Material.Air) or math.abs(v.RootPart.AssemblyLinearVelocity.Y) > 0.01
-	                                    local Hit: boolean = (not Airborne) or HitRandom:NextNumber(0, 100) <= AirHits:GetRandomValue()
+	                                    local Hit: boolean = (not Airborne) or HitRandom:NextNumber(0, 100) <= 100
 	                                    local HitPosition, Direction = GetSelfClaim(TargetPosition, Reach)
 	                                    bedwars.SwordController.lastAttack = workspace:GetServerTimeNow()
 	                                    LastAttack = tick()
@@ -8158,78 +8256,7 @@ Run(function()
 	                                            local RetryWait: number = ConfirmMin + HitregTiming.Spread + HitregTiming.RetryMargin
 	                                            RetryAt = RetryWait <= HitregTiming.RetryCap and tick() + RetryWait or 0
 	                                        end
-	                                        if FastHits.Enabled and not FastHitPending and tick() > LastShot then
-	                                            local Projectiles = GetShots()
-	                                            if #Projectiles > 0 then
-	                                                ProjectileIndex += 1
-	                                                if not Projectiles[ProjectileIndex] then
-	                                                    ProjectileIndex = 1
-	                                                end
-	
-	                                                local Item, Ammo, Projectile, ItemMeta = unpack(Projectiles[ProjectileIndex])
-	                                                local ProjectileMeta = bedwars.ProjectileMeta[Projectile]
-	                                                if tick() > (FireRates[Item.itemType] or 0) and ProjectileMeta and type(ProjectileMeta.launchVelocity) == "number" then
-	                                                    local ProjectileSpeed, Gravity = ProjectileMeta.launchVelocity, ProjectileMeta.gravitationalAcceleration or 196.2
-	                                                    local OldHotbar, OldTool = store.inventory.hotbarSlot, store.hand.tool
-	                                                    local Hotbar = getHotbar(Item.tool)
-	                                                    if Hotbar then
-	                                                        switchItem(Item.tool, 0.1)
-	                                                        if Legit.Enabled then
-	                                                            hotbarSwitch(Hotbar)
-	                                                        end
-	                                                    end
-	
-	                                                    local RootPosition: Vector3 = v.RootPart.Position
-	                                                    local ShootPosition: Vector3 = (CFrame.new(SendPosition, RootPosition) * CFrame.new(Vector3.new(-bedwars.BowConstantsTable.RelX, -bedwars.BowConstantsTable.RelY, -bedwars.BowConstantsTable.RelZ))).Position
-	                                                    local AimPosition, _, TravelTime = Prediction.SolveTrajectory(ShootPosition, ProjectileSpeed, Gravity, RootPosition, v.RootPart.AssemblyLinearVelocity, workspace.Gravity, v.HipHeight, v.Jumping and 42.6 or nil, nil, v.Humanoid.FloorMaterial == Enum.Material.Air or math.abs(v.RootPart.AssemblyLinearVelocity.Y) > 0.01, v.RootPart.Position, v.RootPart, nil, true)
-	                                                    local Clear: boolean = false
-	                                                    if AimPosition and TravelTime then
-	                                                        local IgnoreList: {Instance} = {Camera, LocalPlayer.Character}
-	                                                        for _, Ent: any in Entity.List do
-	                                                            if Ent.Character then
-	                                                                table.insert(IgnoreList, Ent.Character)
-	                                                            end
-	                                                        end
-	                                                        ArcCheck.FilterDescendantsInstances = IgnoreList
-	                                                        Clear = Prediction.IsTrajectoryClear(ShootPosition, AimPosition - ShootPosition, Gravity, TravelTime, ArcCheck)
-	                                                    end
-	                                                    if AimPosition and Clear then
-	                                                        local ShotDirection, ShotId = CFrame.lookAt(ShootPosition, AimPosition).LookVector, bedwars.IdUtil.generateId(8)
-	
-	                                                        FastHitPending = true
-	                                                        watchProjectile(ShotId, ShootPosition, ShotDirection * ProjectileSpeed, Gravity, v, ProjectileMeta.lifetimeSec)
-	                                                        Prediction.trackShot(v.RootPart)
-	                                                        FireRates[Item.itemType] = tick() + (ItemMeta.fireDelaySec or 0.1)
-	                                                        LastShot = tick() + FireRate.Value
-	                                                        task.spawn(function()
-	                                                            local Response = ProjectileRemote:Fire("CallServer",
-	                                                                Item.tool,
-	                                                                Ammo,
-	                                                                Projectile,
-	                                                                ShootPosition,
-	                                                                SendPosition,
-	                                                                ShotDirection * ProjectileSpeed,
-	                                                                ShotId,
-	                                                                bedwars.getShotData(Item.itemType),
-	                                                                workspace:GetServerTimeNow() - ((store.ping.total or 0) / 10)
-	                                                            )
-	                                                            FastHitPending = false
-	                                                            if type(Response) == "table" and Response.accepted then
-	                                                                bedwars.playLaunchSound(Item, ItemMeta)
-	                                                            end
-	                                                        end)
-	                                                    end
-	                                                    if OldTool then
-	                                                        switchItem(OldTool)
-	                                                    end
-	                                                    task.spawn(function()
-	                                                        if Legit.Enabled then
-	                                                            hotbarSwitch(OldHotbar)
-	                                                        end
-	                                                    end)
-	                                                end
-	                                            end
-	                                        end
+	                                        TryFastHits(v, SendPosition)
 	                                    else
 	                                        SwordSwingMiss:Fire(nil, {
 	                                            weapon = Sword.tool,
@@ -8270,9 +8297,9 @@ Run(function()
 	                    end
 	
 	                    if #Attacked > 0 then
-	                        ContinueUntil = tick() + (ContinueSwing:GetRandomValue() / 1000)
+	                        ContinueUntil = tick()
 	                    elseif Sword and SwordMeta and tick() < ContinueUntil and AnimDelay < tick() and not Swing.Enabled and not LegitAura.Enabled then
-	                        local SwingDelay: number = math.max(SwingTime:GetRandomValue(), 0.11)
+	                        local SwingDelay: number = 0.11
 	                        AnimDelay = tick() + SwingDelay
 	                        local Mount: Model? = getTinkerMount()
 	                        if Mount then
@@ -8397,25 +8424,8 @@ Run(function()
 	    Max = 360,
 	    Default = 360
 	})
-	AirHits = Killaura:CreateTwoSlider({
-	    Name = "Air hit chance",
-	    Min = 0,
-	    Max = 100,
-	    DefaultMin = 100,
-	    DefaultMax = 100,
-	    Tooltip = "Chance to land a hit while the target is off the ground, rolled fresh between the two values on every swing"
-	})
-	SwingTime = Killaura:CreateTwoSlider({
-	    Name = "Swing time",
-	    Min = 0.11,
-	    Max = 2,
-	    DefaultMin = 0.11,
-	    DefaultMax = 0.11,
-	    Decimal = 100,
-	    Tooltip = "Seconds between swing animations, rolled fresh between the two values on every swing"
-	})
 	AttackSpeed = Killaura:CreateSlider({
-	    Name = "Attack speed",
+	    Name = "Attack delay",
 	    Min = 0,
 	    Max = 1,
 	    Decimal = 100,
@@ -8424,37 +8434,7 @@ Run(function()
 	        return Val == 1 and "second" or "seconds"
 	    end
 	})
-	HighHitreg = Killaura:CreateToggle({
-	    Name = "High hitreg",
-	    Default = true,
-	    Function = function(Callback: boolean)
-	        GhostDelay, GhostHold, GhostStep, GhostCount, GhostWindow = 0, 0, 0, 0, 0
-	        RetryAt, RetryUntil = 0, 0
-	        table.clear(GhostPending)
-	        table.clear(HitPending)
-	        table.clear(TransitSamples)
-	        table.clear(TransitRecent)
-	        HitregTiming.Spread = 0
-	        HitregTiming.Peak = 0
-	        HitregTiming.PeakUntil = 0
-	        HitDeadline, TransitMin, ConfirmMin = 0, nil, nil
-	    end,
-	    Tooltip = "Adapts sword timing to reduce ghost hits"
-	})
-	local LoadHighHitreg, SaveHighHitreg = HighHitreg.Load, HighHitreg.Save
-	function HighHitreg:Load(Data)
-	    if Data.Version ~= 1 then
-	        Data = table.clone(Data)
-	        Data.Enabled = true
-	    end
-	
-	    LoadHighHitreg(self, Data)
-	end
-	
-	function HighHitreg:Save(Data)
-	    SaveHighHitreg(self, Data)
-	    Data[self.Name].Version = 1
-	end
+	HighHitreg = {Enabled = true}
 	Hitreg = {Value = "Stable"}
 	MaxTargets = Killaura:CreateSlider({
 	    Name = "Max targets",
@@ -8532,15 +8512,6 @@ Run(function()
 	    Darker = true,
 	    Visible = false,
 	    Default = 0.05
-	})
-	ContinueSwing = Killaura:CreateTwoSlider({
-	    Name = "Continue swing",
-	    Min = 0,
-	    Max = 1000,
-	    DefaultMin = 0,
-	    DefaultMax = 0,
-	    Darker = true,
-	    Tooltip = "Keeps playing the swing animation for a random amount of ms after you stop targeting"
 	})
 	Mouse = Killaura:CreateToggle({Name = "Require mouse down"})
 	AFKCheck = Killaura:CreateToggle({
