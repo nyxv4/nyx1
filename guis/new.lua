@@ -25,6 +25,9 @@ local vape = {
 }
 
 local Run = function(Callback: () -> ())
+    if setthreadidentity then
+        pcall(setthreadidentity, 8)
+    end
     Callback()
 end
 local cloneref = cloneref or function(Reference: Instance)
@@ -9774,6 +9777,9 @@ Components = {
 		return Component
 	end,
 	LegitModule = function(Props, Children, API)
+		if setthreadidentity then
+		    pcall(setthreadidentity, 8)
+		end
 		vape:Remove(Props.Name)
 		local Component = {
 		    Category = Props.Category or "Game",
@@ -10723,6 +10729,9 @@ Components = {
 		return Component
 	end,
 	Module = function(Props, Children, API)
+		if setthreadidentity then
+		    pcall(setthreadidentity, 8)
+		end
 		vape:Remove(Props.Name)
 		local Component = {
 		    Category = API.Name,
