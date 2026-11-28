@@ -8231,7 +8231,7 @@ end
 	                                        local CamOrigin: Vector3 = Camera.CFrame.Position
 	                                        local CamDelta: Vector3 = TargetPosition - CamOrigin
 	                                        local CamDirection: Vector3 = CamDelta.Magnitude > 0.001 and CamDelta.Unit or Direction
-	                                        SelfPos, TargetPos, CamPos, CursorDir = OptimizeHitData(SendPosition, TargetPosition, (TargetPosition - SendPosition).Magnitude, CamOrigin, CamDirection)
+	                                        SelfPos, TargetPos, CamPos, CursorDir = OptimizeHitData(SelfReference.Claim, TargetPosition, (TargetPosition - SelfReference.Claim).Magnitude, CamOrigin, CamDirection)
 	                                    end
 	                                    local ServerNow: number = workspace:GetServerTimeNow()
 	                                    bedwars.SwordController.lastAttack = ServerNow
