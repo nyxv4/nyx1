@@ -4877,6 +4877,44 @@ function vape:UpdateGUI(Hue: number, Sat: number, Val: number, Default: boolean?
     end
 end
 
+local MainThread = coroutine.running()
+local MainDepth = 0
+local MainQueue = {}
+RunService.Heartbeat:Connect(function()
+    while MainQueue[1] do
+        local Entry = table.remove(MainQueue, 1)
+        MainDepth += 1
+        Entry.Pack = table.pack(pcall(Entry.Func))
+        MainDepth -= 1
+        if Entry.Co then
+            pcall(coroutine.resume, Entry.Co)
+        end
+    end
+end)
+
+local function CallOnMainThread(Func)
+    if MainDepth > 0 or coroutine.running() == MainThread then
+        return Func()
+    end
+    local Co = coroutine.running()
+    if not Co then
+        return Func()
+    end
+    local Entry = {Func = Func, Co = Co}
+    table.insert(MainQueue, Entry)
+    if not pcall(coroutine.yield) then
+        return Func()
+    end
+    local Pack = Entry.Pack
+    if not Pack then
+        return nil
+    end
+    if Pack[1] then
+        return table.unpack(Pack, 2, Pack.n)
+    end
+    error(Pack[2], 0)
+end
+
 Components = {
 	Bind = function(Props, Children, API)
 		local Component = {
@@ -9777,6 +9815,15 @@ Components = {
 		return Component
 	end,
 	LegitModule = function(Props, Children, API)
+		if MainDepth == 0 and coroutine.running() ~= MainThread then
+		    local Pack = table.pack(pcall(CallOnMainThread, function()
+		        return LegitModule(Props, Children, API)
+		    end))
+		    if Pack[1] then
+		        return table.unpack(Pack, 2, Pack.n)
+		    end
+		    error(Pack[2], 0)
+		end
 		if setthreadidentity then
 		    pcall(setthreadidentity, 8)
 		end
@@ -10729,6 +10776,15 @@ Components = {
 		return Component
 	end,
 	Module = function(Props, Children, API)
+		if MainDepth == 0 and coroutine.running() ~= MainThread then
+		    local Pack = table.pack(pcall(CallOnMainThread, function()
+		        return Module(Props, Children, API)
+		    end))
+		    if Pack[1] then
+		        return table.unpack(Pack, 2, Pack.n)
+		    end
+		    error(Pack[2], 0)
+		end
 		if setthreadidentity then
 		    pcall(setthreadidentity, 8)
 		end
