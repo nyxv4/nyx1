@@ -5,9 +5,9 @@ local vape = {
     Directory = shared.VapeDeveloper and "nyxdev" or "nyx",
     FavoriteCount = 0,
     GUIColor = {
-        Hue = 0.46,
-        Sat = 0.96,
-        Value = 0.52
+        Hue = 0.91,
+        Sat = 0.62,
+        Value = 0.95
     },
     HeldKeybinds = {},
     Loaded = false,
@@ -1023,8 +1023,8 @@ end
 
 
 UIPallet = {
-    Main = Color3.fromRGB(26, 25, 26),
-    Text = Color3.fromRGB(200, 200, 200),
+    Main = Color3.fromRGB(23, 18, 31),
+    Text = Color3.fromRGB(247, 241, 250),
     Font = Font.fromEnum(Enum.Font.Arial),
     FontSemiBold = Font.fromEnum(Enum.Font.Arial, Enum.FontWeight.SemiBold),
     FontBold = Font.fromEnum(Enum.Font.Arial, Enum.FontWeight.Bold),
@@ -1092,21 +1092,90 @@ do
 end
 
 VapeColors = {
-    Primary = Color3.fromRGB(209, 209, 209),
-    Secondary = Color3.fromRGB(163, 163, 163),
-    Muted = Color3.fromRGB(89, 88, 89),
-    Icon = Color3.fromRGB(122, 122, 122),
-    IconHover = Color.Light(Color3.fromRGB(122, 122, 122), 0.35),
-    Panel = Color3.fromRGB(31, 30, 31),
-    Raised = Color3.fromRGB(40, 39, 40),
-    Outline = Color3.fromRGB(54, 53, 54),
-    Input = Color3.fromRGB(20, 20, 20),
-    Accent = Color3.fromRGB(5, 134, 105),
-    AccentHover = Color3.fromRGB(6, 161, 126),
+    Primary = Color3.fromRGB(247, 241, 250),
+    Secondary = Color3.fromRGB(166, 154, 173),
+    Muted = Color3.fromRGB(81, 72, 88),
+    Icon = Color3.fromRGB(150, 132, 152),
+    IconHover = Color.Light(Color3.fromRGB(150, 132, 152), 0.35),
+    Panel = Color3.fromRGB(23, 18, 31),
+    Raised = Color3.fromRGB(32, 23, 41),
+    Outline = Color3.fromRGB(56, 36, 63),
+    Input = Color3.fromRGB(16, 13, 22),
+    Accent = Color3.fromRGB(255, 101, 184),
+    AccentHover = Color3.fromRGB(255, 140, 205),
     Danger = Color3.fromRGB(250, 50, 56),
-    Favorite = Color3.fromRGB(236, 129, 44),
-    Share = Color3.fromRGB(236, 170, 118)
+    Favorite = Color3.fromRGB(245, 165, 208),
+    Share = Color3.fromRGB(255, 101, 184)
 }
+
+local SakuraThemes = {
+    ["Sakura Pink"] = {Accent = Color3.fromRGB(255, 101, 184), Accent2 = Color3.fromRGB(181, 108, 255)},
+    ["Midnight Purple"] = {Accent = Color3.fromRGB(167, 139, 250), Accent2 = Color3.fromRGB(244, 114, 182)},
+    ["Crimson Red"] = {Accent = Color3.fromRGB(255, 96, 110), Accent2 = Color3.fromRGB(255, 138, 92)},
+    ["Ocean Blue"] = {Accent = Color3.fromRGB(96, 165, 250), Accent2 = Color3.fromRGB(103, 232, 249)},
+    ["Emerald Green"] = {Accent = Color3.fromRGB(52, 211, 153), Accent2 = Color3.fromRGB(190, 242, 100)},
+    ["Monochrome"] = {Accent = Color3.fromRGB(228, 228, 235), Accent2 = Color3.fromRGB(150, 150, 165)}
+}
+local ThemePath: string = `{vape.Directory}/profiles/theme.txt`
+
+vape.SakuraThemes = SakuraThemes
+vape.Theme = "Sakura Pink"
+vape.Accent2 = SakuraThemes["Sakura Pink"].Accent2
+
+local function GetSakuraAsset(FilePath: string, Fallback: string?): string
+    local Success, Asset = pcall(GetVapeAsset, FilePath)
+    if Success and Asset ~= "" then
+        return Asset
+    end
+    return Fallback or ""
+end
+
+function vape:SetTheme(Name: string, Persist: boolean?)
+    local Theme = SakuraThemes[Name]
+    if not Theme then
+        return
+    end
+
+    vape.Theme = Name
+    vape.Accent2 = Theme.Accent2
+
+    local Hue, Sat, Val = Theme.Accent:ToHSV()
+    vape.SettingTheme = true
+    local Success, Error = pcall(function()
+        if vape.GUIColor and vape.GUIColor.SetValue then
+            vape.GUIColor:SetValue(Hue, Sat, Val)
+        elseif vape.GUIColor then
+            vape.GUIColor.Hue, vape.GUIColor.Sat, vape.GUIColor.Value = Hue, Sat, Val
+        end
+    end)
+    vape.SettingTheme = nil
+    if not Success then
+        warn(`[nyx] failed to apply theme {Name}: {Error}`)
+    end
+
+    local Gradient = vape.Categories and vape.Categories.Main and vape.Categories.Main.SakuraGradient
+    if Gradient then
+        Gradient.Color = ColorSequence.new(Theme.Accent, Theme.Accent2)
+    end
+
+    if vape.HomeThemeLabel then
+        vape.HomeThemeLabel.Text = `Theme: {Name}`
+    end
+
+    if Persist ~= false then
+        pcall(writefile, ThemePath, Name)
+    end
+end
+
+function vape:ApplySavedTheme()
+    local Saved = isfile(ThemePath) and readfile(ThemePath) or "Sakura Pink"
+    if Saved ~= "Custom" then
+        self:SetTheme(SakuraThemes[Saved] and Saved or "Sakura Pink")
+    end
+    if self.ThemeDropdown then
+        self.ThemeDropdown:SetValue(Saved, true)
+    end
+end
 
 vape.Libraries = {
 	color = Color,
@@ -2098,6 +2167,9 @@ local function LoadProfile(self, SkipGui: boolean?, Profile: string?, Generation
             self.ProfileLabel.Text = #self.Profile > 10 and `{self.Profile:sub(1, 10)}...` or self.Profile
             self.ProfileLabel.Size = UDim2.fromOffset(GetFontBounds(self.ProfileLabel.Text, self.ProfileLabel.TextSize, self.ProfileLabel.FontFace).X + 16, 24)
         end
+        if self.HomeProfileLabel then
+            self.HomeProfileLabel.Text = `Profile: {self.Profile}`
+        end
 
         if not SkipGui then
             for Name: string, Data: any in GuiData.Categories do
@@ -2217,6 +2289,10 @@ function vape:Load(SkipGui: boolean?, Profile: string?)
     LoadCalled = true
     FinishLoad()
     GUI.Enabled = true
+
+    if self.ThemeDropdown then
+        task.defer(self.ApplySavedTheme, self)
+    end
 
     if (not UserInputService.KeyboardEnabled or UserInputService.TouchEnabled or shared.VapeDeveloper) and not SkipGui and not self.VapeButton then
         local PlayerGui: PlayerGui = cloneref(game:GetService("Players")).LocalPlayer.PlayerGui
@@ -2540,7 +2616,7 @@ function vape:LoadGUI()
 	        Icon = GetVapeAsset(`{vape.Directory}/assets/new/friends.png`),
 	        Size = UDim2.fromOffset(17, 16),
 	        Placeholder = "Roblox username",
-	        Color = Color3.fromRGB(5, 134, 105),
+	        Color = Color3.fromRGB(255, 101, 184),
 	        Function = function()
 	            Friends.Update:Fire()
 	            Friends.ColorUpdate:Fire(FriendsColor.Hue, FriendsColor.Sat, FriendsColor.Value)
@@ -2985,6 +3061,22 @@ function vape:LoadGUI()
 	    List = {"Normal", "Gradient", "Retro"},
 	    Tooltip = "Normal - Smooth color fade\nGradient - Gradient color fade\nRetro - Static color"
 	})
+
+	vape.ThemeDropdown = GUIPane:CreateDropdown({
+	    Name = "Theme",
+	    List = {"Sakura Pink", "Midnight Purple", "Crimson Red", "Ocean Blue", "Emerald Green", "Monochrome", "Custom"},
+	    Default = "Sakura Pink",
+	    Tooltip = "NYX Sakura theme preset\nCustom uses the GUI Theme color slider",
+	    Function = function(Value: string, IsClick: boolean?)
+	        if Value == "Custom" then
+	            if IsClick then
+	                pcall(writefile, ThemePath, "Custom")
+	            end
+	        else
+	            vape:SetTheme(Value, IsClick ~= nil)
+	        end
+	    end
+	})
 	
 	GUIPane:CreateButton({
 	    Name = "Reset GUI positions",
@@ -3001,14 +3093,15 @@ function vape:LoadGUI()
 	    Function = function()
 	        local Priority: {[string]: number} = {
 	            GUICategory = 1,
-	            CombatCategory = 2,
-	            BlatantCategory = 3,
-	            RenderCategory = 4,
-	            UtilityCategory = 5,
-	            WorldCategory = 6,
-	            InventoryCategory = 7,
-	            FriendsCategory = 8,
-	            ProfilesCategory = 9
+	            HomeCategory = 2,
+	            CombatCategory = 3,
+	            BlatantCategory = 4,
+	            RenderCategory = 5,
+	            UtilityCategory = 6,
+	            WorldCategory = 7,
+	            InventoryCategory = 8,
+	            FriendsCategory = 9,
+	            ProfilesCategory = 10
 	        }
 	
 	        local Categories = {}
@@ -3068,6 +3161,12 @@ function vape:LoadGUI()
 	    Name = "GUI Theme",
 	    Function = function(Hue: number, Sat: number, Val: number)
 	        vape:UpdateGUI(Hue, Sat, Val, true)
+	        if vape.Loaded and not vape.SettingTheme then
+	            pcall(writefile, ThemePath, "Custom")
+	            if vape.ThemeDropdown and vape.ThemeDropdown.Value ~= "Custom" then
+	                vape.ThemeDropdown:SetValue("Custom", true)
+	            end
+	        end
 	    end
 	})
 	
@@ -3091,7 +3190,83 @@ function vape:LoadGUI()
 	        vape:BlurCheck()
 	    end
 	})
-	
+
+	local Home = vape:CreateCategory({
+	    Name = "Home",
+	    Icon = GetSakuraAsset(`{vape.Directory}/assets/new/sakuraflower.png`, "rbxassetid://109041903452149"),
+	    Size = UDim2.fromOffset(19, 19)
+	})
+	local HomeRows = Home.Object.Children
+	local function HomeLabel(Text: string, Order: number, Height: number, TextColor: Color3?, TextSize: number?, FontFace: Font?): TextLabel
+	    local Label = Instance.new("TextLabel")
+	    Label.BackgroundTransparency = 1
+	    Label.FontFace = FontFace or UIPallet.Font
+	    Label.LayoutOrder = Order
+	    Label.Size = UDim2.new(1, -20, 0, Height)
+	    Label.Position = UDim2.fromOffset(10, 0)
+	    Label.Text = Text
+	    Label.TextColor3 = TextColor or Color.Dark(UIPallet.Text, 0.16)
+	    Label.TextSize = TextSize or 12
+	    Label.TextWrapped = true
+	    Label.TextXAlignment = Enum.TextXAlignment.Left
+	    Label.Parent = HomeRows
+	    return Label
+	end
+
+	HomeLabel("Welcome back", -4, 24, UIPallet.Text, 17, UIPallet.FontBold)
+	HomeLabel(`NYX Sakura · v{vape.Version}`, -3, 15, Color3.fromRGB(245, 165, 208), 11)
+	vape.HomeProfileLabel = HomeLabel("Profile: default", -2, 15, Color.Dark(UIPallet.Text, 0.29), 11)
+
+	Home:CreateDivider({
+	    Text = "Quick access"
+	})
+	local function QuickToggle(Name: string)
+	    return function()
+	        local Button = vape.Categories.Main.Buttons and vape.Categories.Main.Buttons[Name]
+	        if Button then
+	            Button:Toggle()
+	        else
+	            local Category = vape.Categories[Name]
+	            if Category and Category.Object then
+	                Category.Object.Visible = not Category.Object.Visible
+	            end
+	        end
+	    end
+	end
+	for _, Name: string in {"Combat", "Render", "World", "Profiles"} do
+	    Home:CreateButton({
+	        Name = Name,
+	        Function = QuickToggle(Name),
+	        Tooltip = `Toggle the {Name} panel`
+	    })
+	end
+
+	Home:CreateDivider({
+	    Text = "Community"
+	})
+	Home:CreateButton({
+	    Name = "Join Discord",
+	    Function = function()
+	        vape.Categories.Main:OpenDiscord()
+	    end,
+	    Tooltip = "Opens the NYX discord invite and copies the link"
+	})
+
+	Home:CreateDivider({
+	    Text = "Info"
+	})
+	vape.HomeBindLabel = HomeLabel("GUI bind: Right Shift", 90, 15, Color.Dark(UIPallet.Text, 0.29), 11)
+	vape.HomeThemeLabel = HomeLabel(`Theme: {vape.Theme}`, 91, 15, Color.Dark(UIPallet.Text, 0.29), 11)
+	HomeLabel(`Version: {vape.Version}`, 92, 15, Color.Dark(UIPallet.Text, 0.29), 11)
+
+	local OldGUISetBind = vape.GUIBind.SetBind
+	vape.GUIBind.SetBind = function(self, Keys: {string}, Mouse: boolean?)
+	    OldGUISetBind(self, Keys, Mouse)
+	    if vape.HomeBindLabel then
+	        vape.HomeBindLabel.Text = `GUI bind: {(#self.Keys > 0 and table.concat(self.Keys, " + ") or "unbound"):upper()}`
+	    end
+	end
+
 	Run(function()
 		local Sort
 		local FontOption
@@ -4311,7 +4486,76 @@ function vape:LoadGUI()
 	        table.remove(vape.HeldKeybinds, Index)
 	    end
 	end))
-	
+
+	-- NYX Sakura: floating petals behind the interface + open animation
+	local PetalGui = Instance.new("ScreenGui")
+	PetalGui.Name = "SakuraPetals"
+	PetalGui.DisplayOrder = GUI.DisplayOrder - 1
+	PetalGui.Enabled = false
+	PetalGui.IgnoreGuiInset = true
+	PetalGui.ResetOnSpawn = false
+	PetalGui.Parent = GUI.Parent
+
+	local PetalLayer = Instance.new("Frame")
+	PetalLayer.BackgroundTransparency = 1
+	PetalLayer.Size = UDim2.fromScale(1, 1)
+	PetalLayer.Parent = PetalGui
+
+	local Petals = {}
+	for i: number = 1, 14 do
+	    local Petal = Instance.new("ImageLabel")
+	    Petal.BackgroundTransparency = 1
+	    Petal.Image = GetSakuraAsset(`{vape.Directory}/assets/new/sakurapetal.png`)
+	    Petal.ImageTransparency = 0.55
+	    local PetalSize = 14 + (i % 4) * 6
+	    Petal.Size = UDim2.fromOffset(PetalSize, PetalSize)
+	    Petal.Rotation = (i * 47) % 360
+	    Petal.Position = UDim2.fromScale(((i * 37) % 100) / 100, ((i * 53 + 11) % 100) / 100)
+	    Petal.Parent = PetalLayer
+	    table.insert(Petals, {
+	        Object = Petal,
+	        BaseX = Petal.Position.X.Scale,
+	        BaseY = Petal.Position.Y.Scale,
+	        Phase = i * 1.7,
+	        Speed = 0.35 + (i % 3) * 0.15,
+	        Drift = 0.008 + (i % 4) * 0.004,
+	        Spin = (i % 2 == 0 and 1 or -1) * (0.8 + (i % 3) * 0.5)
+	    })
+	end
+
+	local PetalStart = os.clock()
+	local PetalConnection = RunService.Heartbeat:Connect(function()
+	    if not PetalGui.Enabled then
+	        return
+	    end
+	    local T = os.clock() - PetalStart
+	    for _, Petal: any in Petals do
+	        Petal.Object.Position = UDim2.fromScale(
+	            (Petal.BaseX + math.sin(T * Petal.Speed * 0.4 + Petal.Phase) * Petal.Drift) % 1,
+	            (Petal.BaseY + math.cos(T * Petal.Speed * 0.3 + Petal.Phase) * Petal.Drift * 1.6) % 1
+	        )
+	        Petal.Object.Rotation = (Petal.Object.Rotation + Petal.Spin * 0.016) % 360
+	    end
+	end)
+	vape:Clean(PetalConnection)
+
+	local PopTween
+	ClickGUI:GetPropertyChangedSignal("Visible"):Connect(function()
+	    PetalGui.Enabled = GUI.Enabled and ClickGUI.Visible
+	    if ClickGUI.Visible and GUI.Enabled then
+	        local Base = Scale.Scale
+	        Scale.Scale = Base * 0.92
+	        if PopTween then
+	            PopTween:Cancel()
+	        end
+	        PopTween = TweenService:Create(Scale, TweenInfo.new(0.24, Enum.EasingStyle.Back, Enum.EasingDirection.Out), {Scale = Base})
+	        PopTween:Play()
+	    end
+	end)
+	GUI:GetPropertyChangedSignal("Enabled"):Connect(function()
+	    PetalGui.Enabled = GUI.Enabled and ClickGUI.Visible
+	end)
+
 end
 
 function vape:Remove(Name: string)
@@ -5163,7 +5407,7 @@ Components = {
 		local Pencil: ImageLabel = Instance.new("ImageLabel")
 		Pencil.BackgroundTransparency = 1
 		Pencil.Image = GetVapeAsset(`{vape.Directory}/assets/new/editlarge.png`)
-		Pencil.ImageColor3 = Color3.fromRGB(140, 140, 140)
+		Pencil.ImageColor3 = Color3.fromRGB(170, 148, 165)
 		Pencil.Size = UDim2.fromOffset(12, 12)
 		Pencil.Position = UDim2.fromOffset(4, 14)
 		Pencil.Parent = PencilButton
@@ -5188,7 +5432,7 @@ Components = {
 		local Arrow: ImageLabel = Instance.new("ImageLabel")
 		Arrow.BackgroundTransparency = 1
 		Arrow.Image = GetVapeAsset(`{vape.Directory}/assets/new/downexpand.png`)
-		Arrow.ImageColor3 = Color3.fromRGB(140, 140, 140)
+		Arrow.ImageColor3 = Color3.fromRGB(170, 148, 165)
 		Arrow.Size = UDim2.fromOffset(9, 4)
 		Arrow.Position = UDim2.fromOffset(9, 18)
 		Arrow.Rotation = 180
@@ -5199,7 +5443,7 @@ Components = {
 		Done.Position = UDim2.new(1, -73, 0, 0)
 		Done.Size = UDim2.fromOffset(42, 40)
 		Done.Text = "DONE"
-		Done.TextColor3 = Color3.fromRGB(140, 140, 140)
+		Done.TextColor3 = Color3.fromRGB(170, 148, 165)
 		Done.TextSize = 12
 		Done.Visible = false
 		Done.Parent = Window
@@ -5225,7 +5469,7 @@ Components = {
 		Divider.Parent = Window
 		local Stroke: UIStroke = Instance.new("UIStroke")
 		Stroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
-		Stroke.Color = Color3.fromRGB(85, 85, 85)
+		Stroke.Color = VapeColors.Outline
 		Stroke.Transparency = 0.8
 		Stroke.Parent = Window
 		local WindowList: UIListLayout = Instance.new("UIListLayout")
@@ -5447,7 +5691,7 @@ Components = {
 		end)
 		
 		ArrowButton.MouseLeave:Connect(function()
-		    Arrow.ImageColor3 = Color3.fromRGB(140, 140, 140)
+		    Arrow.ImageColor3 = Color3.fromRGB(170, 148, 165)
 		end)
 		
 		Done.MouseButton1Click:Connect(function()
@@ -5473,7 +5717,7 @@ Components = {
 		end)
 		
 		Done.MouseLeave:Connect(function()
-		    Done.TextColor3 = Color3.fromRGB(140, 140, 140)
+		    Done.TextColor3 = Color3.fromRGB(170, 148, 165)
 		end)
 		
 		PencilButton.MouseButton1Click:Connect(function()
@@ -5502,7 +5746,7 @@ Components = {
 		end)
 		
 		PencilButton.MouseLeave:Connect(function()
-		    Pencil.ImageColor3 = Color3.fromRGB(140, 140, 140)
+		    Pencil.ImageColor3 = Color3.fromRGB(170, 148, 165)
 		end)
 		
 		Window.MouseEnter:Connect(function()
@@ -5572,7 +5816,7 @@ Components = {
 		    Options = {},
 		    Type = "CategoryList"
 		}
-		Props.Color = Props.Color or Color3.fromRGB(5, 134, 105)
+		Props.Color = Props.Color or Color3.fromRGB(255, 101, 184)
 		
 		local Window: TextButton = Instance.new("TextButton")
 		Window.AutoButtonColor = false
@@ -5618,7 +5862,7 @@ Components = {
 		Arrow.Position = UDim2.fromOffset(15, 20)
 		Arrow.BackgroundTransparency = 1
 		Arrow.Image = GetVapeAsset(`{vape.Directory}/assets/new/downexpand.png`)
-		Arrow.ImageColor3 = Color3.fromRGB(140, 140, 140)
+		Arrow.ImageColor3 = Color3.fromRGB(170, 148, 165)
 		Arrow.Rotation = 180
 		Arrow.Parent = ArrowButton
 		local Children: ScrollingFrame = Instance.new("ScrollingFrame")
@@ -5657,7 +5901,7 @@ Components = {
 		Divider.Parent = Window
 		local Stroke: UIStroke = Instance.new("UIStroke")
 		Stroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
-		Stroke.Color = Color3.fromRGB(85, 85, 85)
+		Stroke.Color = VapeColors.Outline
 		Stroke.Transparency = 0.8
 		Stroke.Parent = Window
 		local WindowList: UIListLayout = Instance.new("UIListLayout")
@@ -5855,7 +6099,7 @@ Components = {
 		    local NewArrow: ImageLabel = Instance.new("ImageLabel")
 		    NewArrow.BackgroundTransparency = 1
 		    NewArrow.Image = GetVapeAsset(`{vape.Directory}/assets/new/expandup.png`)
-		    NewArrow.ImageColor3 = Color3.fromRGB(140, 140, 140)
+		    NewArrow.ImageColor3 = Color3.fromRGB(170, 148, 165)
 		    NewArrow.Name = "Arrow"
 		    NewArrow.Position = UDim2.fromOffset(20, 19)
 		    NewArrow.Size = UDim2.fromOffset(9, 4)
@@ -6802,7 +7046,7 @@ Components = {
 		        local Arrow: ImageLabel = Instance.new("ImageLabel")
 		        Arrow.BackgroundTransparency = 1
 		        Arrow.Image = GetVapeAsset(`{vape.Directory}/assets/new/expandright.png`)
-		        Arrow.ImageColor3 = Color3.fromRGB(140, 140, 140)
+		        Arrow.ImageColor3 = Color3.fromRGB(170, 148, 165)
 		        Arrow.Name = "Arrow"
 		        Arrow.Position = UDim2.new(1, -17, 0, 11)
 		        Arrow.Rotation = Expanded and 270 or 90
@@ -7821,7 +8065,7 @@ Components = {
 		end)
 		
 		ArrowButton.MouseLeave:Connect(function()
-		    Arrow.ImageColor3 = Color3.fromRGB(140, 140, 140)
+		    Arrow.ImageColor3 = Color3.fromRGB(170, 148, 165)
 		end)
 		
 		ArrowButton.MouseButton1Click:Connect(function()
@@ -8484,7 +8728,7 @@ Components = {
 		local Arrow: ImageLabel = Instance.new("ImageLabel")
 		Arrow.BackgroundTransparency = 1
 		Arrow.Image = GetVapeAsset(`{vape.Directory}/assets/new/expandarrow.png`)
-		Arrow.ImageColor3 = Color3.fromRGB(140, 140, 140)
+		Arrow.ImageColor3 = Color3.fromRGB(170, 148, 165)
 		Arrow.Position = UDim2.new(1, -17, 0, 11)
 		Arrow.Rotation = 90
 		Arrow.Size = UDim2.fromOffset(4, 8)
@@ -8686,19 +8930,28 @@ Components = {
 		AddDragHandler(Window)
 		local Logo: ImageLabel = Instance.new("ImageLabel")
 		Logo.BackgroundTransparency = 1
-		Logo.Image = GetVapeAsset(`{vape.Directory}/assets/new/vapelogomini.png`)
-		Logo.ImageColor3 = select(3, UIPallet.Main:ToHSV()) > 0.5 and UIPallet.Text or Color3.new(1, 1, 1)
+		Logo.Image = GetSakuraAsset(`{vape.Directory}/assets/new/sakuraflower.png`, "rbxassetid://109041903452149")
 		Logo.Name = "VapeLogo"
-		Logo.Position = UDim2.fromOffset(12, 11)
-		Logo.Size = UDim2.fromOffset(55, 16)
+		Logo.Position = UDim2.fromOffset(10, 9)
+		Logo.Size = UDim2.fromOffset(19, 19)
 		Logo.Parent = Window
 		local V4Logo: ImageLabel = Instance.new("ImageLabel")
 		V4Logo.BackgroundTransparency = 1
-		V4Logo.Image = GetVapeAsset(`{vape.Directory}/assets/new/v4mini.png`)
+		V4Logo.Image = GetSakuraAsset(`{vape.Directory}/assets/new/nyxbadge.png`)
 		V4Logo.Name = "V4Logo"
-		V4Logo.Position = UDim2.new(1, -1, 0, 0)
-		V4Logo.Size = UDim2.fromOffset(23, 16)
+		V4Logo.Position = UDim2.new(1, 3, 0, 4)
+		V4Logo.Size = UDim2.fromOffset(36, 17)
 		V4Logo.Parent = Logo
+		local Brand: TextLabel = Instance.new("TextLabel")
+		Brand.BackgroundTransparency = 1
+		Brand.FontFace = UIPallet.FontBold
+		Brand.Position = UDim2.fromOffset(72, 12)
+		Brand.Size = UDim2.fromOffset(80, 14)
+		Brand.Text = "SAKURA"
+		Brand.TextColor3 = Color3.fromRGB(245, 165, 208)
+		Brand.TextSize = 12
+		Brand.TextXAlignment = Enum.TextXAlignment.Left
+		Brand.Parent = Window
 		local Children: Frame = Instance.new("Frame")
 		Children.BackgroundTransparency = 1
 		Children.Position = UDim2.fromOffset(0, 37)
@@ -8733,9 +8986,20 @@ Components = {
 		AddTooltip(Discord, "Join discord")
 		local Stroke: UIStroke = Instance.new("UIStroke")
 		Stroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
-		Stroke.Color = Color3.fromRGB(85, 85, 85)
-		Stroke.Transparency = 0.8
+		Stroke.Color = VapeColors.Outline
+		Stroke.Transparency = 0.55
 		Stroke.Parent = Window
+		local SakuraLine: Frame = Instance.new("Frame")
+		SakuraLine.BackgroundColor3 = Color3.new(1, 1, 1)
+		SakuraLine.BorderSizePixel = 0
+		SakuraLine.Position = UDim2.fromOffset(8, 36)
+		SakuraLine.Size = UDim2.new(1, -16, 0, 1)
+		SakuraLine.ZIndex = 2
+		SakuraLine.Parent = Window
+		local SakuraGradient = Instance.new("UIGradient")
+		SakuraGradient.Color = ColorSequence.new(SakuraThemes[vape.Theme].Accent, vape.Accent2)
+		SakuraGradient.Parent = SakuraLine
+		Component.SakuraGradient = SakuraGradient
 		local SettingsPane = Components.SettingsPane({
 		    Name = "Settings",
 		    Main = true
@@ -8744,6 +9008,9 @@ Components = {
 		
 		function Component:Color(Hue: number, Sat: number, Val: number, IsRainbow: boolean)
 		    V4Logo.ImageColor3 = Color3.fromHSV(Hue, Sat, Val)
+		    if self.SakuraGradient then
+		        self.SakuraGradient.Color = ColorSequence.new(Color3.fromHSV(Hue, Sat, Val), vape.Accent2)
+		    end
 		
 		    for _, Button: any in self.Buttons do
 		        if Button.Enabled then
@@ -8793,7 +9060,7 @@ Components = {
 		    end
 		end
 		
-		Discord.MouseButton1Click:Connect(function()
+		function Component:OpenDiscord()
 		    task.spawn(function()
 		        local Body: string = HttpService:JSONEncode({
 		            nonce = HttpService:GenerateGUID(false),
@@ -8829,8 +9096,12 @@ Components = {
 		        Tooltip.Text = "Copied!"
 		        setclipboard("https://discord.gg/nyx")
 		    end)
+		end
+
+		Discord.MouseButton1Click:Connect(function()
+		    Component:OpenDiscord()
 		end)
-		
+
 		SettingsButton.MouseEnter:Connect(function()
 		    SettingsIcon.ImageColor3 = UIPallet.Text
 		end)
@@ -8975,12 +9246,12 @@ Components = {
 	GUISlider = function(Props, Children, API)
 		local Component = {
 		    CustomColor = false,
-		    Hue = 0.46,
+		    Hue = 0.91,
 		    Notch = 4,
 		    Rainbow = false,
-		    Sat = 0.96,
+		    Sat = 0.62,
 		    Type = "GUISlider",
-		    Value = 0.52
+		    Value = 0.95
 		}
 		local Colors: {Color3} = {
 		    Color3.fromRGB(250, 50, 56),
@@ -11582,7 +11853,7 @@ Components = {
 		Children.Parent = Window
 		local Stroke: UIStroke = Instance.new("UIStroke")
 		Stroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
-		Stroke.Color = Color3.fromRGB(85, 85, 85)
+		Stroke.Color = VapeColors.Outline
 		Stroke.Transparency = 0.8
 		Stroke.Parent = Window
 		local WindowList: UIListLayout = Instance.new("UIListLayout")
@@ -11941,7 +12212,7 @@ Components = {
 		
 		local function AccentColor()
 		    local GUIColor = vape.GUIColor
-		    if not GUIColor then return Color3.fromRGB(5, 133, 102) end
+		    if not GUIColor then return Color3.fromRGB(255, 101, 184) end
 		    return Color3.fromHSV(GUIColor.Hue, GUIColor.Sat, GUIColor.Value)
 		end
 		
@@ -12687,7 +12958,7 @@ Components = {
 		Derived.RichText = true
 		Derived.Size = UDim2.fromOffset(192, 16)
 		Derived.Text = ""
-		Derived.TextColor3 = Color3.fromRGB(140, 140, 140)
+		Derived.TextColor3 = Color3.fromRGB(170, 148, 165)
 		Derived.TextSize = 11
 		Derived.TextTruncate = Enum.TextTruncate.AtEnd
 		Derived.TextXAlignment = Enum.TextXAlignment.Left
@@ -12843,7 +13114,7 @@ Components = {
 		EditorDerived.RichText = true
 		EditorDerived.Size = UDim2.fromOffset(192, 16)
 		EditorDerived.Text = ""
-		EditorDerived.TextColor3 = Color3.fromRGB(140, 140, 140)
+		EditorDerived.TextColor3 = Color3.fromRGB(170, 148, 165)
 		EditorDerived.TextSize = 11
 		EditorDerived.TextTruncate = Enum.TextTruncate.AtEnd
 		EditorDerived.TextXAlignment = Enum.TextXAlignment.Left
@@ -13845,7 +14116,7 @@ Components = {
 		Divider.Parent = Search
 		local Stroke: UIStroke = Instance.new("UIStroke")
 		Stroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
-		Stroke.Color = Color3.fromRGB(85, 85, 85)
+		Stroke.Color = VapeColors.Outline
 		Stroke.Transparency = 0.8
 		Stroke.Parent = Search
 		local WindowList: UIListLayout = Instance.new("UIListLayout")
@@ -13868,7 +14139,7 @@ Components = {
 		AddTooltip(LegitReturn, "Return to cheat mode")
 		local LegitReturnStroke: UIStroke = Instance.new("UIStroke")
 		LegitReturnStroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
-		LegitReturnStroke.Color = Color3.fromRGB(85, 85, 85)
+		LegitReturnStroke.Color = VapeColors.Outline
 		LegitReturnStroke.Transparency = 0.8
 		LegitReturnStroke.Parent = LegitReturn
 		local LegitReturnIcon: ImageLabel = Instance.new("ImageLabel")
@@ -14841,7 +15112,7 @@ Components = {
 		    Window = {Visible = false}
 		}
 		
-		Props.Color = Props.Color or Color3.fromRGB(5, 134, 105)
+		Props.Color = Props.Color or Color3.fromRGB(255, 101, 184)
 		local TextList: TextButton = Instance.new("TextButton")
 		TextList.AutoButtonColor = false
 		TextList.BackgroundColor3 = Color.Dark(Children.BackgroundColor3, Props.Darker and 0.02 or 0)
