@@ -451,7 +451,9 @@ async function getScript(request, env) {
     return loaderError('script source is temporarily unavailable');
   }
   if (!source.trim()) return loaderError('script source is empty');
-  const auth = `getgenv().NYX_KEY=[==[${key}]==];\n`;
+  // NYX_HWID is kept as an empty string for backwards compatibility with
+  // downloaders that still require the global to exist; HWID is no longer enforced.
+  const auth = `getgenv().NYX_KEY=[==[${key}]==];getgenv().NYX_HWID=[==[]==];\n`;
   return new Response(auth + source, {
     status: 200,
     headers: {
