@@ -7292,12 +7292,14 @@ Run(function()
 	local Whitelist
 	local Legit
 	local FireRate
+	local DynamicReach
 	local Particles, Boxes = {}, {}
 	local HitRandom: Random = Random.new()
 	local ContinueUntil: number = 0
 	local SwingGap: number = 0.11
 	local LastEffect, LastAttack, OldSwing, SwingHook = 0, 0, nil, nil
 	local EffectSwing: number = 0
+	local LastSwingServerTime: number = 0
 	local Session = nil
 	local GhostDelay, GhostHold, GhostStep = 0, 0, 0
 	local GhostCount, GhostWindow = 0, 0
@@ -7460,6 +7462,53 @@ Run(function()
 	    local Delta: Vector3 = Claim - SelfReference.Claim
 	    local Direction: Vector3 = Delta.Magnitude > 0.001 and Delta.Unit or Vector3.new(0, -1, 0)
 	    return Claim - Direction * math.min(Delta.Magnitude, Reach - ClaimMargin), Direction
+	end
+
+	local function OptimizeHitData(SelfPos: Vector3, TargetPos: Vector3, Delta: number, CameraPos: Vector3, CursorDir: Vector3): (Vector3, Vector3, Vector3, Vector3)
+	    local Direction: Vector3 = (TargetPos - SelfPos)
+	    if Direction.Magnitude < 0.001 then
+	        return SelfPos, TargetPos, CameraPos, CursorDir
+	    end
+	    Direction = Direction.Unit
+	    local SelfPush, TargetPull
+	    if Delta > 20 then SelfPush, TargetPull = 2.6, 0.95
+	    elseif Delta > 18 then SelfPush, TargetPull = 2.4, 0.7
+	    elseif Delta > 14.4 then SelfPush, TargetPull = 2.2, 0.5
+	    elseif Delta > 10 then SelfPush, TargetPull = 1.8, 0.3
+	    else SelfPush, TargetPull = 0.6, 0 end
+	    local OptSelfPos: Vector3 = SelfPos + Direction * SelfPush + Vector3.new(0, 0.8, 0)
+	    local OptTargetPos: Vector3 = TargetPos - Direction * TargetPull + Vector3.new(0, 1.2, 0)
+	    local CamToTarget: Vector3 = TargetPos - CameraPos
+	    if CamToTarget.Magnitude < 0.001 then
+	        return OptSelfPos, OptTargetPos, CameraPos, CursorDir
+	    end
+	    CamToTarget = CamToTarget.Unit
+	    local CamPush
+	    if Delta > 20 then CamPush = 2.2
+	    elseif Delta > 18 then CamPush = 1.8
+	    elseif Delta > 14.4 then CamPush = 1.4
+	    elseif Delta > 10 then CamPush = 0.9
+	    else CamPush = 0.4 end
+	    local OptCameraPos: Vector3 = CameraPos + CamToTarget * CamPush + Vector3.new(0, 0.4, 0)
+	    local OptCamToTarget: Vector3 = OptTargetPos - OptCameraPos
+	    if OptCamToTarget.Magnitude < 0.001 then
+	        OptCamToTarget = CursorDir
+	    else
+	        OptCamToTarget = OptCamToTarget.Unit
+	    end
+	    local BlendFactor
+	    if Delta > 20 then BlendFactor = 0.945
+	    elseif Delta > 18 then BlendFactor = 0.75
+	    elseif Delta > 14.4 then BlendFactor = 0.55
+	    elseif Delta > 10 then BlendFactor = 0.35
+	    else BlendFactor = 0.15 end
+	    local OptCursorDir: Vector3 = CursorDir + OptCamToTarget * BlendFactor
+	    if OptCursorDir.Magnitude < 0.001 then
+	        OptCursorDir = CursorDir
+	    else
+	        OptCursorDir = OptCursorDir.Unit
+	    end
+	    return OptSelfPos, OptTargetPos, OptCameraPos, OptCursorDir
 	end
 	
 	local function GetRangeLimit(Reach: number): number
@@ -8192,7 +8241,18 @@ end
 	                                    local Airborne: boolean = (v.Humanoid and v.Humanoid.FloorMaterial == Enum.Material.Air) or math.abs(v.RootPart.AssemblyLinearVelocity.Y) > 0.01
 	                                    local Hit: boolean = (not Airborne) or HitRandom:NextNumber(0, 100) <= 100
 	                                    local HitPosition, Direction = GetSelfClaim(TargetPosition, Reach)
-	                                    bedwars.SwordController.lastAttack = workspace:GetServerTimeNow()
+	                                    local SelfPos, TargetPos, CamPos, CursorDir = HitPosition, TargetPosition, HitPosition, Direction
+	                                    if DynamicReach.Enabled then
+	                                        local CamOrigin: Vector3 = Camera.CFrame.Position
+	                                        local CamDelta: Vector3 = TargetPosition - CamOrigin
+	                                        local CamDirection: Vector3 = CamDelta.Magnitude > 0.001 and CamDelta.Unit or Direction
+	                                        local SpoofedSelf: Vector3 = CamOrigin + CamDirection * math.max(CamDelta.Magnitude - 14.399, 0)
+	                                        SelfPos, TargetPos, CamPos, CursorDir = OptimizeHitData(SpoofedSelf, TargetPosition, (SpoofedSelf - TargetPosition).Magnitude, CamOrigin, CamDirection)
+	                                    end
+	                                    local ServerNow: number = workspace:GetServerTimeNow()
+	                                    bedwars.SwordController.lastAttack = ServerNow
+	                                    local SwingServerDelta: number = math.clamp(ServerNow - LastSwingServerTime, 0.2, 0.8)
+	                                    LastSwingServerTime = ServerNow
 	                                    LastAttack = tick()
 	                                    store.attackReach = (Delta.Magnitude * 100) // 1 / 100
 	                                    store.attackReachUpdate = tick() + 1
@@ -8241,14 +8301,15 @@ end
 	                                        AttackRemote:Fire(nil, {
 	                                            weapon = Sword.tool,
 	                                            chargedAttack = {chargeRatio = 0},
+	                                            lastSwingServerTimeDelta = SwingServerDelta,
 	                                            entityInstance = v.Character,
 	                                            validate = {
 	                                                raycast = {
-	                                                    cameraPosition = {value = HitPosition},
-	                                                    cursorDirection = {value = Direction}
+	                                                    cameraPosition = {value = CamPos},
+	                                                    cursorDirection = {value = CursorDir}
 	                                                },
-	                                                targetPosition = {value = TargetPosition},
-	                                                selfPosition = {value = HitPosition}
+	                                                targetPosition = {value = TargetPos},
+	                                                selfPosition = {value = SelfPos}
 	                                            }
 	                                        })
 	                                        RetryAt = 0
@@ -8408,6 +8469,11 @@ end
 	        return Val == 1 and "stud" or "studs"
 	    end,
 	    Tooltip = "Maximum distance to attack a target, including targets above or below you\nMeasured where the server sees both of you, so a target running at you has less reach than one running away"
+	})
+	DynamicReach = Killaura:CreateToggle({
+	    Name = "Dynamic reach",
+	    Default = true,
+	    Tooltip = "Optimizes hit data at far ranges so extended reach registers on the server"
 	})
 	Killaura:CreateButton({
 	    Name = "Sync to legit ranges",
