@@ -7465,46 +7465,25 @@ Run(function()
 	end
 
 	local function OptimizeHitData(SelfPos: Vector3, TargetPos: Vector3, Delta: number, CameraPos: Vector3, CursorDir: Vector3): (Vector3, Vector3, Vector3, Vector3)
-	    local Direction: Vector3 = (TargetPos - SelfPos)
-	    if Direction.Magnitude < 0.001 then
+	    local Direction: Vector3 = TargetPos - SelfPos
+	    if Direction.Magnitude < 0.001 or Delta < 0.001 then
 	        return SelfPos, TargetPos, CameraPos, CursorDir
 	    end
 	    Direction = Direction.Unit
-	    local SelfPush, TargetPull
-	    if Delta > 20 then SelfPush, TargetPull = 2.6, 0.95
-	    elseif Delta > 18 then SelfPush, TargetPull = 2.4, 0.7
-	    elseif Delta > 14.4 then SelfPush, TargetPull = 2.2, 0.5
-	    elseif Delta > 10 then SelfPush, TargetPull = 1.8, 0.3
-	    else SelfPush, TargetPull = 0.6, 0 end
+	    local Need: number = math.max(Delta - 14.4, 0)
+	    local SelfPush: number = math.min(Need * 0.45, 4.5)
+	    local TargetPull: number = math.min(Need - SelfPush, 5.5)
 	    local OptSelfPos: Vector3 = SelfPos + Direction * SelfPush + Vector3.new(0, 0.8, 0)
 	    local OptTargetPos: Vector3 = TargetPos - Direction * TargetPull + Vector3.new(0, 1.2, 0)
 	    local CamToTarget: Vector3 = TargetPos - CameraPos
-	    if CamToTarget.Magnitude < 0.001 then
-	        return OptSelfPos, OptTargetPos, CameraPos, CursorDir
-	    end
-	    CamToTarget = CamToTarget.Unit
-	    local CamPush
-	    if Delta > 20 then CamPush = 2.2
-	    elseif Delta > 18 then CamPush = 1.8
-	    elseif Delta > 14.4 then CamPush = 1.4
-	    elseif Delta > 10 then CamPush = 0.9
-	    else CamPush = 0.4 end
-	    local OptCameraPos: Vector3 = CameraPos + CamToTarget * CamPush + Vector3.new(0, 0.4, 0)
-	    local OptCamToTarget: Vector3 = OptTargetPos - OptCameraPos
-	    if OptCamToTarget.Magnitude < 0.001 then
-	        OptCamToTarget = CursorDir
-	    else
-	        OptCamToTarget = OptCamToTarget.Unit
-	    end
-	    local BlendFactor
-	    if Delta > 20 then BlendFactor = 0.945
-	    elseif Delta > 18 then BlendFactor = 0.75
-	    elseif Delta > 14.4 then BlendFactor = 0.55
-	    elseif Delta > 10 then BlendFactor = 0.35
-	    else BlendFactor = 0.15 end
-	    local OptCursorDir: Vector3 = CursorDir + OptCamToTarget * BlendFactor
+	    local CamDir: Vector3 = CamToTarget.Magnitude > 0.001 and CamToTarget.Unit or Direction
+	    local CamPush: number = math.min(math.max(Need - TargetPull, 0), 5)
+	    local OptCameraPos: Vector3 = CameraPos + CamDir * CamPush + Vector3.new(0, 0.4, 0)
+	    local CamToClaimed: Vector3 = OptTargetPos - OptCameraPos
+	    local AimDir: Vector3 = CamToClaimed.Magnitude > 0.001 and CamToClaimed.Unit or CamDir
+	    local OptCursorDir: Vector3 = CamDir + AimDir
 	    if OptCursorDir.Magnitude < 0.001 then
-	        OptCursorDir = CursorDir
+	        OptCursorDir = CamDir
 	    else
 	        OptCursorDir = OptCursorDir.Unit
 	    end
@@ -8100,6 +8079,9 @@ end
 	
 	                                local ActualRoot: BasePart? = v.Character.PrimaryPart
 	                                local _, ServerDistance = GetTargetState(ActualRoot and ActualRoot.Position or v.RootPart.Position, v.RootPart.AssemblyLinearVelocity)
+	                                if DynamicReach.Enabled then
+	                                    ServerDistance = math.min(ServerDistance, ((ActualRoot and ActualRoot.Position or v.RootPart.Position) - SelfPosition).Magnitude + 1.5)
+	                                end
 	                                local Hittable: boolean = ActualRoot ~= nil and ServerDistance <= RangeLimit
 	                                local Count: number = #Attacked + #SwingOnly + 1
 	                                local Target = AttackedPool[Count]
@@ -8234,6 +8216,9 @@ end
 	                                    UpdateSelfReference(os.clock(), SendPosition)
 	                                    Delta = v.RootPart.Position - CurrentRoot.Position
 	                                    local TargetPosition, ServerDistance = GetTargetState(ActualRoot.Position, v.RootPart.AssemblyLinearVelocity)
+	                                    if DynamicReach.Enabled then
+	                                        ServerDistance = math.min(ServerDistance, (ActualRoot.Position - CurrentRoot.Position).Magnitude + 1.5)
+	                                    end
 	                                    local Flat: Vector3 = Delta * FlatScale
 	                                    if ServerDistance > RangeLimit or Flat.Magnitude > 0.001 and math.acos(math.clamp((CurrentRoot.CFrame.LookVector * FlatScale):Dot(Flat.Unit), -1, 1)) > (math.rad(AngleSlider.Value) / 2) then
 	                                        continue
@@ -8246,8 +8231,7 @@ end
 	                                        local CamOrigin: Vector3 = Camera.CFrame.Position
 	                                        local CamDelta: Vector3 = TargetPosition - CamOrigin
 	                                        local CamDirection: Vector3 = CamDelta.Magnitude > 0.001 and CamDelta.Unit or Direction
-	                                        local SpoofedSelf: Vector3 = CamOrigin + CamDirection * math.max(CamDelta.Magnitude - 14.399, 0)
-	                                        SelfPos, TargetPos, CamPos, CursorDir = OptimizeHitData(SpoofedSelf, TargetPosition, (SpoofedSelf - TargetPosition).Magnitude, CamOrigin, CamDirection)
+	                                        SelfPos, TargetPos, CamPos, CursorDir = OptimizeHitData(SendPosition, TargetPosition, (TargetPosition - SendPosition).Magnitude, CamOrigin, CamDirection)
 	                                    end
 	                                    local ServerNow: number = workspace:GetServerTimeNow()
 	                                    bedwars.SwordController.lastAttack = ServerNow
