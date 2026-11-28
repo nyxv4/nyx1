@@ -3475,12 +3475,24 @@ Run(function()
 	local Limit
 	local Projectiles
 	local ProjectileRange
+	local PriorityMode
+	local ShopCheck
 	
 	local RandomGenerator: Random = Random.new()
 	local CharacterParts: {[Model]: {Instance}} = setmetatable({}, {__mode = "k"})
 	
 	local function GetAim(Ent): Vector3
-	    if AimPart.Value == "Closest" then
+	    if AimPart.Value == "Head" then
+	        local Head = Ent.Character and Ent.Character:FindFirstChild("Head")
+	        if Head then
+	            return Head.Position
+	        end
+	    elseif AimPart.Value == "Torso" then
+	        local Torso = Ent.Character and (Ent.Character:FindFirstChild("UpperTorso") or Ent.Character:FindFirstChild("Torso"))
+	        if Torso then
+	            return Torso.Position
+	        end
+	    elseif AimPart.Value == "Closest" then
 	        if not CharacterParts[Ent.Character] then
 	            CharacterParts[Ent.Character] = Ent.Character:GetChildren()
 	        end
@@ -3608,6 +3620,14 @@ Run(function()
 	    end
 	}
 	
+	local function IsGUIOpen(): boolean
+	    return bedwars.AppController:isLayerOpen(bedwars.UILayers.MAIN)
+	        or bedwars.AppController:isLayerOpen(bedwars.UILayers.DIALOG)
+	        or bedwars.AppController:isLayerOpen(bedwars.UILayers.POPUP)
+	        or bedwars.AppController:isAppOpen("BedwarsItemShopApp")
+	        or (bedwars.Store:getState().Inventory and bedwars.Store:getState().Inventory.open)
+	end
+	
 	AimAssist = vape.Categories.Combat:CreateModule({
 	    Name = "AimAssist",
 	    Function = function(Callback: boolean)
@@ -3625,14 +3645,22 @@ Run(function()
 	                    Blocked = Blocked or (ClickAim.Enabled and not Charging and (tick() - bedwars.SwordController.lastSwing) > 0.3)
 	                    Blocked = Blocked or (BlockBreak.Enabled and (tick() - store.lastHit) < 0.3)
 	                    Blocked = Blocked or (Limit.Enabled and store.hand.toolType ~= "sword" and not ProjectileMeta)
-	
-	                    local Ent
+	                    Blocked = Blocked or (ShopCheck.Enabled and IsGUIOpen())
+
+	                    local Ent, KAEnt = nil, false
 	                    if not Blocked then
-	                        if Entity.isAlive and LastTarget and LastTarget.Character and LastTarget.Character.Parent and LastTarget.RootPart and LastTarget.RootPart.Parent and LastTarget.Targetable and Entity.isVulnerable(LastTarget) and (Entity.character.RootPart.Position - LastTarget.RootPart.Position).Magnitude <= Range and not (Targets.Walls.Enabled and Entity.Wallcheck(Entity.character.RootPart.Position, LastTarget.RootPart.Position, Targets.Walls.Enabled, LastTarget)) and tick() < NextSearch then
+	                        if KillauraTarget.Enabled then
+	                            local Target = store.KillauraTarget
+	                            if Target and Target.Character and Target.Character.Parent and Target.RootPart and Target.RootPart.Parent then
+	                                local Humanoid = Target.Character:FindFirstChildOfClass("Humanoid")
+	                                if Humanoid and Humanoid.Health > 0 then
+	                                    Ent, KAEnt = Target, true
+	                                end
+	                            end
+	                        elseif LastTarget and LastTarget.Character and LastTarget.Character.Parent and LastTarget.RootPart and LastTarget.RootPart.Parent and LastTarget.Targetable and Entity.isVulnerable(LastTarget) and (Entity.character.RootPart.Position - LastTarget.RootPart.Position).Magnitude <= Range and not (Targets.Walls.Enabled and Entity.Wallcheck(Entity.character.RootPart.Position, LastTarget.RootPart.Position, Targets.Walls.Enabled, LastTarget)) and (PriorityMode.Enabled or tick() < NextSearch) then
 	                            Ent = LastTarget
 	                        else
-	                            local Target = store.KillauraTarget
-	                            Ent = KillauraTarget.Enabled and Entity.isAlive and Target and Target.Character and Target.Character.Parent and Target.RootPart and Target.RootPart.Parent and Target.Targetable and Entity.isVulnerable(Target) and (Entity.character.RootPart.Position - Target.RootPart.Position).Magnitude <= Range and not (Targets.Walls.Enabled and Entity.Wallcheck(Entity.character.RootPart.Position, Target.RootPart.Position, Targets.Walls.Enabled, Target)) and Target or Entity.EntityPosition({
+	                            Ent = Entity.EntityPosition({
 	                                Range = Range,
 	                                Part = "RootPart",
 	                                Wallcheck = Targets.Walls.Enabled,
@@ -3649,6 +3677,7 @@ Run(function()
 	                            RolledSpeed = AimSpeed:GetRandomValue()
 	                        end
 	                    end
+
 	
 	                    if Ent then
 	                        local Root: BasePart = Entity.character.RootPart
@@ -3656,7 +3685,7 @@ Run(function()
 	                        local LocalFacing: Vector3 = Root.CFrame.LookVector * Vector3.new(1, 0, 1)
 	                        local Horizontal: Vector3 = Offset * Vector3.new(1, 0, 1)
 	                        local Angle: number = LocalFacing.Magnitude > 0 and Horizontal.Magnitude > 0 and math.acos(math.clamp(LocalFacing.Unit:Dot(Horizontal.Unit), -1, 1)) or 0
-	                        if Angle >= (math.rad(AngleSlider.Value) / 2) then
+	                        if not KAEnt and Angle >= (math.rad(AngleSlider.Value) / 2) then
 	                            return
 	                        end
 	
@@ -3813,8 +3842,16 @@ Run(function()
 	})
 	AimPart = AimAssist:CreateDropdown({
 	    Name = "Target area",
-	    List = {"Center", "Closest"},
-	    Default = "Center"
+	    List = {"Torso", "Head", "Center", "Closest"},
+	    Default = "Torso"
+	})
+	PriorityMode = AimAssist:CreateToggle({
+	    Name = "Priority mode",
+	    Tooltip = "Locks onto one target. Ignores closer targets until current is lost."
+	})
+	ShopCheck = AimAssist:CreateToggle({
+	    Name = "Shop check",
+	    Tooltip = "Disables aim assist when the shop is open"
 	})
 end)
 
@@ -7347,7 +7384,7 @@ Run(function()
 	local SelfLagLow: number = 0.07
 	local SelfLagHigh: number = 0.11
 	local ClaimLag: number = 0.05
-	local ServerReach: number = 3.6
+	local ServerReach: number = 10
 	local RangeMargin: number = 0.4
 	local ClaimMargin: number = 1
 	local LagCap: number = 8
@@ -8329,7 +8366,7 @@ Run(function()
 	SwingRange = Killaura:CreateSlider({
 	    Name = "Swing range",
 	    Min = 1,
-	    Max = 28,
+	    Max = 40,
 	    Default = 28,
 	    Suffix = function(Val: number)
 	        return Val == 1 and "stud" or "studs"
@@ -8338,8 +8375,8 @@ Run(function()
 	AttackRange = Killaura:CreateSlider({
 	    Name = "Attack range",
 	    Min = 1,
-	    Max = 18.1,
-	    Default = 18.1,
+	    Max = 40,
+	    Default = 24,
 	    Suffix = function(Val: number)
 	        return Val == 1 and "stud" or "studs"
 	    end,
@@ -27232,17 +27269,32 @@ Run(function()
 	local Hive
 	local LuckyBlock
 	local IronOre
+	local Snow
+	local Pinata
+	local Crops
 	local Effect
 	local CustomHealth = {}
 	local Animation = {}
 	local SelfBreak
+	local InstantBreak
 	local LimitItem
+	local MouseDown
+	local YetiBreaker
+	local RagnarBreaker
+	local ShowPath
+	local BlockHighlight
+	local BreakerHighlightColor
+	local BreakAngle
 	local Wallcheck
 	local ViewAngle
 	local AutoTool
 	local SwitchDelay
 	local PlayerCheck
 	local CustomList, Parts = {}, {}
+	local SpecialBlocks = {snow_pile = {}, pinata = {}, carrot = {}, melon = {}, pumpkin = {}}
+	local FrozenBlockPositions = {}
+	local FreezeControllerHooked = false
+	local blockHighlightInstance
 	local Mouse: Mouse = cloneref(LocalPlayer:GetMouse())
 	local MouseParams: RaycastParams = RaycastParams.new()
 	MouseParams.FilterType = Enum.RaycastFilterType.Exclude
@@ -27396,10 +27448,13 @@ Run(function()
 	            Closest = math.min(Closest, (Position * 3 - LocalPosition).Magnitude)
 	        end
 	    end
+	    if Closest == math.huge then
+	        Closest = (Block.Position - LocalPosition).Magnitude
+	    end
 	    return Closest
 	end
 	
-	local function ShowPath(BreakPosition: Vector3?, BreakPath: {[Vector3]: Vector3}?, EndPosition: Vector3?): ()
+	local function ShowPathNodes(BreakPosition: Vector3?, BreakPath: {[Vector3]: Vector3}?, EndPosition: Vector3?): ()
 	    local CurrentNode: Vector3? = BreakPosition
 	    if CurrentNode or PathShown then
 	        PathShown = CurrentNode ~= nil
@@ -27411,6 +27466,112 @@ Run(function()
 	            CurrentNode = BreakPath and BreakPath[CurrentNode]
 	        end
 	    end
+	end
+	
+	local function TrackSpecial(Object: Instance)
+	    local List = SpecialBlocks[Object.Name]
+	    if not List then
+	        return
+	    end
+	    local Part = Object:IsA("BasePart") and Object or Object:IsA("Model") and (Object.PrimaryPart or Object:FindFirstChildWhichIsA("BasePart"))
+	    if Part then
+	        table.insert(List, Part)
+	    end
+	end
+	
+	local function UntrackSpecial(Object: Instance)
+	    local List = SpecialBlocks[Object.Name]
+	    if not List then
+	        return
+	    end
+	    local Part = Object:IsA("BasePart") and Object or Object:IsA("Model") and (Object.PrimaryPart or Object:FindFirstChildWhichIsA("BasePart"))
+	    if Part then
+	        local Index: number? = table.find(List, Part)
+	        if Index then
+	            table.remove(List, Index)
+	        end
+	    end
+	end
+	
+	local function RoundBlockPos(Position: Vector3): Vector3
+	    return Vector3.new(math.round(Position.X / 3) * 3, math.round(Position.Y / 3) * 3, math.round(Position.Z / 3) * 3)
+	end
+	
+	local function IsYetiBlock(Block): boolean
+	    if not Block then
+	        return false
+	    end
+	    local Position = Block.Position / 3
+	    local Key = `{math.round(Position.X)},{math.round(Position.Y)},{math.round(Position.Z)}`
+	    return FrozenBlockPositions[Key] == true
+	end
+	
+	local function FindYetiPathBlock(BedPosition: Vector3, PlayerPosition: Vector3): BasePart?
+	    local Direction = BedPosition - PlayerPosition
+	    local Distance: number = Direction.Magnitude
+	    if Distance < 3 then
+	        return nil
+	    end
+	    Direction = Direction.Unit
+	    local Step: number = 3
+	    local BestYeti, BestDistance = nil, math.huge
+	    for i: number = Step, Distance - Step, Step do
+	        local CheckPosition: Vector3 = RoundBlockPos(PlayerPosition + Direction * i)
+	        if (CheckPosition - BedPosition).Magnitude < 4 then
+	            continue
+	        end
+	        local Block, BlockPosition = GetPlacedBlock(CheckPosition)
+	        if Block and IsYetiBlock(Block) then
+	            local NextPosition: Vector3 = RoundBlockPos(CheckPosition + Direction * Step)
+	            local NextBlock = GetPlacedBlock(NextPosition)
+	            if not NextBlock then
+	                continue
+	            end
+	            local BlockDistance: number = (CheckPosition - BedPosition).Magnitude
+	            if BlockDistance < BestDistance and bedwars.BlockController:isBlockBreakable({blockPosition = BlockPosition}, LocalPlayer) then
+	                BestYeti, BestDistance = Block, BlockDistance
+	            end
+	        end
+	    end
+	    return BestYeti
+	end
+	
+	local function HookFreezeController()
+	    local FreezeController = (bedwars.KnitClient and bedwars.KnitClient.Controllers and bedwars.KnitClient.Controllers.FreezeBlocksController)
+	        or (bedwars.Knit and bedwars.Knit.Controllers and bedwars.Knit.Controllers.FreezeBlocksController)
+	    if not FreezeController or not FreezeController.freezeBlocks or FreezeControllerHooked then
+	        return
+	    end
+	    FreezeControllerHooked = true
+	    local OldFreeze = FreezeController.freezeBlocks
+	    FreezeController.freezeBlocks = function(self, Position, FrozenBlocks, ...)
+	        table.clear(FrozenBlockPositions)
+	        if type(FrozenBlocks) == "table" then
+	            for _, v: any in FrozenBlocks do
+	                local BlockPosition
+	                if typeof(v) == "Vector3" then
+	                    BlockPosition = v
+	                elseif type(v) == "table" then
+	                    BlockPosition = v.position or v.blockPosition or v.pos
+	                elseif typeof(v) == "Instance" and v:IsA("BasePart") then
+	                    BlockPosition = v.Position / 3
+	                end
+	                if BlockPosition then
+	                    FrozenBlockPositions[`{math.round(BlockPosition.X)},{math.round(BlockPosition.Y)},{math.round(BlockPosition.Z)}`] = true
+	                end
+	            end
+	        end
+	        task.delay(8, function()
+	            table.clear(FrozenBlockPositions)
+	        end)
+	        return OldFreeze(self, Position, FrozenBlocks, ...)
+	    end
+	    Nuker:Clean(function()
+	        FreezeControllerHooked = false
+	        pcall(function()
+	            FreezeController.freezeBlocks = OldFreeze
+	        end)
+	    end)
 	end
 	
 	local function AttemptBreak(List, LocalPosition: Vector3, Route: boolean?, TeamCheck: boolean?)
@@ -27436,6 +27597,13 @@ Run(function()
 	        if v ~= ActiveBlock and Wallcheck.Enabled and not ClosestBreak.Enabled and ViewAngle.Value < 180 then
 	            local Offset: Vector3 = v.Position - Camera.CFrame.Position
 	            if Offset.Magnitude > 0 and math.deg(math.acos(math.clamp(Offset.Unit:Dot(Camera.CFrame.LookVector), -1, 1))) > ViewAngle.Value then
+	                continue
+	            end
+	        end
+	        if BreakAngle.Value < 360 and Entity.isAlive and Entity.character and Entity.character.RootPart then
+	            local Root: BasePart = Entity.character.RootPart
+	            local ToBlock: Vector3 = v.Position - Root.Position
+	            if ToBlock.Magnitude > 0.001 and math.deg(math.acos(math.clamp(Root.CFrame.LookVector:Dot(ToBlock.Unit), -1, 1))) > BreakAngle.Value / 2 then
 	                continue
 	            end
 	        end
@@ -27473,13 +27641,28 @@ Run(function()
 	    end
 	
 	    ActiveBlock = Block
-	    if tick() < NextBreak then return true end
-	    local BreakPosition, BreakPath, EndPosition, Requested = bedwars.breakBlock(Block, Effect.Enabled, Animation.Value ~= "No Animation" and Animation.Value or nil, CustomHealth.Enabled and CustomHealthbar or nil, AutoTool.Enabled, Wallcheck.Enabled, ClosestBreak.Enabled and BreakMethods.Distance or BreakMethods[Mode.Value], not Route, true, Session, SwitchDelay:GetRandomValue(), ShowPath)
-	    if Requested then NextBreak = tick() + BreakSpeed.Value end
-	    ShowPath(BreakPosition, BreakPath, EndPosition)
-	
+	    if blockHighlightInstance then
+	        blockHighlightInstance.Size = Block.Size + Vector3.new(0.01, 0.01, 0.01)
+	        blockHighlightInstance.Adornee = Block
+	    end
+	    if RagnarBreaker.Enabled and store.hasKit("berserker") and bedwars.AbilityController and bedwars.AbilityController:canUseAbility("berserker_rage", {disableBlockedAbilityAlert = true}) then
+	        bedwars.AbilityController:useAbility("berserker_rage")
+	    end
+	    if not InstantBreak.Enabled and tick() < NextBreak then return true end
+	    local BreakPosition, BreakPath, EndPosition, Requested = bedwars.breakBlock(Block, Effect.Enabled, Animation.Value ~= "No Animation" and Animation.Value or nil, CustomHealth.Enabled and CustomHealthbar or nil, AutoTool.Enabled, Wallcheck.Enabled, ClosestBreak.Enabled and BreakMethods.Distance or BreakMethods[Mode.Value], not Route, true, Session, SwitchDelay:GetRandomValue(), ShowPath.Enabled and ShowPathNodes or nil)
+	    if Requested then NextBreak = tick() + (InstantBreak.Enabled and (store.damageBlockFail > tick() and 4.5 or 0) or BreakSpeed.Value) end
+	    if ShowPath.Enabled then
+	        ShowPathNodes(BreakPosition, BreakPath, EndPosition)
+	    elseif PathShown then
+	        PathShown = false
+	        for _, v: Part in Parts do
+	            v.Position = Vector3.zero
+	        end
+	    end
+
 	    return BreakPosition ~= nil
 	end
+
 	
 	Nuker = vape.Categories.World:CreateModule({
 	    Name = "Nuker",
@@ -27516,7 +27699,22 @@ Run(function()
 	                    table.insert(List, Object)
 	                end
 	            end)
-	
+
+            for _, Object: Instance in workspace:GetDescendants() do
+                TrackSpecial(Object)
+            end
+            Nuker:Clean(workspace.DescendantAdded:Connect(TrackSpecial))
+            Nuker:Clean(workspace.DescendantRemoving:Connect(UntrackSpecial))
+            task.spawn(HookFreezeController)
+            if BlockHighlight.Enabled then
+                blockHighlightInstance = Instance.new("BoxHandleAdornment")
+                blockHighlightInstance.AlwaysOnTop = true
+                blockHighlightInstance.ZIndex = 10
+                blockHighlightInstance.Transparency = 0.3
+                blockHighlightInstance.Color3 = BreakerHighlightColor and Color3.fromHSV(BreakerHighlightColor.Hue, BreakerHighlightColor.Sat, BreakerHighlightColor.Value) or Color3.fromRGB(255, 255, 0)
+                blockHighlightInstance.Parent = Camera
+            end
+
 	            repeat
 	                task.wait(1 / UpdateRate.Value)
 	                if not Nuker.Enabled or Session ~= Current then
@@ -27547,32 +27745,72 @@ Run(function()
 	                        PlayerParams.FilterDescendantsInstances = Characters
 	                    end
 	
-	                    if AttemptBreak(Bed.Enabled and Beds, LocalPosition, true) then
-	                        continue
-	                    end
-	                    if AttemptBreak(Hive.Enabled and Hives, LocalPosition, nil, true) then
-	                        continue
-	                    end
-	                    if AttemptBreak(Tesla.Enabled and Teslas, LocalPosition, nil, true) then
-	                        continue
-	                    end
-	                    if AttemptBreak(IronOre.Enabled and IronOres, LocalPosition) then
-	                        continue
-	                    end
-	                    if AttemptBreak(LuckyBlock.Enabled and LuckyBlocks, LocalPosition) then
-	                        continue
-	                    end
-	                    if AttemptBreak(CustomList, LocalPosition) then
-	                        continue
-	                    end
-	
-	                    ActiveBlock = nil
-	                    if PathShown then
-	                        PathShown = false
-	                        for _, v: Part in Parts do
-	                            v.Position = Vector3.zero
-	                        end
-	                    end
+                    if Bed.Enabled and YetiBreaker.Enabled then
+                        local FoundYeti = false
+                        for _, BedBlock in Beds do
+                            if FoundYeti then
+                                break
+                            end
+                            if (BedBlock.Position - LocalPosition).Magnitude < Range.Value then
+                                local YetiBlock = FindYetiPathBlock(BedBlock.Position, LocalPosition)
+                                if YetiBlock and AttemptBreak({YetiBlock}, LocalPosition, nil, true) then
+                                    FoundYeti = true
+                                end
+                            end
+                        end
+                        if FoundYeti then
+                            continue
+                        end
+                    end
+
+                    if not (MouseDown.Enabled and not UserInputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton1)) then
+                        if AttemptBreak(Bed.Enabled and Beds, LocalPosition, true) then
+                            continue
+                        end
+                        if AttemptBreak(Hive.Enabled and Hives, LocalPosition, nil, true) then
+                            continue
+                        end
+                        if AttemptBreak(Tesla.Enabled and Teslas, LocalPosition, nil, true) then
+                            continue
+                        end
+                        if AttemptBreak(IronOre.Enabled and IronOres, LocalPosition) then
+                            continue
+                        end
+                        if AttemptBreak(LuckyBlock.Enabled and LuckyBlocks, LocalPosition) then
+                            continue
+                        end
+                        if Snow.Enabled and AttemptBreak(SpecialBlocks.snow_pile, LocalPosition) then
+                            continue
+                        end
+                        if Pinata.Enabled and AttemptBreak(SpecialBlocks.pinata, LocalPosition) then
+                            continue
+                        end
+                        if Crops.Enabled then
+                            if AttemptBreak(SpecialBlocks.carrot, LocalPosition) then
+                                continue
+                            end
+                            if AttemptBreak(SpecialBlocks.melon, LocalPosition) then
+                                continue
+                            end
+                            if AttemptBreak(SpecialBlocks.pumpkin, LocalPosition) then
+                                continue
+                            end
+                        end
+                        if AttemptBreak(CustomList, LocalPosition) then
+                            continue
+                        end
+                    end
+
+                    ActiveBlock = nil
+                    if blockHighlightInstance then
+                        blockHighlightInstance.Adornee = nil
+                    end
+                    if PathShown then
+                        PathShown = false
+                        for _, v: Part in Parts do
+                            v.Position = Vector3.zero
+                        end
+                    end
 	                end
 	            until not Nuker.Enabled or Session ~= Current
 	        else
@@ -27582,6 +27820,14 @@ Run(function()
 	            end
 	            ActiveBlock = nil
 	            ClearHealthbar()
+	            if blockHighlightInstance then
+	                blockHighlightInstance:Destroy()
+	                blockHighlightInstance = nil
+	            end
+	            for _, List in SpecialBlocks do
+	                table.clear(List)
+	            end
+	            table.clear(FrozenBlockPositions)
 	            for _, v: Part in Parts do
 	                v:ClearAllChildren()
 	                v:Destroy()
@@ -27724,6 +27970,59 @@ Run(function()
 	    Name = "Player check",
 	    Tooltip = "Skips a block while a player stands between you and it, so you dont mine through them"
 	})
+	InstantBreak = Nuker:CreateToggle({
+	    Name = "Instant break",
+	    Tooltip = "Removes the delay between break attempts"
+	})
+	MouseDown = Nuker:CreateToggle({
+	    Name = "Mouse down",
+	    Tooltip = "Only breaks while the left mouse button is held"
+	})
+	YetiBreaker = Nuker:CreateToggle({
+	    Name = "Yeti breaker",
+	    Tooltip = "Breaks frozen blocks blocking the path to enemy beds"
+	})
+	RagnarBreaker = Nuker:CreateToggle({
+	    Name = "Ragnar breaker",
+	    Tooltip = "Uses berserker rage while breaking near enemy beds"
+	})
+	ShowPath = Nuker:CreateToggle({
+	    Name = "Show path",
+	    Tooltip = "Draws the path Nuker takes to reach each block"
+	})
+	BlockHighlight = Nuker:CreateToggle({
+	    Name = "Block highlight",
+	    Tooltip = "Highlights the block Nuker is currently breaking",
+	    Function = function(Callback: boolean)
+	        if BreakerHighlightColor then
+	            BreakerHighlightColor.Object.Visible = Callback
+	        end
+	    end
+	})
+	BreakerHighlightColor = Nuker:CreateColorSlider({
+	    Name = "Highlight color",
+	    Darker = true,
+	    DefaultHue = 0.167,
+	    DefaultOpacity = 0.2,
+	    Visible = false,
+	    Tooltip = "Color of the block highlight",
+	    Function = function(Hue: number, Sat: number, Value: number)
+	        if blockHighlightInstance then
+	            blockHighlightInstance.Color3 = Color3.fromHSV(Hue, Sat, Value)
+	        end
+	    end
+	})
+	BreakAngle = Nuker:CreateSlider({
+	    Name = "Break angle",
+	    Min = 0,
+	    Max = 360,
+	    Default = 360,
+	    Suffix = "degrees",
+	    Tooltip = "Only breaks blocks within this angle of where your character is looking, 360 breaks anything in range"
+	})
+	Snow = Nuker:CreateToggle({Name = "Break Snow"})
+	Pinata = Nuker:CreateToggle({Name = "Break Pinata"})
+	Crops = Nuker:CreateToggle({Name = "Break Crops"})
 end)
 
 Run(function()
