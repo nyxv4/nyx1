@@ -8364,7 +8364,7 @@ Run(function()
 	    end
 	end
 	SwingRange = Killaura:CreateSlider({
-	    Name = "Swing range",
+	    Name = "Swing reach",
 	    Min = 1,
 	    Max = 40,
 	    Default = 28,
@@ -8373,7 +8373,7 @@ Run(function()
 	    end
 	})
 	AttackRange = Killaura:CreateSlider({
-	    Name = "Attack range",
+	    Name = "Attack reach",
 	    Min = 1,
 	    Max = 40,
 	    Default = 24,
