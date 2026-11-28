@@ -19,7 +19,7 @@ local vape = {
     Settings = {},
     SettingToggleNotifications = {},
     ToggleNotifications = {},
-    ThreadFix = setthreadidentity and table.find({"Volt", "Synapse Z", "Potassium"}, ({identifyexecutor()})[1]) and true or false,
+    ThreadFix = setthreadidentity ~= nil,
     Version = "4.22",
     Windows = {}
 }

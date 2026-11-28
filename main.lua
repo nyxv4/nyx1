@@ -1,4 +1,7 @@
 local License = ... or {}
+if type(setthreadidentity) == 'function' then
+    pcall(setthreadidentity, 8)
+end
 if shared.vapedeveloper ~= nil then
     shared.VapeDeveloper = shared.vapedeveloper
 end
