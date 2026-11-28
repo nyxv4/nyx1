@@ -1555,12 +1555,98 @@ Run(function()
     RemoteHandler.__index = RemoteHandler
 
     local RemoteDefinitionConstruct, RemotesInConstruct
+    local GlobalMiddleware
     if canDebug then
-        RemoteDefinitionConstruct, RemotesInConstruct = next(getupvalue(rawget(getrawmetatable(Remotes.Server), "Get"), 1))
+        pcall(function()
+            local Seen: {[any]: boolean} = {}
+            local function ScanForConstruct(Value: any, Depth: number): any
+                if Depth <= 0 or typeof(Value) ~= "table" or Seen[Value] then
+                    return nil
+                end
+                Seen[Value] = true
+                if rawget(Value, "globalMiddleware") then
+                    return Value
+                end
+                for _, Sub in Value do
+                    local Found = ScanForConstruct(Sub, Depth - 1)
+                    if Found then
+                        return Found
+                    end
+                end
+                return nil
+            end
+
+            local Candidates = {
+                rawget(getrawmetatable(Remotes.Server), "Get"),
+                Remotes.Server.Get,
+                Client.Get,
+                Client.GetOrThrow,
+            }
+            for _, Fn in Candidates do
+                if typeof(Fn) == "function" then
+                    for Index = 1, 12 do
+                        local Found = ScanForConstruct(getupvalue(Fn, Index), 3)
+                        if Found then
+                            RemoteDefinitionConstruct = Found
+                            break
+                        end
+                    end
+                end
+                if RemoteDefinitionConstruct then
+                    break
+                end
+            end
+
+            if RemoteDefinitionConstruct then
+                local MiddlewareFunctions = rawget(RemoteDefinitionConstruct, "globalMiddleware")
+                if typeof(MiddlewareFunctions) == "table" then
+                    for _, Fn in MiddlewareFunctions do
+                        if typeof(Fn) == "function" then
+                            for Index = 1, 10 do
+                                local Value = getupvalue(Fn, Index)
+                                if typeof(Value) == "table" then
+                                    for _, Entry in Value do
+                                        if typeof(Entry) == "number" then
+                                            GlobalMiddleware = Value
+                                            break
+                                        end
+                                    end
+                                end
+                                if GlobalMiddleware then
+                                    break
+                                end
+                            end
+                        end
+                        if GlobalMiddleware then
+                            break
+                        end
+                    end
+                end
+            end
+        end)
+
+        -- Fallback: remote definitions may be reachable directly on the
+        -- remotes group even when the upvalue chain changed.
+        if typeof(Remotes.Server) == "table" then
+            RemotesInConstruct = RemotesInConstruct or {}
+            for RemoteName, Definition in Remotes.Server do
+                if typeof(Definition) == "table" and rawget(Definition, "ServerMiddleware") then
+                    RemotesInConstruct[RemoteName] = Definition
+                end
+            end
+            for _, Group in Remotes.Server do
+                if typeof(Group) == "table" then
+                    for RemoteName, Definition in Group do
+                        if typeof(Definition) == "table" and rawget(Definition, "ServerMiddleware") then
+                            RemotesInConstruct[RemoteName] = Definition
+                        end
+                    end
+                end
+            end
+        end
     end
 
-    local GlobalMiddleware = RemoteDefinitionConstruct and getupvalue(RemoteDefinitionConstruct.globalMiddleware[2], 1)
-    if canDebug and (not GlobalMiddleware or typeof(GlobalMiddleware) ~= "table") then
+    if canDebug and not GlobalMiddleware then
         SendNotification("Cat", "Failed to load ratelimits, report this to a developer.", 30, "alert")
     end
 
