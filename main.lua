@@ -143,6 +143,37 @@ if IsMadium and game.GameId == 2619619496 and not Players.LocalPlayer:GetAttribu
     SetupConnection:Disconnect()
 end
 
+local function RefreshCachedFiles()
+    local Commit: string? = nil
+    pcall(function()
+        Commit = HttpService:JSONDecode(game:HttpGet("https://api.github.com/repos/n6yx/nyx/commits/main", true)).sha
+    end)
+    if not Commit then
+        return
+    end
+
+    local CommitPath: string = `{Directory}/profiles/commit.txt`
+    local Cached: string? = isfile(CommitPath) and readfile(CommitPath) or nil
+    if Cached == Commit then
+        return
+    end
+    pcall(writefile, CommitPath, Commit)
+
+    local Delete = delfile or function(FilePath: string)
+        writefile(FilePath, "")
+    end
+    for _, Folder: string in {`{Directory}/guis`, `{Directory}/games`, `{Directory}/libraries`} do
+        if isfolder(Folder) then
+            for _, File: string in listfiles(Folder) do
+                if isfile(File) then
+                    pcall(Delete, File)
+                end
+            end
+        end
+    end
+end
+RefreshCachedFiles()
+
 local function DownloadFile(FilePath: string, Reader)
     if not isfile(FilePath) then
         local Success, Response = pcall(function()
