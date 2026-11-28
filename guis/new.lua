@@ -2237,6 +2237,9 @@ local function LoadProfile(self, SkipGui: boolean?, Profile: string?, Generation
         if MissingCount > ResolvedCount then
             CanSave = false
             self:CreateNotification("Vape", `{MissingCount} of your saved modules are missing, the script did not fully load. Saving is off so your config is not overwritten, rejoin to fix it`, 20, "alert")
+        elseif MissingCount > 0 then
+            NeedsSave = true
+            self:CreateNotification("Vape", `{MissingCount} saved modules no longer exist in this version and were removed from your config`, 10, "alert")
         end
 
         for Name: string, Data: any in MainData.Legit do
