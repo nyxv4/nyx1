@@ -4235,119 +4235,6 @@ function vape:LoadGUI()
 		vape.Libraries.targetinfo = TargetInfo
 	end)
 	
-	Run(function()
-		local LibraryPath: string = `{vape.Directory}/libraries/assistant.lua`
-		local Saved
-		local ChatVisible: boolean = true
-		local Placeholder = {
-		    Type = "Assistant"
-		}
-		
-		local Holder: Frame = Instance.new("Frame")
-		Holder.BackgroundTransparency = 1
-		Holder.Name = "AssistantHolder"
-		Holder.Size = UDim2.fromScale(1, 1)
-		StageWindow(Holder, ClickGUI)
-		
-		function Placeholder:Color() end
-		
-		function Placeholder:Load(Data)
-		    Saved = Data
-		end
-		
-		function Placeholder:Save(Data)
-		    Data.Assistant = Saved
-		end
-		
-		vape.Categories.Assistant = Placeholder
-		
-		vape.Settings.GUI:CreateToggle({
-		    Name = "Assistant chat",
-		    Default = true,
-		    Function = function(Enabled: boolean)
-		        ChatVisible = Enabled
-		
-		        local Assistant = vape.Categories.Assistant
-		        if Assistant ~= Placeholder then
-		            Assistant.Object.Visible = Enabled
-		        end
-		    end,
-		    Tooltip = "Shows the assistant chat box whenever you open the GUI"
-		})
-		vape.Settings.GUI:CreateButton({
-		    Name = "Forget assistant choices",
-		    Function = function()
-		        local Assistant = vape.Categories.Assistant
-		        if Assistant ~= Placeholder then
-		            Assistant:Forget()
-		        end
-		    end,
-		    Tooltip = "The assistant remembers which option you pick when it asks what you meant\nThis wipes that memory"
-		})
-		
-		StageBuild(function()
-		    if vape.ThreadFix then
-		        setthreadidentity(8)
-		    end
-		
-		    if not isfile(LibraryPath) then
-		        local Success, Response = pcall(function()
-		            return game:HttpGet("https://raw.githubusercontent.com/n6yx/nyx/main/libraries/assistant.lua", true)
-		        end)
-		
-		        if not Success or Response == "404: Not Found" then
-		            task.spawn(error, `Assistant failed to download: {Response}`)
-		            return
-		        end
-		
-		        writefile(LibraryPath, `--This watermark is used to delete the file if its cached, remove it to make the file persist after vape updates.\n{Response}`)
-		    end
-		
-		    local Callback, Error = loadstring(readfile(LibraryPath), "assistant")
-		    if not Callback then
-		        task.spawn(error, `Assistant failed to load: {Error}`)
-		        return
-		    end
-		
-		    local Success, Result = pcall(Callback, {
-		        vape = vape,
-		        AddBlur = AddBlur,
-		        AddCorner = AddCorner,
-		        AddDragHandler = AddDragHandler,
-		        AddTooltip = AddTooltip,
-		        ClickGUI = ClickGUI,
-		        Color = Color,
-		        GetFeatureTag = GetFeatureTag,
-		        GetFontBounds = GetFontBounds,
-		        GetTableSize = GetTableSize,
-		        GetVapeAsset = GetVapeAsset,
-		        GUI = GUI,
-		        IsRendered = IsRendered,
-		        LoadJSON = LoadJSON,
-		        RemoveTags = RemoveTags,
-		        Scale = Scale,
-		        StageWindow = function(Object: GuiObject)
-		            Object.Parent = Holder
-		        end,
-		        Tween = Tween,
-		        UIPallet = UIPallet,
-		        WriteJSON = WriteJSON
-		    })
-		
-		    if not Success then
-		        task.spawn(error, `Assistant failed to start: {Result}`)
-		    end
-		
-		    local Assistant = vape.Categories.Assistant
-		    if Assistant == Placeholder then return end
-		
-		    Assistant.Object.Visible = ChatVisible
-		    if Saved then
-		        AttemptLoad(Assistant, Saved, "Assistant")
-		    end
-		end)
-	end)
-	
 	vape:Clean(task.spawn(function()
 	    if vape.ThreadFix then
 	        setthreadidentity(8)
@@ -8931,28 +8818,19 @@ Components = {
 		AddDragHandler(Window)
 		local Logo: ImageLabel = Instance.new("ImageLabel")
 		Logo.BackgroundTransparency = 1
-		Logo.Image = GetSakuraAsset(`{vape.Directory}/assets/new/sakuraflower.png`, "rbxassetid://109041903452149")
+		Logo.Image = GetVapeAsset(`{vape.Directory}/assets/new/vapelogomini.png`)
+		Logo.ImageColor3 = select(3, UIPallet.Main:ToHSV()) > 0.5 and UIPallet.Text or Color3.new(1, 1, 1)
 		Logo.Name = "VapeLogo"
-		Logo.Position = UDim2.fromOffset(10, 9)
-		Logo.Size = UDim2.fromOffset(19, 19)
+		Logo.Position = UDim2.fromOffset(12, 11)
+		Logo.Size = UDim2.fromOffset(55, 16)
 		Logo.Parent = Window
 		local V4Logo: ImageLabel = Instance.new("ImageLabel")
 		V4Logo.BackgroundTransparency = 1
-		V4Logo.Image = GetSakuraAsset(`{vape.Directory}/assets/new/nyxbadge.png`)
+		V4Logo.Image = GetVapeAsset(`{vape.Directory}/assets/new/v4mini.png`)
 		V4Logo.Name = "V4Logo"
-		V4Logo.Position = UDim2.new(1, 3, 0, 4)
-		V4Logo.Size = UDim2.fromOffset(36, 17)
+		V4Logo.Position = UDim2.new(1, -1, 0, 0)
+		V4Logo.Size = UDim2.fromOffset(23, 16)
 		V4Logo.Parent = Logo
-		local Brand: TextLabel = Instance.new("TextLabel")
-		Brand.BackgroundTransparency = 1
-		Brand.FontFace = UIPallet.FontBold
-		Brand.Position = UDim2.fromOffset(72, 12)
-		Brand.Size = UDim2.fromOffset(80, 14)
-		Brand.Text = "SAKURA"
-		Brand.TextColor3 = Color3.fromRGB(245, 165, 208)
-		Brand.TextSize = 12
-		Brand.TextXAlignment = Enum.TextXAlignment.Left
-		Brand.Parent = Window
 		local Children: Frame = Instance.new("Frame")
 		Children.BackgroundTransparency = 1
 		Children.Position = UDim2.fromOffset(0, 37)
