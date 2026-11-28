@@ -173,24 +173,27 @@ const FONT5x7 = {
     N: ["10001","11001","10101","10011","10001","10001","10001"],
     Y: ["10001","10001","01010","00100","00100","00100","00100"],
     X: ["10001","10001","01010","00100","01010","10001","10001"],
+    V: ["10001","10001","10001","10001","01010","01010","00100"],
+    "4": ["01110","10001","10001","11110","00100","00100","00100"],
 };
 function nyxBadge() {
     const scale = 3, gap = 2 * scale;
     const gw = 5 * scale, gh = 7 * scale;
-    const w = 3 * gw + 2 * gap + 8;
+    const w = 6 * gw + 5 * gap + 8;
     const h = gh + 10;
     const buf = Buffer.alloc(w * h * 4);
     let ox = 4;
     const oy = 5;
-    for (const ch of ["N", "Y", "X"]) {
-        const glyph = FONT5x7[ch];
-        for (let gy = 0; gy < 7; gy++) {
-            for (let gx = 0; gx < 5; gx++) {
-                if (glyph[gy][gx] !== "1") continue;
-                for (let sy = 0; sy < scale; sy++) {
-                    for (let sx = 0; sx < scale; sx++) {
-                        // slight rounded feel: skip extreme corner px of each block? keep solid
-                        setPx(buf, w, h, ox + gx * scale + sx, oy + gy * scale + sy, 255, 255, 255, 255);
+    for (const ch of ["N", "Y", "X", " ", "V", "4"]) {
+        if (ch !== " ") {
+            const glyph = FONT5x7[ch];
+            for (let gy = 0; gy < 7; gy++) {
+                for (let gx = 0; gx < 5; gx++) {
+                    if (glyph[gy][gx] !== "1") continue;
+                    for (let sy = 0; sy < scale; sy++) {
+                        for (let sx = 0; sx < scale; sx++) {
+                            setPx(buf, w, h, ox + gx * scale + sx, oy + gy * scale + sy, 255, 255, 255, 255);
+                        }
                     }
                 }
             }

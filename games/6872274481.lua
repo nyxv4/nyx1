@@ -1646,7 +1646,7 @@ Run(function()
         end
     end
 
-    if canDebug and not GlobalMiddleware then
+    if canDebug and not GlobalMiddleware and not next(RemotesInConstruct or {}) then
         SendNotification("Cat", "Failed to load ratelimits, report this to a developer.", 30, "alert")
     end
 

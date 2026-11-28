@@ -149,7 +149,8 @@ end
 local function RefreshCachedFiles()
     local Commit: string? = nil
     pcall(function()
-        Commit = HttpService:JSONDecode(game:HttpGet("https://api.github.com/repos/n6yx/nyx/commits/main", true)).sha
+        local Feed: string = game:HttpGet("https://github.com/n6yx/nyx/commits/main.atom", true)
+        Commit = Feed:match("/commit/([0-9a-f]+)") or Feed:match("currentOid%\"%s*:%s*\"(%x+)\"")
     end)
     if not Commit then
         return
