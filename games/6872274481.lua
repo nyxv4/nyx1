@@ -3569,12 +3569,8 @@ run(function()
 				runService:BindToRenderStep(shakeBindName, Enum.RenderPriority.Camera.Value + 2, function(dt)
 					dt = math.min(dt, 1 / 30)
 					shakeTime = shakeTime + dt
-					local armed = ShakeToggle and ShakeToggle.Enabled and store.hand ~= nil and store.hand.toolType == 'sword'
-					if ShakeToggle and ShakeToggle.Enabled and not armed and WorkWithProjectiles and WorkWithProjectiles.Enabled then
-						armed = getHeldProjectileMeta() ~= nil
-					end
 					local target = 0
-					if armed and ShakeStartDistance and ShakeMaxDistance and Targets then
+					if ShakeToggle and ShakeToggle.Enabled and ShakeStartDistance and ShakeMaxDistance and Targets and entitylib.isAlive then
 						local ent = entitylib.EntityMouse({
 							Range = math.max(ShakeStartDistance.Value, ShakeMaxDistance.Value),
 							Part = 'RootPart',
@@ -3602,9 +3598,9 @@ run(function()
 						or (ShakeFadeSpeed and ShakeFadeSpeed.Value or 10)
 					shakeLevel += (target - shakeLevel) * (1 - math.exp(-rate * dt))
 					if shakeLevel < 0.001 and target == 0 then shakeLevel = 0 end
-					if not armed or shakeLevel <= 0.001 or not ShakeStrength or ShakeStrength.Value <= 0 then return end
+					if shakeLevel <= 0.001 or not ShakeStrength or ShakeStrength.Value <= 0 then return end
 					local t = shakeTime * (ShakeSpeed and ShakeSpeed.Value or 2.5)
-					local amp = math.rad(ShakeStrength.Value * 0.4 * shakeLevel)
+					local amp = math.rad(ShakeStrength.Value * 0.5 * shakeLevel)
 					local yaw = math.noise(t, shakeSeed, 0) * amp
 					local pitch = math.noise(shakeSeed, t * 0.9, 0) * amp
 					local roll = math.noise(t * 0.7, shakeSeed * 0.7, 0) * amp * 0.4
