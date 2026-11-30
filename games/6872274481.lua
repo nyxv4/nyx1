@@ -4574,6 +4574,8 @@ end)
 	Blatant Modules
 ]]
 
+
+run(function()
 local hitMotion = setmetatable({}, {__mode = 'k'})
 getgenv().getHitChance = function(ent, flight)
 	flight = tonumber(flight)
@@ -4693,8 +4695,6 @@ do
 		return missBudget(a) < missBudget(b)
 	end
 end
-
-run(function()
 	local SilentAim
 	local Targets
 	local TargetPart
