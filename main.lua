@@ -51,7 +51,7 @@ local loadstring = function(...)
 	if err and vape then
 		vape:CreateNotification('NYX', 'Failed to load : '..err, 30, 'alert')
 	end
-	return res
+	return res, err
 end
 local queue_on_teleport = queue_on_teleport or queueonteleport or (syn and syn.queue_on_teleport) or (fluxus and fluxus.queue_on_teleport) or function() end
 local clear_teleport_queue = clear_teleport_queue or clearteleportqueue or function() end
@@ -440,7 +440,6 @@ if getgenv().Closet then
 	end
 	hook('print')
 	hook('warn')
-	hook('error')
 	hook('info')
 	pcall(function() LogService:ClearOutput() end)
 	local conn = LogService.MessageOut:Connect(function()
