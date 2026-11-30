@@ -234,12 +234,14 @@ end
 
 local hash = loadstring(downloadFile('NYX/libraries/hash.lua'), 'hash')()
 local prediction = loadstring(downloadFile('NYX/libraries/prediction.lua'), 'prediction')()
+local fovcircle = loadstring(downloadFile('NYX/libraries/fovcircle.lua'), 'fovcircle')()
 entitylib = loadstring(downloadFile('NYX/libraries/entity.lua'), 'entitylibrary')()
 local whitelist = { get = function() return 0, true end, tag = function() return '' end, customtags = {}, isingame = function() return false end }
 vape.Libraries.entity = entitylib
 vape.Libraries.whitelist = whitelist
 vape.Libraries.prediction = prediction
 vape.Libraries.hash = hash
+vape.Libraries.fovcircle = fovcircle
 vape.Libraries.auraanims = {
 	Normal = {
 		{CFrame = CFrame.new(-0.17, -0.14, -0.12) * CFrame.Angles(math.rad(-53), math.rad(50), math.rad(-64)), Time = 0.1},

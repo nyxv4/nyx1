@@ -169,6 +169,7 @@ local store = {
 	silasAbilityTime = 0,
 	terraStompTime = 0,
 	terraKickTime = 0,
+	hitchance = {},
 }
 getgenv().store = store
 local splashParams = RaycastParams.new()
@@ -4488,224 +4489,561 @@ end)
 	Blatant Modules
 ]]
 
+local hitMotion = setmetatable({}, {__mode = 'k'})
+getgenv().getHitChance = function(ent, flight)
+	flight = tonumber(flight)
+	local root = ent and ent.RootPart
+	if not root or not root.Parent or not flight or flight <= 0 or flight ~= flight then return 0 end
+	local now = tick()
+	local velocity = root.AssemblyLinearVelocity
+	local horizontal = (velocity * Vector3.new(1, 0, 1)).Magnitude
+	local last = hitMotion[root]
+	local acceleration = 0
+	if last and now > last.Clock then
+		acceleration = ((velocity - last.Velocity) / math.max(now - last.Clock, 1 / 240)).Magnitude
+	end
+	hitMotion[root] = {Velocity = velocity, Clock = now}
+	local airborne = ent.Humanoid and ent.Humanoid.FloorMaterial == Enum.Material.Air
+	local errorBudget = (horizontal * flight * 0.28) + (acceleration * flight * flight * 0.12)
+	if airborne then errorBudget += math.abs(velocity.Y) * flight * 0.12 end
+	return math.clamp((100 - errorBudget) / 100, 0, 1)
+end
+
+local function isHeadshotLoadout(projectileType)
+	local hand = store.hand
+	local itemType = tostring((hand and (hand.itemType or (hand.tool and hand.tool.Name))) or ''):lower()
+	if itemType:find('headhunter', 1, true) then return true end
+	if tostring(projectileType or ''):lower():find('headhunter', 1, true) then return true end
+	local kit = tostring(store.equippedKit or lplr:GetAttribute('PlayingAsKit') or lplr:GetAttribute('PlayingAsKits') or ''):lower()
+	return kit:find('archer', 1, true) ~= nil
+end
+getgenv().isHeadshotDynamic = isHeadshotLoadout
+
+local TARGET_MODE_TOOLTIP = 'Who to prefer when several targets are in range\nCursor - nearest your cursor\nDistance - closest to you\nDamage - fewest hits to kill\nAngle - smallest turn to face\nLowest Health / Highest Health\nThreat - rated best by EntityAnalyser\nHit chance - easiest to hit'
+
+local sasortmethods = {}
+do
+	local flat = Vector3.new(1, 0, 1)
+	local function screenPriorityDistance(entry, origin)
+		local ent = entry and entry.Entity
+		local root = ent and ent.RootPart
+		if not root then return math.huge end
+		local point, visible = gameCamera:WorldToViewportPoint(root.Position)
+		if not visible then return math.huge end
+		return (Vector2.new(point.X, point.Y) - origin).Magnitude
+	end
+	sasortmethods.Mouse = function(a, b)
+		local origin = inputService:GetMouseLocation()
+		return screenPriorityDistance(a, origin) < screenPriorityDistance(b, origin)
+	end
+	sasortmethods.Crosshair = function(a, b)
+		local origin = gameCamera.ViewportSize / 2
+		return screenPriorityDistance(a, origin) < screenPriorityDistance(b, origin)
+	end
+	sasortmethods.Cursor = sasortmethods.Mouse
+	sasortmethods.Distance = function(a, b)
+		local selfpos = entitylib.isAlive and entitylib.character.RootPart.Position
+		if not selfpos then return false end
+		return (selfpos - a.Entity.RootPart.Position).Magnitude < (selfpos - b.Entity.RootPart.Position).Magnitude
+	end
+	sasortmethods.Damage = function(a, b)
+		local held = store.hand and store.hand.tool
+		local meta = held and bedwars.ItemMeta and bedwars.ItemMeta[held.Name]
+		local damage = (meta and meta.sword and tonumber(meta.sword.damage)) or 20
+		if damage <= 0 then damage = 20 end
+		return ((a.Entity.Health or math.huge) / damage) < ((b.Entity.Health or math.huge) / damage)
+	end
+	sasortmethods.Angle = function(a, b)
+		if not entitylib.isAlive or not entitylib.character or not entitylib.character.RootPart then return false end
+		local look = gameCamera.CFrame.LookVector
+		local selfpos = entitylib.character.RootPart.Position
+		local function facing(entity)
+			local root = entity.Entity.RootPart
+			if not root then return -2 end
+			local delta = root.Position - selfpos
+			if delta.Magnitude <= 0.01 then return 1 end
+			return look:Dot(delta.Unit)
+		end
+		return facing(a) > facing(b)
+	end
+	sasortmethods['Lowest health'] = function(a, b) return (a.Entity.Health or math.huge) < (b.Entity.Health or math.huge) end
+	sasortmethods['Highest health'] = function(a, b) return (a.Entity.Health or 0) > (b.Entity.Health or 0) end
+	sasortmethods['Lowest Health'] = sasortmethods['Lowest health']
+	sasortmethods['Highest Health'] = sasortmethods['Highest health']
+	local threatCache, threatAt = {}, 0
+	local function threatScore(plr)
+		if not plr then return -1 end
+		local analyser = getgenv().EntityAnalyser
+		if not analyser or analyser.Enabled ~= true then return -1 end
+		local now = tick()
+		if now - threatAt > 0.5 then
+			threatAt = now
+			table.clear(threatCache)
+		end
+		local cached = threatCache[plr]
+		if cached then return cached end
+		local ok, analysis = pcall(analyser.Analyse, analyser, plr)
+		local score = ok and analysis and tonumber(analysis.OverallSkill)
+		if not score then score = -1 end
+		threatCache[plr] = score
+		return score
+	end
+	sasortmethods.Threat = function(a, b)
+		return threatScore(a.Entity.Player) > threatScore(b.Entity.Player)
+	end
+	local function missBudget(entry)
+		local ent = entry and entry.Entity
+		local root = ent and ent.RootPart
+		if not root then return math.huge end
+		local origin = entitylib.isAlive and entitylib.character.RootPart.Position or root.Position
+		local flight = (root.Position - origin).Magnitude / 120
+		local velocity = root.AssemblyLinearVelocity
+		local budget = (velocity * flat).Magnitude * flight * 0.28 + flight * 4
+		if ent.Humanoid and ent.Humanoid.FloorMaterial == Enum.Material.Air then
+			budget += math.abs(velocity.Y) * flight * 0.12 + 2
+		end
+		return budget
+	end
+	sasortmethods['Hit chance'] = function(a, b)
+		return missBudget(a) < missBudget(b)
+	end
+end
+
 run(function()
 	local SilentAim
 	local Targets
 	local TargetPart
-	local Sort
-	local PredictionScale
+	local SortMethod
+	local Prediction
 	local FOV
-	local HitChance
-	local HeadshotChance
+	local Range
+	local SAFOVCircle
+	local RandomHeadPercent
+	local RandomTorsoPercent
 	local OtherProjectiles
 	local Blacklist
-	local MiloCheck
+	local AutoCharge
+	local skidChargePercent
+	local updateRandomizeVisibility
 
-	local RayCheck = RaycastParams.new()
-	RayCheck.FilterType = Enum.RaycastFilterType.Include
+	local rayCheck = RaycastParams.new()
+	rayCheck.FilterType = Enum.RaycastFilterType.Include
 
-	local RandomGenerator = Random.new()
+	local Debug
+	local namecall
+	local namecallHooked = false
+	local lockedRandomPart
+	local _saVelHistory = {}
+	local _saVelStamp = {}
+	local fovCircle
+	local fovColour
+	local fovThickness
+	local lastWarn = 0
+	local diagReason = ''
+	local diagTarget = nil
+	local diagShot = ''
+	local nextDiag = 0
+	local fireRemote
+	local fireRemoteResolved
+	local fireRemoteObject
+	local clientHooked
+	local circleLibrary = vape.Libraries and vape.Libraries.fovcircle
 
-	local TargetLimbs = {
-		Torso = {'UpperTorso', 'LowerTorso'},
-		['Left arm'] = {'LeftUpperArm', 'LeftLowerArm', 'LeftHand'},
-		['Right arm'] = {'RightUpperArm', 'RightLowerArm', 'RightHand'},
-		['Left leg'] = {'LeftUpperLeg', 'LeftLowerLeg', 'LeftFoot'},
-		['Right leg'] = {'RightUpperLeg', 'RightLowerLeg', 'RightFoot'}
-	}
-	local LimbOrder = {'Head', 'Torso', 'Left arm', 'Right arm', 'Left leg', 'Right leg'}
-	local RandomLimb = setmetatable({}, {__mode = 'k'})
-
-	local function isHeadshotProjectile(itemType)
-		if not itemType then return false end
-		local lower = tostring(itemType):lower()
-		if lower:find('headhunter', 1, true) or lower:find('tactical', 1, true) then
-			return true
+	local function locateLaunch(args)
+		local projType, origin, velocity, velocityIndex = args[3], args[4], args[6], 6
+		if type(projType) == 'string' and typeof(origin) == 'Vector3' and typeof(velocity) == 'Vector3' then
+			return projType, origin, velocity, velocityIndex
 		end
-		return store.equippedKit == 'archer'
-	end
-
-	local function isDisguised(ent)
-		if not ent.Player then return false end
-		local controller = bedwars.BlockDisguiseController
-		if controller and controller.getPlayerBlockModel then
-			return controller:getPlayerBlockModel(ent.Player) ~= nil
+		local vectors = {}
+		for index = 1, args.n do
+			if typeof(args[index]) == 'Vector3' then table.insert(vectors, index) end
 		end
-		return workspace:FindFirstChild('DisguisedPlayerBlock_' .. ent.Player.UserId) ~= nil
-	end
-
-	local function getTargetPart(ent, mode)
-		if mode == 'Random' and ent.Character then
-			local pick = RandomLimb[ent.Character]
-			if not pick or tick() > pick.Clock then
-				pick = {Value = LimbOrder[math.random(1, #LimbOrder)], Clock = tick() + 1}
-				RandomLimb[ent.Character] = pick
+		if #vectors < 3 then return end
+		velocityIndex = vectors[3]
+		origin, velocity = args[vectors[1]], args[velocityIndex]
+		for index = vectors[1] - 1, 1, -1 do
+			local value = args[index]
+			if type(value) == 'string' and bedwars.ProjectileMeta[value] then
+				projType = value
+				break
 			end
-			mode = pick.Value
 		end
+		if type(projType) ~= 'string' then return end
+		return projType, origin, velocity, velocityIndex
+	end
 
-		if mode == 'Head' then
-			return (ent.Character and ent.Character:FindFirstChild('Head')) or ent.Head or ent.RootPart
+	local function getMousePosition()
+		if inputService.TouchEnabled then
+			return gameCamera.ViewportSize / 2
 		end
+		return inputService:GetMouseLocation()
+	end
 
-		local limbs = TargetLimbs[mode]
-		if limbs and ent.Character then
-			for _, v in limbs do
-				local part = ent.Character:FindFirstChild(v)
-				if part then
-					return part
+	local function getClosestPart(char, mousePos)
+		local magnitude, part = 9e9, nil
+		for _, v in char:GetChildren() do
+			if v:IsA('BasePart') then
+				local position, vis = gameCamera:WorldToViewportPoint(v.Position)
+				if vis then
+					local mag = (mousePos - Vector2.new(position.X, position.Y)).Magnitude
+					if mag < magnitude then
+						magnitude = mag
+						part = v
+					end
 				end
 			end
 		end
-
-		return ent.RootPart
+		return part
 	end
 
-	local Motion = setmetatable({}, {__mode = 'k'})
-	local function getHitChance(ent, flight)
-		if not flight or flight ~= flight or flight <= 0 then
-			return 0
+	local function pickRandomPart(char)
+		local roll = math.random(1, 100)
+		local head = char:FindFirstChild('Head')
+		local torso = char:FindFirstChild('HumanoidRootPart') or char.PrimaryPart
+		if head and roll <= RandomHeadPercent.Value then
+			return head
+		elseif torso and roll <= (RandomHeadPercent.Value + RandomTorsoPercent.Value) then
+			return torso
 		end
-
-		local root = ent.RootPart
-		local velocity = root.AssemblyLinearVelocity * Vector3.new(1, 0, 1)
-		local sample = Motion[root]
-		if not sample then
-			sample = {velocity = velocity, clock = os.clock(), accel = 0, speed = velocity.Magnitude}
-			Motion[root] = sample
-		end
-
-		local step = os.clock() - sample.clock
-		if step >= 0.05 then
-			local blend = math.min(step * 5, 1)
-			sample.accel += (((velocity - sample.velocity).Magnitude / step) - sample.accel) * blend
-			sample.speed += (velocity.Magnitude - sample.speed) * blend
-			sample.velocity, sample.clock = velocity, os.clock()
-		end
-
-		local drift = math.max(sample.speed, velocity.Magnitude) * math.min(flight, 0.4) * math.clamp(sample.accel / 120, 0, 1)
-		return 1 / (1 + ((drift / 3) ^ 2))
+		return torso or head
 	end
 
-	local function solveSilent(arguments)
-		local origin, velocity, projType = arguments[4], arguments[6], arguments[3]
-		if typeof(origin) ~= 'Vector3' or typeof(velocity) ~= 'Vector3' or type(projType) ~= 'string' then
+	local function getTargetPart(plr, projectileType)
+		local val = TargetPart.Value
+		if val == 'Dynamic' then
+			if isHeadshotDynamic(projectileType) then
+				local head = plr.Character and plr.Character:FindFirstChild('Head')
+				if head then return head end
+			end
+			return plr.RootPart
+		elseif val == 'Head' then
+			return (plr.Character and plr.Character:FindFirstChild('Head')) or plr.RootPart
+		elseif val == 'Closest' then
+			return (plr.Character and getClosestPart(plr.Character, getMousePosition())) or plr.RootPart
+		elseif val == 'Randomize' then
+			if lockedRandomPart and lockedRandomPart.Parent ~= plr.Character then
+				lockedRandomPart = nil
+			end
+			if plr.Character and (not lockedRandomPart or not lockedRandomPart.Parent) then
+				lockedRandomPart = pickRandomPart(plr.Character)
+			end
+			return lockedRandomPart or plr.RootPart
+		end
+		return plr.RootPart
+	end
+
+	local function isBlacklisted(projType)
+		local key = (projType == 'glue_trap' or projType == 'glue_projectile') and 'gloop' or projType
+		local list = Blacklist and (Blacklist.ListEnabled or Blacklist.Value) or {}
+		return table.find(list, key) ~= nil
+	end
+
+	local function resolveFireRemote()
+		if fireRemoteResolved then return fireRemote end
+		fireRemoteResolved = true
+		local name = getgenv().remotes and getgenv().remotes.FireProjectile
+		if name then
+			local ok, object = pcall(function()
+				return bedwars.Client:Get(name)
+			end)
+			if ok and type(object) == 'table' then
+				fireRemoteObject = object
+				fireRemote = object.instance
+			end
+		end
+		return fireRemote
+	end
+
+	local function isFireRemote(remote)
+		if typeof(remote) == 'Instance' then
+			if remote.Name == 'ProjectileFire' then return true end
+			local resolved = resolveFireRemote()
+			return resolved ~= nil and remote == resolved
+		end
+		if type(remote) == 'table' and typeof(remote.instance) == 'Instance' then
+			local resolved = resolveFireRemote()
+			return tostring(remote.name) == 'ProjectileFire' or (resolved ~= nil and remote.instance == resolved)
+		end
+		return false
+	end
+
+	local function chargeModel(tool, projType)
+		local meta = bedwars.ProjectileMeta[projType]
+		local itemMeta = tool and bedwars.ItemMeta and bedwars.ItemMeta[tool.Name]
+		local source = itemMeta and (itemMeta.projectileSource or itemMeta.multiProjectileSource)
+		local fullCharge = source and tonumber(source.maxStrengthChargeSec) or nil
+		local minimum = source and tonumber(source.minStrengthScalar) or 0.25
+		local maxSpeed = meta and tonumber(meta.launchVelocity) or nil
+		return fullCharge, math.clamp(minimum, 0, 1), maxSpeed
+	end
+
+	local function isHoldingProjectile()
+		local tool = store.hand and store.hand.tool
+		local itemType = tool and tool.Name or ''
+		local itemMeta = bedwars.ItemMeta and bedwars.ItemMeta[itemType]
+		if not (itemMeta and itemMeta.projectileSource) then return false end
+
+		local ammoTypes = itemMeta.projectileSource.ammoItemTypes
+		if type(ammoTypes) == 'table' and table.find(ammoTypes, 'arrow') then return true end
+		if itemType:find('headhunter', 1, true) then return true end
+		if not (OtherProjectiles and OtherProjectiles.Enabled) then return false end
+
+		return true
+	end
+
+	local function runFOVCircle(state)
+		if fovCircle then
+			fovCircle:Destroy()
+			fovCircle = nil
+		end
+		if not state or not (circleLibrary and circleLibrary.New) then return end
+
+		fovCircle = circleLibrary.New({
+			Name = 'SAFOVCircle',
+			Parent = vape.gui,
+			Visible = function()
+				return SilentAim and SilentAim.Enabled and SAFOVCircle and SAFOVCircle.Enabled
+			end,
+			Radius = function()
+				return FOV and FOV.Value or 0
+			end,
+			Colour = function()
+				return Color3.fromHSV(fovColour.Hue, fovColour.Sat, fovColour.Value)
+			end,
+			Thickness = function()
+				return fovThickness.Value
+			end
+		})
+	end
+
+	local function solveSilent(args)
+		diagReason, diagTarget, diagShot = '', nil, ''
+		local projType, origin, velocity, velocityIndex = locateLaunch(args)
+		if not projType or typeof(origin) ~= 'Vector3' or typeof(velocity) ~= 'Vector3' then
+			diagReason = 'the launch arguments did not line up'
 			return
 		end
 
-		if (not OtherProjectiles.Enabled) and not projType:find('arrow') then
+		if (not OtherProjectiles.Enabled) and not projType:find('arrow', 1, true) then
+			diagReason = projType..' is not an arrow and Other Projectiles is off'
 			return
 		end
-
-		if table.find(Blacklist.ListEnabled or {}, ((projType == 'glue_trap' or projType == 'glue_projectile') and 'gloop' or projType)) then
+		if isBlacklisted(projType) then
+			diagReason = projType..' is blacklisted'
 			return
 		end
 
 		local meta = bedwars.ProjectileMeta[projType]
 		if not meta then
+			diagReason = 'no projectile meta for '..tostring(projType)
 			return
 		end
 
-		local speed = velocity.Magnitude
-		if speed <= 0 then
+		local projSpeed = velocity.Magnitude
+		if projSpeed <= 0 then
+			diagReason = 'the shot carries no speed'
 			return
 		end
 
-		if RandomGenerator:NextNumber(0, 100) > HitChance:GetRandomValue() then
-			return
+		local sendSpeed, sendDraw = projSpeed, nil
+		if AutoCharge and AutoCharge.Enabled and typeof(args[8]) == 'table' then
+			local fullCharge, minimum, maxSpeed = chargeModel(args[1], projType)
+			if fullCharge and maxSpeed and maxSpeed > 0 then
+				local fraction = math.clamp((skidChargePercent and skidChargePercent.Value or 100) / 100, 0, 1)
+				sendDraw = fullCharge * fraction
+				sendSpeed = maxSpeed * (minimum + (1 - minimum) * fraction)
+			end
 		end
+		local gravity = tonumber(meta.gravitationalAcceleration)
+		if gravity == nil then gravity = 196.2 end
+		if gravity < 1 then gravity = 0 end
 
 		local map = workspace:FindFirstChild('Map')
-		if map ~= RayCheck.FilterDescendantsInstances[1] then
-			RayCheck.FilterDescendantsInstances = map and {map} or {}
+		if map ~= rayCheck.FilterDescendantsInstances[1] then
+			rayCheck.FilterDescendantsInstances = map and {map} or {}
 		end
-		local gravity = meta.gravitationalAcceleration or 196.2
 
-		local target = entitylib.EntityMouse({
+		if not (circleLibrary and circleLibrary.Center) then
+			diagReason = 'the FOV circle library is unavailable'
+			return
+		end
+		local plr = entitylib.EntityMouse({
 			Part = 'RootPart',
 			Range = FOV.Value,
+			MaxDistance = Range.Value,
 			Players = Targets.Players.Enabled,
 			NPCs = (Targets.NPCs and Targets.NPCs.Enabled) or false,
-			Priority = Targets.Priority.Value,
+			Priority = Targets.Priority and Targets.Priority.Value,
 			Wallcheck = Targets.Walls.Enabled,
-			Sort = Sort.Value ~= 'Distance' and sortmethods[Sort.Value] or nil,
-			MouseOrigin = gameCamera.ViewportSize / 2,
-			Origin = origin,
-			Check = function(candidate)
-				return not (MiloCheck.Enabled and isDisguised(candidate))
-			end
+			Sort = sasortmethods[SortMethod.Value or 'Cursor'],
+			MouseOrigin = circleLibrary.Center(),
+			Origin = origin
 		})
-		if not target then
+		if plr and not circleLibrary.ContainsEntity(plr, FOV.Value) then plr = nil end
+		if not plr then
+			diagReason = 'no target inside the FOV circle'
 			return
 		end
 
-		local partName = RandomGenerator:NextNumber(0, 100) < HeadshotChance:GetRandomValue() and 'Head' or TargetPart.Value
-		local selectedPart = getTargetPart(target, partName)
-		local targetPosition
-		if partName == 'Closest' then
-			local center, closestDistance = gameCamera.ViewportSize / 2, 9e9
-			for _, v in target.Character:GetChildren() do
-				if v:IsA('BasePart') then
-					local screenPosition, visible = gameCamera:WorldToViewportPoint(v.Position)
-					if visible then
-						local partDistance = (center - Vector2.new(screenPosition.X, screenPosition.Y)).Magnitude
-						if partDistance < closestDistance then
-							closestDistance, targetPosition = partDistance, v.Position
-						end
-					end
-				end
-			end
-			targetPosition = targetPosition or target.Character.PrimaryPart and target.Character.PrimaryPart.Position
-		elseif partName == 'Dynamic' then
-			local tool = store.hand.tool
-			if isHeadshotProjectile(tool and tool.Name) and target.Character:FindFirstChild('Head') then
-				targetPosition = target.Character.Head.Position
-			else
-				targetPosition = target.Character.PrimaryPart and target.Character.PrimaryPart.Position
-			end
-		end
-
-		targetPosition = targetPosition or selectedPart and selectedPart.Position
-		if not targetPosition then
+		local targetPart = getTargetPart(plr, projType)
+		if not targetPart then
+			diagReason = 'the target has no '..tostring(TargetPart.Value)..' part'
 			return
 		end
+		diagTarget = (plr.Player and plr.Player.Name) or 'the entity'
+
 		local playerGravity = workspace.Gravity
-		local balloons = target.Character:GetAttribute('InflatedBalloons')
+		local balloons = plr.Character and plr.Character:GetAttribute('InflatedBalloons')
 		if balloons and balloons > 0 then
 			playerGravity = workspace.Gravity * (1 - (balloons >= 4 and 1.2 or balloons >= 3 and 1 or 0.975))
 		end
-
-		if target.Character.PrimaryPart and target.Character.PrimaryPart:FindFirstChild('rbxassetid://8200754399') then
+		if plr.Character and plr.Character.PrimaryPart and plr.Character.PrimaryPart:FindFirstChild('rbxassetid://8200754399') then
 			playerGravity = 6
 		end
-
-		if target.Player and target.Player:GetAttribute('IsOwlTarget') then
-			for _, v in collectionService:GetTagged('Owl') do
-				if v:GetAttribute('Target') == target.Player.UserId and v:GetAttribute('Status') == 2 then
+		if plr.Player and plr.Player:GetAttribute('IsOwlTarget') then
+			for _, owl in collectionService:GetTagged('Owl') do
+				if owl:GetAttribute('Target') == plr.Player.UserId and owl:GetAttribute('Status') == 2 then
 					playerGravity = 0
+					break
 				end
 			end
 		end
 
-		local isPearl = projType == 'telepearl'
-		local targetVelocity = isPearl and Vector3.zero or target.RootPart.AssemblyLinearVelocity
-		local targetAirborne = (not isPearl and target.Humanoid and target.Humanoid.FloorMaterial == Enum.Material.Air) or math.abs(targetVelocity.Y) > 0.01
-		local aimPosition, _, travelTime = prediction.SolveTrajectory(origin, speed * PredictionScale.Value, gravity, targetPosition, targetVelocity, playerGravity, target.HipHeight, target.Jumping and 42.6 or nil, RayCheck, targetAirborne, target.RootPart.Position, target.RootPart, nil, true)
-		if not aimPosition or not travelTime or travelTime > (meta.lifetimeSec or 3) then
+		local pearl = projType == 'telepearl'
+		local rawVel = pearl and Vector3.zero or (plr.RootPart.AssemblyLinearVelocity or plr.RootPart.Velocity or Vector3.zero)
+		local _velKey = tostring(plr)
+		local _velNow = tick()
+		if not _saVelHistory[_velKey] or (_velNow - (_saVelStamp[_velKey] or 0)) > 0.15 then
+			_saVelHistory[_velKey] = rawVel
+		else
+			_saVelHistory[_velKey] = _saVelHistory[_velKey]:Lerp(rawVel, 0.35)
+		end
+		_saVelStamp[_velKey] = _velNow
+
+		local calc, _, travelTime = prediction.SolveTrajectory(
+			origin,
+			sendSpeed * (Prediction and Prediction.Value or 1),
+			gravity,
+			targetPart.Position,
+			rawVel,
+			playerGravity,
+			plr.HipHeight,
+			plr.Jumping and 42.6 or nil,
+			rayCheck,
+			nil,
+			plr.RootPart.Position,
+			plr.RootPart,
+			nil,
+			true,
+			TargetPart.Value ~= 'Dynamic' or isHeadshotDynamic(projType)
+		)
+		if not calc then
+			diagReason = 'no ballistic solution to '..diagTarget
+			return
+		end
+
+		local lifetime = tonumber(meta.predictionLifetimeSec) or tonumber(meta.lifetimeSec) or 3
+		if travelTime and travelTime > lifetime then
+			diagReason = string.format('the %.2fs flight is longer than the %.2fs lifetime', travelTime, lifetime)
 			return
 		end
 
 		if targetinfo and targetinfo.Targets then
-			targetinfo.Targets[target] = tick() + 1
+			targetinfo.Targets[plr] = tick() + 1
 		end
-		store.hitchance = store.hitchance or {}
-		store.hitchance.SilentAim = {Value = getHitChance(target, travelTime), Clock = tick()}
-		return CFrame.lookAt(origin, aimPosition).LookVector * speed
+		if travelTime then
+			store.hitchance.SilentAim = {Value = getHitChance(plr, travelTime), Clock = tick()}
+		end
+
+		diagReason = 'redirected at '..tostring(diagTarget)
+		diagShot = string.format('%.0f studs/s', sendSpeed)..(sendDraw and string.format(' with a %.2fs draw', sendDraw) or '')
+		return CFrame.lookAt(origin, calc).LookVector * sendSpeed, velocityIndex, sendDraw
+	end
+
+	local function redirectShot(args)
+		local ok, newVelocity, velocityIndex, drawSeconds = pcall(solveSilent, args)
+		if ok and typeof(newVelocity) == 'Vector3' and velocityIndex then
+			args[velocityIndex] = newVelocity
+
+			if drawSeconds and typeof(args[8]) == 'table' then
+				if args[8].drawDurationSec ~= nil and args[8].drawDurationSeconds == nil then
+					args[8].drawDurationSec = drawSeconds
+				else
+					args[8].drawDurationSeconds = drawSeconds
+				end
+			end
+			return true
+		end
+		if not ok then
+			diagReason = tostring(newVelocity)
+		end
+		return false
+	end
+
+	local function reportShot(sent)
+		if shared.VapeDeveloper and not sent and tick() > lastWarn then
+			lastWarn = tick() + 5
+			warn('[ElevateV4] silentaim left a projectile alone: '..tostring(diagReason))
+		end
+		if not (Debug and Debug.Enabled) or tick() <= nextDiag then return end
+		nextDiag = tick() + 1
+		if sent then
+			task.defer(notif, 'SilentAim', 'sent the shot at '..tostring(diagTarget)..(diagShot ~= '' and (' at '..diagShot) or ''), 4)
+		else
+			task.defer(notif, 'SilentAim', 'left the shot alone: '..tostring(diagReason), 4, 'warning')
+		end
+	end
+
+	local function installClientHooks()
+		if clientHooked then return true end
+		resolveFireRemote()
+		local object = fireRemoteObject
+		local class = object and getmetatable(object)
+		local index = type(class) == 'table' and (class.__index or class) or nil
+		if type(index) ~= 'table' then return false end
+		clientHooked = true
+		for _, method in {'CallServer', 'CallServerAsync', 'Fire', 'SendToServer', 'SendToServerAsync'} do
+			local original = index[method]
+			if type(original) == 'function' then
+				index[method] = function(self, ...)
+					if not (SilentAim and SilentAim.Enabled) or not isFireRemote(self) then
+						return original(self, ...)
+					end
+					local args = table.pack(...)
+					if redirectShot(args) then
+						reportShot(true)
+						return original(self, table.unpack(args, 1, args.n))
+					end
+					reportShot(false)
+					return original(self, ...)
+				end
+			end
+		end
+		return true
 	end
 
 	local projectileAim = {Shots = {}, Solvers = {}, Active = true}
 	vape.Libraries.projectileaim = projectileAim
-	projectileAim.Solvers.SilentAim = solveSilent
+
+	local function prepareSilentShot(args)
+		local tool = args[1]
+		local itemMeta = typeof(tool) == 'Instance' and bedwars.ItemMeta[tool.Name]
+		local source = itemMeta and itemMeta.projectileSource
+		local maxCharge = tonumber(source and source.maxStrengthChargeSec) or tonumber(source and source.maxDrawDurationSeconds)
+		if not AutoCharge.Enabled or not maxCharge or maxCharge <= 0 or type(args[8]) ~= 'table' then return end
+		local meta = bedwars.ProjectileMeta[args[3]]
+		local overrides = meta and meta.getProjectileOverridesFunction and meta.getProjectileOverridesFunction(lplr)
+		local speed = tonumber(type(overrides) == 'table' and overrides.launchVelocityOverride) or tonumber(meta and meta.launchVelocity)
+		if not speed or speed <= 0 then return end
+		local ratio = math.clamp(skidChargePercent.Value / 100, 0, 1)
+		local minimum = tonumber(source.minStrengthScalar) or 1
+		args[6] = args[6].Unit * speed * (minimum + (1 - minimum) * ratio)
+		args[8] = table.clone(args[8])
+		args[8].drawDurationSec = maxCharge * ratio
+		if args[8].drawDurationSeconds ~= nil then
+			args[8].drawDurationSeconds = args[8].drawDurationSec
+		end
+	end
 
 	function projectileAim.Resolve(args, side)
 		local id = args[7]
@@ -4726,7 +5064,10 @@ run(function()
 		local prepared = table.clone(args)
 		local ok, velocity
 		if solver then
-			ok, velocity = pcall(solver, prepared)
+			ok, velocity = pcall(function()
+				if mode == 'SilentAim' then prepareSilentShot(prepared) end
+				return solver(prepared)
+			end)
 		end
 		local aimed = ok and typeof(velocity) == 'Vector3' and velocity.Magnitude > 0
 		entry = {Type = args[3], Side = side, At = now, Velocity = aimed and velocity or nil, Data = aimed and prepared[8] or nil}
@@ -4789,78 +5130,189 @@ run(function()
 		end
 	end)
 
-	SilentAim = vape.Categories.Blatant:CreateModule({
+	SilentAim = vape.Categories.Combat:CreateModule({
 		Name = 'SilentAim',
+		ExtraText = function() return TargetPart.Value end,
+		Tooltip = 'Silently aims your shots at enemies',
 		Function = function(callback)
 			if callback then
-				projectileAim.Install()
+				local ProjectileAimbot = vape.Modules and vape.Modules.ProjectileAimbot
+				if ProjectileAimbot and ProjectileAimbot.Enabled then
+					ProjectileAimbot:Toggle(false)
+				end
+
+				if SAFOVCircle and SAFOVCircle.Enabled then
+					runFOVCircle(true)
+				end
+				installClientHooks()
+
+				if not namecallHooked then
+					namecallHooked = true
+					namecall = hookmetamethod(game, '__namecall', newcclosure(function(...)
+						if not SilentAim.Enabled then return namecall(...) end
+						local remote = ...
+						if not isFireRemote(remote) then
+							if Debug and Debug.Enabled and typeof(remote) == 'Instance' and tick() > nextDiag then
+								local method = tostring(getnamecallmethod())
+								local name = remote.Name
+								if (method == 'InvokeServer' or method == 'FireServer' or method == 'FireAllClients')
+									and (name:find('rojectile') or name:find('Fire')) then
+									nextDiag = tick() + 3
+									task.defer(notif, 'SilentAim', 'saw '..name..' fired through '..method..', which is not the shot remote', 4, 'warning')
+								end
+							end
+							return namecall(...)
+						end
+
+						local method = getnamecallmethod()
+						local self = ...
+						local args = table.pack(select(2, ...))
+						local sent = redirectShot(args)
+						reportShot(sent)
+
+						local invoke = self[method] or self.InvokeServer
+						return invoke(self, table.unpack(args, 1, args.n))
+					end))
+				end
+			else
+				lockedRandomPart = nil
+				table.clear(_saVelHistory)
+				table.clear(_saVelStamp)
+				runFOVCircle(false)
 			end
-		end,
-		Tooltip = 'Redirects only the projectile values sent to the server, so enemies get hit while your shot flies exactly where you aimed on your own screen. Without native hooks (Solara, Xeno) the shot is turned at release instead and the trajectory preview is left untouched'
+		end
 	})
 
 	Targets = SilentAim:CreateTargets({
 		Players = true,
+		NPCs = true,
 		Walls = true
 	})
+
 	TargetPart = SilentAim:CreateDropdown({
 		Name = 'Part',
-		List = {'RootPart', 'Head', 'Torso', 'Left arm', 'Right arm', 'Left leg', 'Right leg', 'Random', 'Dynamic', 'Closest'}
+		List = {'Dynamic', 'RootPart', 'Head', 'Closest', 'Randomize'},
+		Default = 'RootPart',
+		Tooltip = 'Where on the body shots aim',
+		Function = function()
+			lockedRandomPart = nil
+			if updateRandomizeVisibility then updateRandomizeVisibility() end
+		end
 	})
-	Sort = SilentAim:CreateDropdown({
-		Name = 'Target Mode',
-		List = {'Damage', 'Distance', 'Angle', 'Health', 'Kit', 'Mouse', 'Threat'},
-		Default = 'Distance'
+
+	SortMethod = SilentAim:CreateDropdown({
+		Name = 'Sort Method',
+		List = {'Cursor', 'Distance', 'Damage', 'Angle', 'Lowest Health', 'Highest Health', 'Threat', 'Hit chance'},
+		Default = 'Cursor',
+		Tooltip = TARGET_MODE_TOOLTIP
 	})
-	Sort:SetValue('Distance')
-	PredictionScale = SilentAim:CreateSlider({
+
+	Prediction = SilentAim:CreateSlider({
 		Name = 'Prediction',
 		Min = 0.1,
 		Max = 2,
 		Default = 1,
 		Decimal = 10
 	})
+
 	FOV = SilentAim:CreateSlider({
 		Name = 'FOV',
 		Min = 1,
 		Max = 1000,
-		Default = 1000
+		Default = 300
 	})
-	HitChance = SilentAim:CreateTwoSlider({
-		Name = 'Hit Chance',
-		Min = 0,
-		Max = 100,
-		DefaultMin = 100,
-		DefaultMax = 100,
-		Tooltip = 'Chance in % for each shot to be redirected, rolled fresh between the two values on every shot. A missed roll leaves the shot where you aimed'
-	})
-	HeadshotChance = SilentAim:CreateTwoSlider({
-		Name = 'Headshot Chance',
-		Min = 0,
-		Max = 100,
-		DefaultMin = 0,
-		DefaultMax = 0,
-		Tooltip = 'Chance in % for each redirected shot to aim at the head instead of the Part setting, rolled fresh between the two values on every shot'
-	})
-	OtherProjectiles = SilentAim:CreateToggle({
-		Name = 'Other Projectiles',
-		Function = function(callback)
-			if Blacklist then
-				Blacklist.Object.Visible = callback
-			end
+
+	Range = SilentAim:CreateSlider({
+		Name = 'Range',
+		Min = 30,
+		Max = 1000,
+		Default = 1000,
+		Suffix = function(val)
+			return val == 1 and 'stud' or 'studs'
 		end,
-		Default = true
+		Tooltip = 'How far away a target can be'
 	})
-	Blacklist = SilentAim:CreateTextList({
-		Name = 'Blacklist',
-		Default = {'gloop', 'telepearl'},
+
+	SAFOVCircle = SilentAim:CreateGroup({
+		Name = 'FOV Circle',
+		Function = function(call)
+			if SilentAim.Enabled then
+				runFOVCircle(call)
+			end
+		end
+	})
+
+	fovColour = SAFOVCircle:CreateColorSlider({
+		Name = 'Circle colour',
+		Darker = true
+	})
+
+	fovThickness = SAFOVCircle:CreateSlider({
+		Name = 'Circle thickness',
+		Min = 1,
+		Max = 8,
+		Default = 1,
 		Darker = true,
+		Tooltip = 'Width of the ring in pixels'
+	})
+
+	RandomHeadPercent = SilentAim:CreateSlider({
+		Name = 'Head Chance',
+		Min = 0,
+		Max = 100,
+		Default = 50,
+		Darker = true,
+		Visible = false
+	})
+
+	RandomTorsoPercent = SilentAim:CreateSlider({
+		Name = 'Torso Chance',
+		Min = 0,
+		Max = 100,
+		Default = 50,
+		Darker = true,
+		Visible = false,
+		Function = function(val)
+			if RandomHeadPercent and (RandomHeadPercent.Value + val) > 100 then
+				notif('SilentAim', 'head or torso chance is more than 100% so root part will never be picked..', 3)
+			end
+		end
+	})
+
+	updateRandomizeVisibility = function()
+		local vis = (TargetPart.Value == 'Randomize')
+		if RandomHeadPercent and RandomHeadPercent.Object then RandomHeadPercent.Object.Visible = vis end
+		if RandomTorsoPercent and RandomTorsoPercent.Object then RandomTorsoPercent.Object.Visible = vis end
+	end
+	updateRandomizeVisibility()
+
+	OtherProjectiles = SilentAim:CreateGroup({
+		Name = 'Other Projectiles',
+		Default = true,
+	})
+
+	Blacklist = OtherProjectiles:CreateTextList({
+		Name = 'Blacklist',
+		Darker = true,
+		Default = {'telepearl', 'gloop'},
 		Placeholder = 'projectile'
 	})
-	MiloCheck = SilentAim:CreateToggle({
-		Name = 'Milo check',
+
+	AutoCharge = SilentAim:CreateGroup({
+		Name = 'AutoCharge',
 		Default = true,
-		Tooltip = 'Skips Milo players while they are disguised as a block'
+	})
+
+	skidChargePercent = AutoCharge:CreateSlider({
+		Name = 'Charge Percent',
+		Min = 1,
+		Max = 100,
+		Default = 100
+	})
+
+	Debug = SilentAim:CreateToggle({
+		Name = 'Debug',
+		Tooltip = 'Logs what it does'
 	})
 end)
 

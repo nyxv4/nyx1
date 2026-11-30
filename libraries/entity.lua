@@ -189,6 +189,7 @@ entitylib.EntityMouse = function(entitysettings)
 			if not vis then continue end
 			local mag = (mouseLocation - Vector2.new(position.x, position.y)).Magnitude
 			if mag > entitysettings.Range then continue end
+			if entitysettings.MaxDistance and entitysettings.Origin and (entityPart.Position - entitysettings.Origin).Magnitude > entitysettings.MaxDistance then continue end
 			if entitylib.isVulnerable(entity) then
 				table.insert(sortingTable, {
 					Entity = entity,

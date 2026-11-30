@@ -344,6 +344,7 @@ if not shared.VapeIndependent then
 	table.insert(sourcePaths, 'NYX/libraries/hash.lua')
 	table.insert(sourcePaths, 'NYX/libraries/prediction.lua')
 	table.insert(sourcePaths, 'NYX/libraries/entity.lua')
+	table.insert(sourcePaths, 'NYX/libraries/fovcircle.lua')
 	table.insert(sourcePaths, 'NYX/games/universal.lua')
 	table.insert(sourcePaths, gamePath)
 end
