@@ -3494,18 +3494,6 @@ run(function()
 	local shakeTime = 0
 	local shakeSeed = rng:NextNumber() * 1000
 	local shakeLevel = 0
-	local shakeScreen = nil
-
-	local function shakeProximityLevel()
-		if not shakeScreen then return 0 end
-		local mousePos = inputService.TouchEnabled and (gameCamera.ViewportSize / 2) or inputService:GetMouseLocation()
-		local dist = (shakeScreen - mousePos).Magnitude
-		local inner = math.min(ShakeStartDistance.Value, ShakeMaxDistance.Value)
-		local outer = math.max(ShakeStartDistance.Value, ShakeMaxDistance.Value)
-		if outer <= 0 or dist >= outer then return 0 end
-		if inner <= 0 or dist <= inner or outer <= inner then return 1 end
-		return (outer - dist) / (outer - inner)
-	end
 
 	local function getAimAlpha(speedVal, smoothVal, dt)
 		local baseAlpha = math.clamp(speedVal * 0.025, 0.005, 0.98)
@@ -3572,7 +3560,6 @@ run(function()
 				lastValidTime = 0
 				shakeTime = 0
 				shakeLevel = 0
-				shakeScreen = nil
 				local aimBindName = 'vapeAimAssist'
 				local shakeBindName = 'vapeAimAssistShake'
 				AimAssist:Clean(function()
@@ -3586,7 +3573,30 @@ run(function()
 					if ShakeToggle and ShakeToggle.Enabled and not armed and WorkWithProjectiles and WorkWithProjectiles.Enabled then
 						armed = getHeldProjectileMeta() ~= nil
 					end
-					local target = armed and ShakeStartDistance and ShakeMaxDistance and shakeProximityLevel() or 0
+					local target = 0
+					if armed and ShakeStartDistance and ShakeMaxDistance and Targets then
+						local ent = entitylib.EntityMouse({
+							Range = math.max(ShakeStartDistance.Value, ShakeMaxDistance.Value),
+							Part = 'RootPart',
+							Players = Targets.Players.Enabled,
+							NPCs = Targets.NPCs.Enabled,
+							Wallcheck = Targets.Walls.Enabled,
+							Origin = gameCamera.CFrame.Position,
+						})
+						local part = ent and ent.RootPart
+						if part then
+							local vp, onScr = gameCamera:WorldToViewportPoint(part.Position)
+							if onScr and vp.Z > 0 then
+								local mousePos = inputService.TouchEnabled and (gameCamera.ViewportSize / 2) or inputService:GetMouseLocation()
+								local dist = (Vector2.new(vp.X, vp.Y) - mousePos).Magnitude
+								local inner = math.min(ShakeStartDistance.Value, ShakeMaxDistance.Value)
+								local outer = math.max(ShakeStartDistance.Value, ShakeMaxDistance.Value)
+								if dist < outer then
+									target = (inner <= 0 or dist <= inner or outer <= inner) and 1 or (outer - dist) / (outer - inner)
+								end
+							end
+						end
+					end
 					local rate = (target > shakeLevel)
 						and (ShakeSmoothness and ShakeSmoothness.Value or 8)
 						or (ShakeFadeSpeed and ShakeFadeSpeed.Value or 10)
@@ -3602,7 +3612,6 @@ run(function()
 				end)
 				runService:BindToRenderStep(aimBindName, Enum.RenderPriority.Camera.Value + 1, (function(dt)
 					dt = math.min(dt, 1 / 30)
-					shakeScreen = nil
 
 					if not entitylib.isAlive or not entitylib.character or not entitylib.character.RootPart then
 						lockedTarget = nil
@@ -3772,9 +3781,6 @@ run(function()
 						end
 					end
 
-					local shakeViewport, shakeOnScreen = gameCamera:WorldToViewportPoint(aimPosition)
-					shakeScreen = (shakeOnScreen and shakeViewport.Z > 0) and Vector2.new(shakeViewport.X, shakeViewport.Y) or nil
-
 					if ent ~= aimTarget then
 						aimTarget = ent
 						aimReactAt = tick() + 0.04 + rng:NextNumber() * 0.05
@@ -3801,7 +3807,6 @@ run(function()
 				lastValidTarget = nil
 				shakeTime = 0
 				shakeLevel = 0
-				shakeScreen = nil
 			end
 		end,
 		Tooltip = 'aa with smooth tracking'
