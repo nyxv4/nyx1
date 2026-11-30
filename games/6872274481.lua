@@ -3570,27 +3570,26 @@ run(function()
 					dt = math.min(dt, 1 / 30)
 					shakeTime = shakeTime + dt
 					local target = 0
-					if ShakeToggle and ShakeToggle.Enabled and ShakeStartDistance and ShakeMaxDistance and Targets and entitylib.isAlive then
-						local ent = entitylib.EntityMouse({
-							Range = math.max(ShakeStartDistance.Value, ShakeMaxDistance.Value),
-							Part = 'RootPart',
-							Players = Targets.Players.Enabled,
-							NPCs = Targets.NPCs.Enabled,
-							Wallcheck = Targets.Walls.Enabled,
-							Origin = gameCamera.CFrame.Position,
-						})
-						local part = ent and ent.RootPart
-						if part then
-							local vp, onScr = gameCamera:WorldToViewportPoint(part.Position)
-							if onScr and vp.Z > 0 then
-								local mousePos = inputService.TouchEnabled and (gameCamera.ViewportSize / 2) or inputService:GetMouseLocation()
-								local dist = (Vector2.new(vp.X, vp.Y) - mousePos).Magnitude
-								local inner = math.min(ShakeStartDistance.Value, ShakeMaxDistance.Value)
-								local outer = math.max(ShakeStartDistance.Value, ShakeMaxDistance.Value)
-								if dist < outer then
-									target = (inner <= 0 or dist <= inner or outer <= inner) and 1 or (outer - dist) / (outer - inner)
+					if ShakeToggle and ShakeToggle.Enabled and ShakeStartDistance and ShakeMaxDistance and Targets and entitylib.isAlive and entitylib.List then
+						local inner = math.min(ShakeStartDistance.Value, ShakeMaxDistance.Value)
+						local outer = math.max(ShakeStartDistance.Value, ShakeMaxDistance.Value)
+						local mousePos = inputService.TouchEnabled and (gameCamera.ViewportSize / 2) or inputService:GetMouseLocation()
+						local bestDist = math.huge
+						for _, ent in entitylib.List do
+							local part = ent and ent.RootPart
+							if part and part.Parent and (not ent.Player or (Targets.Players and Targets.Players.Enabled)) and (not ent.NPC or (Targets.NPCs and Targets.NPCs.Enabled)) then
+								local hum = ent.Character and ent.Character:FindFirstChildOfClass('Humanoid')
+								if (not hum or hum.Health > 0) and isEnemy(ent) then
+									local vp, onScr = gameCamera:WorldToViewportPoint(part.Position)
+									if onScr and vp.Z > 0 then
+										local dist = (Vector2.new(vp.X, vp.Y) - mousePos).Magnitude
+										if dist < bestDist then bestDist = dist end
+									end
 								end
 							end
+						end
+						if bestDist < outer then
+							target = (inner <= 0 or bestDist <= inner or outer <= inner) and 1 or (outer - bestDist) / (outer - inner)
 						end
 					end
 					local rate = (target > shakeLevel)
