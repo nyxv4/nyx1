@@ -392,13 +392,35 @@ run(function()
 	local CircleObject
 	local RightClick
 	local ShowTarget
+	local ShakeToggle
+	local ShakeStartDistance
+	local ShakeMaxDistance
+	local ShakeStrength
+	local ShakeSpeed
+	local ShakeSmoothness
+	local ShakeFadeSpeed
 	local moveConst = Vector2.new(1, 0.77) * math.rad(0.5)
-	
+	local shakeLevel = 0
+	local shakeClock = 0
+	local shakeScreen = nil
+	local shakeSeed = Random.new():NextNumber() * 1000
+
 	local function wrapAngle(num)
 		num = num % math.pi
 		num -= num >= (math.pi / 2) and math.pi or 0
 		num += num < -(math.pi / 2) and math.pi or 0
 		return num
+	end
+
+	local function shakeProximityTarget()
+		if not shakeScreen then return 0 end
+		local mousePos = inputService.TouchEnabled and (gameCamera.ViewportSize / 2) or inputService:GetMouseLocation()
+		local dist = (shakeScreen - mousePos).Magnitude
+		local inner = math.min(ShakeStartDistance.Value, ShakeMaxDistance.Value)
+		local outer = math.max(ShakeStartDistance.Value, ShakeMaxDistance.Value)
+		if outer <= 0 or dist >= outer then return 0 end
+		if inner <= 0 or dist <= inner or outer <= inner then return 1 end
+		return (outer - dist) / (outer - inner)
 	end
 	
 	AimAssist = vape.Categories.Combat:CreateModule({
@@ -410,7 +432,12 @@ run(function()
 			if callback then
 				local ent
 				local rightClicked = not RightClick.Enabled or inputService:IsMouseButtonPressed(1)
+				shakeLevel = 0
+				shakeClock = 0
+				shakeScreen = nil
 				AimAssist:Clean(runService.RenderStepped:Connect(function(dt)
+					shakeScreen = nil
+					shakeClock += dt
 					if CircleObject then
 						CircleObject.Position = inputService:GetMouseLocation()
 					end
@@ -433,17 +460,32 @@ run(function()
 							if ShowTarget.Enabled then
 								targetinfo.Targets[ent] = tick() + 1
 							end
-	
+
+							local shakeViewport, shakeOnScreen = gameCamera:WorldToViewportPoint(ent[Part.Value].Position)
+							shakeScreen = (shakeOnScreen and shakeViewport.Z > 0) and Vector2.new(shakeViewport.X, shakeViewport.Y) or nil
+
 							if new ~= Vector3.zero then
 								local diffYaw = wrapAngle(math.atan2(facing.X, facing.Z) - math.atan2(new.X, new.Z))
 								local diffPitch = math.asin(facing.Y) - math.asin(new.Y)
 								local angle = Vector2.new(diffYaw, diffPitch) // (moveConst * UserSettings():GetService('UserGameSettings').MouseSensitivity)
-	
+
 								angle *= math.min(Speed.Value * dt, 1)
+								if shakeLevel > 0.001 then
+									local t = shakeClock * (ShakeSpeed and ShakeSpeed.Value or 2.5)
+									local px = (ShakeStrength and ShakeStrength.Value or 0) * shakeLevel * 2
+									angle += Vector2.new(math.noise(t, shakeSeed, 0), math.noise(shakeSeed, t * 0.9, 0)) * px
+								end
 								mousemoverel(angle.X, angle.Y)
 							end
 						end
 					end
+
+					local shakeTarget = (ShakeToggle and ShakeToggle.Enabled and ShakeStartDistance and ShakeMaxDistance) and shakeProximityTarget() or 0
+					local shakeRate = (shakeTarget > shakeLevel)
+						and (ShakeSmoothness and ShakeSmoothness.Value or 8)
+						or (ShakeFadeSpeed and ShakeFadeSpeed.Value or 10)
+					shakeLevel += (shakeTarget - shakeLevel) * (1 - math.exp(-shakeRate * dt))
+					if shakeLevel < 0.001 and shakeTarget == 0 then shakeLevel = 0 end
 				end))
 	
 				if RightClick.Enabled then
@@ -554,6 +596,67 @@ run(function()
 	})
 	ShowTarget = AimAssist:CreateToggle({
 		Name = 'Show target info'
+	})
+	ShakeToggle = AimAssist:CreateToggle({
+		Name = 'Shake',
+		Default = false,
+		Tooltip = 'screen shake that only activates near enemies',
+		Function = function(callback)
+			for _, opt in {ShakeStartDistance, ShakeMaxDistance, ShakeStrength, ShakeSpeed, ShakeSmoothness, ShakeFadeSpeed} do
+				if opt and opt.Object then opt.Object.Visible = callback end
+			end
+		end
+	})
+	ShakeStartDistance = AimAssist:CreateSlider({
+		Name = 'Shake Start',
+		Min = 0,
+		Max = 500,
+		Default = 50,
+		Visible = false,
+		Tooltip = 'screen distance (px) where shake is at full strength'
+	})
+	ShakeMaxDistance = AimAssist:CreateSlider({
+		Name = 'Shake Max Distance',
+		Min = 0,
+		Max = 1500,
+		Default = 300,
+		Visible = false,
+		Tooltip = 'screen distance (px) where shake turns off'
+	})
+	ShakeStrength = AimAssist:CreateSlider({
+		Name = 'Shake Strength',
+		Min = 0,
+		Max = 10,
+		Default = 2,
+		Visible = false,
+		Tooltip = 'overall shake intensity, 0 disables'
+	})
+	ShakeSpeed = AimAssist:CreateSlider({
+		Name = 'Shake Speed',
+		Min = 0.1,
+		Max = 20,
+		Default = 2.5,
+		Decimal = 10,
+		Visible = false,
+		Tooltip = 'frequency of the shake'
+	})
+	ShakeSmoothness = AimAssist:CreateSlider({
+		Name = 'Shake Smoothness',
+		Min = 0.5,
+		Max = 20,
+		Default = 8,
+		Decimal = 10,
+		Visible = false,
+		Tooltip = 'how quickly shake fades in'
+	})
+	ShakeFadeSpeed = AimAssist:CreateSlider({
+		Name = 'Shake Fade Speed',
+		Min = 0.5,
+		Max = 30,
+		Default = 12,
+		Decimal = 10,
+		Visible = false,
+		Tooltip = 'how quickly shake fades out'
 	})
 end)
 	

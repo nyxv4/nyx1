@@ -3443,7 +3443,12 @@ run(function()
 	local ViewMode
 	local PriorityMode
 	local ShakeToggle
-	local ShakeAmount
+	local ShakeStartDistance
+	local ShakeMaxDistance
+	local ShakeStrength
+	local ShakeSpeed
+	local ShakeSmoothness
+	local ShakeFadeSpeed
 	local WorkWithProjectiles
 	local projRayCheck = RaycastParams.new()
 	projRayCheck.FilterType = Enum.RaycastFilterType.Include
@@ -3488,6 +3493,19 @@ run(function()
 	local rng = Random.new()
 	local shakeTime = 0
 	local shakeSeed = rng:NextNumber() * 1000
+	local shakeLevel = 0
+	local shakeScreen = nil
+
+	local function shakeProximityLevel()
+		if not shakeScreen then return 0 end
+		local mousePos = inputService.TouchEnabled and (gameCamera.ViewportSize / 2) or inputService:GetMouseLocation()
+		local dist = (shakeScreen - mousePos).Magnitude
+		local inner = math.min(ShakeStartDistance.Value, ShakeMaxDistance.Value)
+		local outer = math.max(ShakeStartDistance.Value, ShakeMaxDistance.Value)
+		if outer <= 0 or dist >= outer then return 0 end
+		if inner <= 0 or dist <= inner or outer <= inner then return 1 end
+		return (outer - dist) / (outer - inner)
+	end
 
 	local function getAimAlpha(speedVal, smoothVal, dt)
 		local baseAlpha = math.clamp(speedVal * 0.025, 0.005, 0.98)
@@ -3553,6 +3571,8 @@ run(function()
 				lastValidTarget = nil
 				lastValidTime = 0
 				shakeTime = 0
+				shakeLevel = 0
+				shakeScreen = nil
 				local aimBindName = 'vapeAimAssist'
 				local shakeBindName = 'vapeAimAssistShake'
 				AimAssist:Clean(function()
@@ -3560,22 +3580,29 @@ run(function()
 					pcall(function() runService:UnbindFromRenderStep(shakeBindName) end)
 				end)
 				runService:BindToRenderStep(shakeBindName, Enum.RenderPriority.Camera.Value + 2, function(dt)
-					if not ShakeToggle or not ShakeToggle.Enabled then return end
-					if not ShakeAmount or ShakeAmount.Value <= 0 then return end
-					local armed = store.hand ~= nil and store.hand.toolType == 'sword'
-					if not armed and WorkWithProjectiles and WorkWithProjectiles.Enabled then
+					dt = math.min(dt, 1 / 30)
+					shakeTime = shakeTime + dt
+					local armed = ShakeToggle and ShakeToggle.Enabled and store.hand ~= nil and store.hand.toolType == 'sword'
+					if ShakeToggle and ShakeToggle.Enabled and not armed and WorkWithProjectiles and WorkWithProjectiles.Enabled then
 						armed = getHeldProjectileMeta() ~= nil
 					end
-					if not armed then return end
-					shakeTime = shakeTime + math.min(dt, 1 / 30)
-					local amp = math.rad(ShakeAmount.Value * 0.5)
-					local yaw = math.noise(shakeTime * 2.4, shakeSeed, 0) * amp
-					local pitch = math.noise(shakeSeed, shakeTime * 2.1, 0) * amp
-					local roll = math.noise(shakeTime * 1.3, shakeSeed * 0.7, 0) * amp * 0.4
+					local target = armed and ShakeStartDistance and ShakeMaxDistance and shakeProximityLevel() or 0
+					local rate = (target > shakeLevel)
+						and (ShakeSmoothness and ShakeSmoothness.Value or 8)
+						or (ShakeFadeSpeed and ShakeFadeSpeed.Value or 10)
+					shakeLevel += (target - shakeLevel) * (1 - math.exp(-rate * dt))
+					if shakeLevel < 0.001 and target == 0 then shakeLevel = 0 end
+					if not armed or shakeLevel <= 0.001 or not ShakeStrength or ShakeStrength.Value <= 0 then return end
+					local t = shakeTime * (ShakeSpeed and ShakeSpeed.Value or 2.5)
+					local amp = math.rad(ShakeStrength.Value * 0.4 * shakeLevel)
+					local yaw = math.noise(t, shakeSeed, 0) * amp
+					local pitch = math.noise(shakeSeed, t * 0.9, 0) * amp
+					local roll = math.noise(t * 0.7, shakeSeed * 0.7, 0) * amp * 0.4
 					gameCamera.CFrame = gameCamera.CFrame * CFrame.Angles(pitch, yaw, roll)
 				end)
 				runService:BindToRenderStep(aimBindName, Enum.RenderPriority.Camera.Value + 1, (function(dt)
 					dt = math.min(dt, 1 / 30)
+					shakeScreen = nil
 
 					if not entitylib.isAlive or not entitylib.character or not entitylib.character.RootPart then
 						lockedTarget = nil
@@ -3745,6 +3772,9 @@ run(function()
 						end
 					end
 
+					local shakeViewport, shakeOnScreen = gameCamera:WorldToViewportPoint(aimPosition)
+					shakeScreen = (shakeOnScreen and shakeViewport.Z > 0) and Vector2.new(shakeViewport.X, shakeViewport.Y) or nil
+
 					if ent ~= aimTarget then
 						aimTarget = ent
 						aimReactAt = tick() + 0.04 + rng:NextNumber() * 0.05
@@ -3770,6 +3800,8 @@ run(function()
 				lockedTarget = nil
 				lastValidTarget = nil
 				shakeTime = 0
+				shakeLevel = 0
+				shakeScreen = nil
 			end
 		end,
 		Tooltip = 'aa with smooth tracking'
@@ -3861,18 +3893,69 @@ run(function()
 	ShakeToggle = AimAssist:CreateToggle({
 		Name = 'Shake',
 		Default = false,
-		Tooltip = 'shakes your screen for more legitness',
+		Tooltip = 'screen shake that only activates near enemies',
 		Function = function(callback)
-			if ShakeAmount then ShakeAmount.Object.Visible = callback end
+			for _, opt in {ShakeStartDistance, ShakeMaxDistance, ShakeStrength, ShakeSpeed, ShakeSmoothness, ShakeFadeSpeed} do
+				if opt and opt.Object then opt.Object.Visible = callback end
+			end
 		end
 	})
 
-	ShakeAmount = AimAssist:CreateSlider({
-		Name = 'Shake Amount',
-		Min = 1,
+	ShakeStartDistance = AimAssist:CreateSlider({
+		Name = 'Shake Start',
+		Min = 0,
+		Max = 500,
+		Default = 50,
+		Visible = false,
+		Tooltip = 'screen distance (px) where shake is at full strength'
+	})
+
+	ShakeMaxDistance = AimAssist:CreateSlider({
+		Name = 'Shake Max Distance',
+		Min = 0,
+		Max = 1500,
+		Default = 300,
+		Visible = false,
+		Tooltip = 'screen distance (px) where shake turns off'
+	})
+
+	ShakeStrength = AimAssist:CreateSlider({
+		Name = 'Shake Strength',
+		Min = 0,
 		Max = 10,
-		Default = 3,
-		Visible = false
+		Default = 2,
+		Visible = false,
+		Tooltip = 'overall shake intensity, 0 disables'
+	})
+
+	ShakeSpeed = AimAssist:CreateSlider({
+		Name = 'Shake Speed',
+		Min = 0.1,
+		Max = 20,
+		Default = 2.5,
+		Decimal = 10,
+		Visible = false,
+		Tooltip = 'frequency of the shake'
+	})
+
+	ShakeSmoothness = AimAssist:CreateSlider({
+		Name = 'Shake Smoothness',
+		Min = 0.5,
+		Max = 20,
+		Default = 8,
+		Decimal = 10,
+		Visible = false,
+		Tooltip = 'how quickly shake fades in'
+	})
+
+	ShakeFadeSpeed = AimAssist:CreateSlider({
+		Name = 'Shake Fade Speed',
+		Min = 0.5,
+		Max = 30,
+		Default = 12,
+		Decimal = 10,
+		Visible = false,
+		Tooltip = 'how quickly shake fades out'
 	})
 
 	ShopCheck = AimAssist:CreateToggle({
@@ -3890,8 +3973,10 @@ run(function()
 		if Smoothness and Smoothness.Object then
 			Smoothness.Object.Visible = SmoothnessToggle and SmoothnessToggle.Enabled or false
 		end
-		if ShakeAmount and ShakeAmount.Object then
-			ShakeAmount.Object.Visible = false
+		for _, opt in {ShakeStartDistance, ShakeMaxDistance, ShakeStrength, ShakeSpeed, ShakeSmoothness, ShakeFadeSpeed} do
+			if opt and opt.Object then
+				opt.Object.Visible = false
+			end
 		end
 	end)
 end)
