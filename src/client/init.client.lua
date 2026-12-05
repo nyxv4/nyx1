@@ -1,6 +1,7 @@
 -- NIGHTMARK client bootstrap.
 
-local Controllers = script.Parent.Controllers
+-- NOTE: with Rojo init-script layout, Controllers is a CHILD of this script.
+local Controllers = script:FindFirstChild("Controllers") or script.Parent:FindFirstChild("Controllers")
 require(Controllers.FPSController)
 require(Controllers.EffectsController)
 require(Controllers.SoundController)

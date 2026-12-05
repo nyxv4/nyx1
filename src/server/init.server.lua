@@ -26,7 +26,8 @@ pcall(function()
 end)
 
 -- Load services (order matters: DataService first)
-local Services = script.Parent.Services
+-- NOTE: with Rojo init-script layout, Services/Maps are CHILDREN of this script.
+local Services = script:FindFirstChild("Services") or script.Parent:FindFirstChild("Services")
 require(Services.DataService)
 require(Services.EconomyService)
 require(Services.MatchService)

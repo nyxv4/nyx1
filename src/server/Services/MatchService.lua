@@ -96,7 +96,10 @@ local function getMapFolder()
 	local folder = workspace:FindFirstChild("NightmarkMap")
 	if folder then return folder end
 	-- Build the map on first use
-	local builderModule = script.Parent.Parent.Maps:FindFirstChild(MapConfig.Maps[mapName].builder)
+	-- Maps folder is a child of the NightmarkServer init script
+	local serverScript = script.Parent.Parent -- Services -> NightmarkServer
+	local mapsFolder = serverScript and serverScript:FindFirstChild("Maps")
+	local builderModule = mapsFolder and mapsFolder:FindFirstChild(MapConfig.Maps[mapName].builder)
 	if builderModule then
 		local ok, builder = pcall(require, builderModule)
 		if ok and builder.build then
