@@ -278,7 +278,7 @@ if remotes then
 	remotes.FireWeapon.OnServerEvent:Connect(onFireWeapon)
 	remotes.ReloadWeapon.OnServerEvent:Connect(onReloadWeapon)
 	remotes.RequestRespawn.OnServerEvent:Connect(onRequestRespawn)
-	remotes.EquipWeapon.OnServerEvent:Connect(function() end) -- handled by EconomyService
+	-- EquipWeapon is handled by EconomyService (purchase + equip logic)
 	remotes.RequestMode.OnServerEvent:Connect(onRequestMode)
 	remotes.RequestReady.OnServerEvent:Connect(onRequestReady)
 	remotes.SwitchWeaponSlot.OnServerEvent:Connect(function(player, payload)

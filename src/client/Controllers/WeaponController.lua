@@ -13,6 +13,7 @@ local GameConfig = require(ReplicatedStorage.Nightmark.Config.GameConfig)
 local WeaponConfig = require(ReplicatedStorage.Nightmark.Config.WeaponConfig)
 local Remotes = require(ReplicatedStorage.Nightmark.Modules.Remotes)
 local FPSController = require(script.Parent.FPSController)
+local SoundController = require(script.Parent.SoundController)
 
 local WeaponController = {}
 
@@ -212,6 +213,7 @@ local function fireOnce()
 	recoilKick = math.min(recoilKick + 0.06, 0.25)
 	spawnMuzzleFlash()
 	spawnTracer(def)
+	SoundController.PlayShot(weaponId, camera.CFrame.Position, true)
 end
 
 startReload = function()
@@ -227,6 +229,7 @@ startReload = function()
 
 	local r = Remotes.Get("ReloadWeapon")
 	if r then r:FireServer() end
+	SoundController.PlayReload()
 end
 WeaponController.StartReload = startReload
 WeaponController.TryFire = fireOnce
