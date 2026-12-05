@@ -1,5 +1,12 @@
 # NIGHTMARK — Development Status
 
+## Completed (v0.2 — void repair)
+- [x] **LobbyBuilder** — neon sky-lobby with real SpawnLocations, built instantly at server start
+- [x] **Void fix** — state-based spawn positioning on CharacterAdded, void guard, no more falling
+- [x] **Ready-gated matches** — PLAY button ready system (1 player in Studio, 2+ public)
+- [x] **MenuController** — main menu: PLAY/ready, mode select, level/chips/XP
+- [x] HUD hides combat elements outside live matches
+
 ## Completed (v0.1 foundation)
 - [x] Project scaffold (Rojo `default.project.json`)
 - [x] Shared configs: GameConfig, WeaponConfig (8 weapons), BountyConfig, MapConfig
