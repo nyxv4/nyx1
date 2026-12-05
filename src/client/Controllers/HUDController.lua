@@ -458,6 +458,12 @@ local function onMatchState(data)
 	if typeof(data) ~= "table" then return end
 	modeLabel.Text = (data.modeName or "?") .. "  •  " .. (data.state or "")
 	timerLabel.Text = Utils.FormatTime(data.timeLeft or 0)
+	-- Hide combat HUD outside of live matches (lobby shows the main menu)
+	local inMatch = data.state == "Live" or data.state == "Countdown" or data.state == "Ended"
+	crosshair.Visible = inMatch
+	bottomRight.Visible = inMatch
+	bountyPanel.Visible = inMatch
+	topBar.Visible = inMatch
 end
 
 local function onKillFeed(data)
@@ -544,6 +550,12 @@ RunService.RenderStepped:Connect(function()
 	chLines[3].Position = UDim2.new(0, -(gap + 4), 0.5, 0)
 	chLines[4].Position = UDim2.new(1, gap + 4, 0.5, 0)
 end)
+
+-- Hidden until first MatchState arrives (defaults to lobby/menu view)
+crosshair.Visible = false
+bottomRight.Visible = false
+bountyPanel.Visible = false
+topBar.Visible = false
 
 -- Hide end panel when a new match goes live
 local function watchMatchState()

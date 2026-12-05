@@ -5,6 +5,7 @@
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local RunService = game:GetService("RunService")
 
 local GameConfig = require(ReplicatedStorage.Nightmark.Config.GameConfig)
 local BountyConfig = require(ReplicatedStorage.Nightmark.Config.BountyConfig)
@@ -15,6 +16,37 @@ local DataService = require(script.Parent.DataService)
 local EconomyService = require(script.Parent.EconomyService)
 
 local MatchService = {}
+
+-- ===== Lobby (built immediately at server start) =====
+-- Players spawn in the lobby between matches. The match map builds lazily.
+local LobbyBuilder
+do
+	local mapsFolder = script.Parent.Parent and script.Parent.Parent:FindFirstChild("Maps")
+	local mod = mapsFolder and mapsFolder:FindFirstChild("LobbyBuilder")
+	if mod then
+		local ok, m = pcall(require, mod)
+		if ok then
+			LobbyBuilder = m
+			local okBuild, err = pcall(m.build)
+			if not okBuild then warn("[MatchService] Lobby build failed:", err) end
+		end
+	end
+end
+
+local function getLobbySpawns()
+	if LobbyBuilder and LobbyBuilder.GetSpawnCFrames then
+		return LobbyBuilder.GetSpawnCFrames()
+	end
+	return {}
+end
+
+local function teleportToLobby(player)
+	local char = player.Character
+	local spawns = getLobbySpawns()
+	if char and #spawns > 0 then
+		char:PivotTo(spawns[math.random(#spawns)])
+	end
+end
 
 -- ===== State =====
 local State = "Lobby" -- Lobby | Countdown | Live | Ended
@@ -78,12 +110,18 @@ local function broadcastState()
 			scores[p.UserId] = { bounty = st.bounty, eliminations = st.eliminations }
 		end
 	end
+	local readyCount = 0
+	for _, p in ipairs(Players:GetPlayers()) do
+		if ready[p] then readyCount += 1 end
+	end
 	Remotes.Get("MatchState"):FireAllClients({
 		state = State,
 		timeLeft = math.max(0, timeLeft),
 		mode = ModeId,
 		modeName = modeDef().displayName,
 		scores = scores,
+		playerCount = #Players:GetPlayers(),
+		readyCount = readyCount,
 	})
 end
 
@@ -378,9 +416,19 @@ local function endMatch()
 	notifyAll("MATCH OVER — " .. winnerName .. " wins!", "match")
 	broadcastState()
 
-	-- Back to lobby after intermission
+	-- Return everyone to the lobby after the results beat
+	task.delay(8, function()
+		for _, p in ipairs(Players:GetPlayers()) do
+			teleportToLobby(p)
+		end
+	end)
+
+	-- Return to the ready queue after intermission (players must re-ready)
 	task.delay(GameConfig.IntermissionDuration, function()
-		startCountdown()
+		State = "Lobby"
+		for p in pairs(ready) do ready[p] = nil end
+		for p in pairs(votes) do votes[p] = nil end
+		broadcastState()
 	end)
 end
 
@@ -503,8 +551,8 @@ task.spawn(function()
 			if timeLeft <= 0 then
 				endMatch()
 			end
-			broadcastState()
 		end
+		broadcastState() -- every second in every state (queue counts, timers)
 	end
 end)
 
@@ -557,10 +605,21 @@ local function onCharacterAdded(player, char)
 	hum.Died:Connect(function()
 		-- Single respawn path for ALL deaths (combat and edge cases).
 		task.delay(GameConfig.RespawnTime, function()
-			if State == "Live" and player.Parent then
+			if player.Parent then
 				respawnPlayer(player)
 			end
 		end)
+	end)
+
+	-- Position the character based on match state.
+	-- During Live this also covers respawns (LoadCharacter -> CharacterAdded).
+	task.defer(function()
+		if not player.Parent or not player.Character then return end
+		if State == "Live" then
+			teleportToSpawn(player)
+		elseif State ~= "Ended" then
+			teleportToLobby(player)
+		end
 	end)
 end
 Players.PlayerAdded:Connect(function(p)
@@ -575,10 +634,41 @@ for _, p in ipairs(Players:GetPlayers()) do
 	if p.Character then onCharacterAdded(p, p.Character) end
 end
 
--- Kick off first countdown shortly after server start
-task.delay(3, function()
-	if State == "Lobby" then
-		startCountdown()
+-- Ready-gated match start: countdown begins when enough players are ready.
+-- In Studio, a single ready player is enough for solo testing.
+task.spawn(function()
+	while true do
+		task.wait(1)
+		if State == "Lobby" and #Players:GetPlayers() > 0 then
+			local playerCount = #Players:GetPlayers()
+			local required = RunService:IsStudio() and 1
+				or math.min(GameConfig.MinPlayersToStart, math.max(playerCount, 1))
+			local readyCount = 0
+			for _, p in ipairs(Players:GetPlayers()) do
+				if ready[p] then readyCount += 1 end
+			end
+			if readyCount >= required then
+				startCountdown()
+			end
+		end
+	end
+end)
+
+-- Void guard: anyone who falls out of the world is recovered.
+task.spawn(function()
+	while true do
+		task.wait(1)
+		for _, p in ipairs(Players:GetPlayers()) do
+			local char = p.Character
+			local hrp = char and char:FindFirstChild("HumanoidRootPart")
+			if hrp and hrp.Position.Y < -80 then
+				if State == "Live" then
+					teleportToSpawn(p)
+				else
+					teleportToLobby(p)
+				end
+			end
+		end
 	end
 end)
 

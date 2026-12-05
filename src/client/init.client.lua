@@ -5,6 +5,7 @@ local Controllers = script:FindFirstChild("Controllers") or script.Parent:FindFi
 require(Controllers.FPSController)
 require(Controllers.EffectsController)
 require(Controllers.SoundController)
+require(Controllers.MenuController)
 require(Controllers.WeaponController)
 require(Controllers.ArmoryController)
 require(Controllers.HUDController)
