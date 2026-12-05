@@ -1,0 +1,28 @@
+{
+  "name": "NIGHTMARK",
+  "tree": {
+    "$className": "DataModel",
+    "ReplicatedStorage": {
+      "Nightmark": {
+        "$path": "src/shared"
+      }
+    },
+    "ServerScriptService": {
+      "NightmarkServer": {
+        "$path": "src/server"
+      }
+    },
+    "StarterPlayer": {
+      "StarterPlayerScripts": {
+        "NightmarkClient": {
+          "$path": "src/client"
+        }
+      }
+    },
+    "Workspace": {
+      "$properties": {
+        "FilteringEnabled": true
+      }
+    }
+  }
+}
