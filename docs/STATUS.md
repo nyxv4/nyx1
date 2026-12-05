@@ -13,15 +13,18 @@
 - [x] WeaponController — procedural viewmodel per weapon, fire/reload/switch, tracers, muzzle flash, mobile hooks
 - [x] EffectsController — remote tracers/impacts/muzzle flashes
 - [x] HUDController — crosshair, health, ammo, chips, bounty/marked, killfeed, hitmarker, damage direction, notifications, match-end panel, touch controls
+- [x] ArmoryController — weapon shop UI (stat bars, Chips costs, buy/equip), B key + ARMORY button
+- [x] SoundController + SoundConfig — positional weapon audio by category, hitmarker/kill/marked/UI/match stingers (IDs need Studio verification)
 - [x] All files pass `luau-compile` syntax check
+- [x] `NIGHTMARK.rbxlx` built via Rojo — open directly in Studio to test
 
 ## Known gaps / next up
-- [ ] Armory UI (weapon shop/buy/equip) — data layer ready (EconomyService), UI not built
+- [ ] ~~Armory UI~~ DONE — verify buy/equip flow in playtest
 - [ ] Lobby/mode-vote UI, party system
 - [ ] Battle pass system (XP tracked, no UI/season yet)
 - [ ] Monetization (MarketplaceService products/gamepasses) — not started
 - [ ] Second map
-- [ ] Sound design (no audio assets yet — placeholder silence)
+- [ ] Sound design — system wired; verify all SoundConfig IDs play in Studio, swap dead ones
 - [ ] Kill effects, charms, camos (cosmetic pipeline)
 - [ ] Ranked mode (Season 2)
 - [ ] Anti-cheat hardening: speed checks, aim sanity, remote throttling
