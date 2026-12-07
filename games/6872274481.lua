@@ -9329,6 +9329,8 @@ run(function()
 	local kaSyncSrv = 0
 	local kaLastSrv = 0
 	local kaLastSend = 0
+	local kaLastRealSend = 0
+	local kaFuryActive = false
 	local lastProjectileTime = 0 -- Track when last projectile was fired
 	local glueRemote = {InvokeServer = function() end}
 	local projectileRemote = {InvokeServer = function() end}
@@ -9412,6 +9414,40 @@ run(function()
 		return preciseRemainder
 	end
 
+	local furyUtil = {}
+	task.spawn(function()
+		pcall(function()
+			local ts = replicatedStorage.TS
+			furyUtil.status = require(ts['status-effect']['status-effect-util']).StatusEffectUtil
+			furyUtil.kind = require(ts['status-effect']['status-effect-type']).StatusEffectType
+			furyUtil.mult = require(ts.balance['black-marketeer-balance']).BlackMarketeerBalance.FURY_POTION_ATTACK_SPEED_MULTIPLIER
+		end)
+	end)
+	local function furyMultiplier()
+		local character = lplr.Character
+		if not character then return 1 end
+		local active
+		if furyUtil.status and furyUtil.kind then
+			local ok, result = pcall(function()
+				return furyUtil.status:isActive(character, furyUtil.kind.FURY_POTION)
+			end)
+			if ok then active = result == true end
+		end
+		if active == nil then
+			local expiry = character:GetAttribute('StatusEffect_fury_potion')
+			if type(expiry) == 'number' then
+				active = expiry > workspace:GetServerTimeNow()
+			else
+				active = expiry == true
+			end
+		end
+		if not active then return 1 end
+		if type(furyUtil.mult) == 'number' and furyUtil.mult > 1 and furyUtil.mult < 2 then
+			return 2 - furyUtil.mult
+		end
+		return 0.8
+	end
+
 	local function getAttackDelay(meta)
 		local mode = (HitregMode and HitregMode.Value) or 'High Hitreg Mode'
 		mode = ({['Stealth Mode'] = 'High Hitreg Mode', ['Advanced Mode'] = 'Consistent Mode', ['Consistent Stealth Mode'] = 'Consistent Mode', ['Dynamic'] = 'Legit Hitreg Mode', ['Legit Only'] = 'Legit Hitreg Mode'})[mode] or mode
@@ -9432,7 +9468,21 @@ run(function()
 		
 		-- This decouples hit registration from animation speed
 		local Spacing = SwordTiming.Calculate(Speed, 'Dynamic', effectiveDelay, Budget, Hits)
-		return quantize240(Spacing)
+		local fury = furyMultiplier()
+		if fury < 1 then
+			-- fury potion: the server accepts hits much faster; use aerov4's fury cadence so
+			-- killaura keeps swinging instead of stalling on the normal cooldown
+			if math.abs(Speed - 0.3) < 0.0001 then
+				return 13.5 / 60, true
+			end
+			return math.max(0.2, quantize240(Spacing * fury)), true
+		end
+		if math.abs(Speed - 0.3) < 0.0001 then
+			-- stock sword: step the send period down one 240Hz frame so accepted pairs land
+			-- ~0.283s apart (~35-36 hits per 10s) instead of ~0.292 (~34)
+			return quantize240(Spacing * 0.973), false
+		end
+		return quantize240(Spacing), false
 	end
 
 	local function markAttackResult(success)
@@ -10647,8 +10697,8 @@ run(function()
 		local selfSpeed = selfRoot and (selfRoot.AssemblyLinearVelocity * Vector3.new(1, 0, 1)).Magnitude or 0
 		local tgtSpeed = v.RootPart and (v.RootPart.AssemblyLinearVelocity * Vector3.new(1, 0, 1)).Magnitude or 0
 		kaDbg.Sends += 1
-		print(string.format('[KA hitreg] send #%d gap=%.4f period=%.4f mode=%s dist=%.2f spoofed=%s selfSpeed=%.1f targetSpeed=%.1f ping=%dms',
-			kaDbg.Sends, kaDbg.LastSend > 0 and now - kaDbg.LastSend or 0, kaPeriod, tostring(HitregMode and HitregMode.Value),
+		print(string.format('[KA hitreg] send #%d gap=%.4f period=%.4f mode=%s fury=%s dist=%.2f spoofed=%s selfSpeed=%.1f targetSpeed=%.1f ping=%dms',
+			kaDbg.Sends, kaDbg.LastSend > 0 and now - kaDbg.LastSend or 0, kaPeriod, tostring(HitregMode and HitregMode.Value), tostring(kaFuryActive),
 			dist, dist > SERVER_REACH and 'yes' or 'no', selfSpeed, tgtSpeed, math.floor((netPing() or 0) * 1000)))
 		kaDbg.LastSend = now
 	end
@@ -10800,11 +10850,11 @@ run(function()
 		markAttackResult(true)
 
 		kaLastSend = srvNow
-		if kaLastSrv > 0 then
-			kaLastSrv = kaLastSrv + kaPeriod
-			if kaLastSrv < srvNow then
-				kaLastSrv = srvNow
-			end
+		kaLastRealSend = srvNow
+		if kaFuryActive then
+			kaLastSrv = srvNow
+		elseif kaLastSrv > 0 then
+			kaLastSrv = math.max(kaLastSrv + kaPeriod, srvNow)
 		else
 			kaLastSrv = srvNow
 		end
@@ -10824,25 +10874,39 @@ run(function()
 		kaNextFire = 0
 		kaLastSrv = workspace:GetServerTimeNow() - kaPeriod
 		kaLastSend = 0
+		kaLastRealSend = 0
+		kaFuryActive = false
 
 		killauraFireLoop = task.spawn(function()
 			while Killaura and Killaura.Enabled do
 				runService.Heartbeat:Wait()
 
 				local sword, meta = getAttackData()
+				local fury = furyMultiplier() < 1
 				if sword and meta then
-					kaPeriod = getAttackDelay(meta)
+					kaPeriod = (getAttackDelay(meta))
 					animPeriod = NORMAL_SWORD_SWING_SPEED
 				else
-					kaPeriod = HIT_PERIOD
+					kaPeriod = fury and (13.5 / 60) or HIT_PERIOD
 					animPeriod = NORMAL_SWORD_SWING_SPEED
+				end
+				if fury ~= kaFuryActive then
+					kaFuryActive = fury
+					if kaLastRealSend > 0 then kaLastSrv = kaLastRealSend end
 				end
 
 				updatePreciseClock()
 
 				local heartbeatDt = 1 / 60
-				local target = kaPeriod - math.min(heartbeatDt * 0.5, kaPeriod * 0.06)
-				if (workspace:GetServerTimeNow() - kaLastSrv) >= target then
+				local target = fury and kaPeriod or kaPeriod - math.min(heartbeatDt * 0.5, kaPeriod * 0.06)
+				local waitFor = (kaLastSrv + target) - workspace:GetServerTimeNow()
+				if waitFor <= 0 then
+					pcall(attemptFire)
+				elseif waitFor <= 0.004 then
+					-- deadline lands inside this frame; spin the last few ms so the send
+					-- doesn't quantize to the next whole frame
+					local finish = os.clock() + waitFor
+					repeat until os.clock() >= finish
 					pcall(attemptFire)
 				end
 			end
@@ -10861,6 +10925,8 @@ run(function()
 		kaNextFire = 0
 			kaSync = 0
 		kaSyncSrv = 0
+		kaLastRealSend = 0
+		kaFuryActive = false
 		animPeriod = NORMAL_SWORD_SWING_SPEED
 	end
 
