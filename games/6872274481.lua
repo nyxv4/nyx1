@@ -10633,6 +10633,38 @@ run(function()
 	local _fastAcqTime = 0
 	local _fastAcqRes = nil
 
+	-- Debug hitreg: logs every sent hit and every damage the server confirms, no effect on attacks
+	local DebugHitreg
+	local kaDbg = {Sends = 0, Hits = 0, LastSend = 0, LastHit = 0, HitTimes = {}}
+	local function kaDbgReset()
+		kaDbg.Sends, kaDbg.Hits, kaDbg.LastSend, kaDbg.LastHit = 0, 0, 0, 0
+		table.clear(kaDbg.HitTimes)
+	end
+	local function kaDbgSend(v, dist)
+		if not (DebugHitreg and DebugHitreg.Enabled) then return end
+		local now = workspace:GetServerTimeNow()
+		local selfRoot = entitylib.character and entitylib.character.RootPart
+		local selfSpeed = selfRoot and (selfRoot.AssemblyLinearVelocity * Vector3.new(1, 0, 1)).Magnitude or 0
+		local tgtSpeed = v.RootPart and (v.RootPart.AssemblyLinearVelocity * Vector3.new(1, 0, 1)).Magnitude or 0
+		kaDbg.Sends += 1
+		print(string.format('[KA hitreg] send #%d gap=%.4f period=%.4f mode=%s dist=%.2f spoofed=%s selfSpeed=%.1f targetSpeed=%.1f ping=%dms',
+			kaDbg.Sends, kaDbg.LastSend > 0 and now - kaDbg.LastSend or 0, kaPeriod, tostring(HitregMode and HitregMode.Value),
+			dist, dist > SERVER_REACH and 'yes' or 'no', selfSpeed, tgtSpeed, math.floor((netPing() or 0) * 1000)))
+		kaDbg.LastSend = now
+	end
+	local function kaDbgHit(d)
+		if not (DebugHitreg and DebugHitreg.Enabled) then return end
+		if d.fromEntity ~= lplr.Character or not d.entityInstance or d.entityInstance == lplr.Character then return end
+		local now = workspace:GetServerTimeNow()
+		kaDbg.Hits += 1
+		table.insert(kaDbg.HitTimes, now)
+		while kaDbg.HitTimes[1] and now - kaDbg.HitTimes[1] > 10 do table.remove(kaDbg.HitTimes, 1) end
+		print(string.format('[KA hitreg] HIT #%d hitGap=%.4f lastSendAgo=%.4f hitsLast10s=%d totalSends=%d damageType=%s',
+			kaDbg.Hits, kaDbg.LastHit > 0 and now - kaDbg.LastHit or 0, kaDbg.LastSend > 0 and now - kaDbg.LastSend or 0,
+			#kaDbg.HitTimes, kaDbg.Sends, tostring(d.damageType)))
+		kaDbg.LastHit = now
+	end
+
 	local function withinAngle(v)
 		if not AngleSlider or AngleSlider.Value >= 360 then return true end
 		if not v or not v.RootPart then return false end
@@ -10756,6 +10788,7 @@ run(function()
 			markAttackResult(false)
 			return false
 		end
+		kaDbgSend(v, dist)
 
 		local srvNow = workspace:GetServerTimeNow()
 
@@ -10855,6 +10888,9 @@ run(function()
 				if UseKits and UseKits.Enabled then
 					startUseKitsLoop()
 				end
+
+				kaDbgReset()
+				Killaura:Clean(vapeEvents.EntityDamageEvent.Event:Connect(kaDbgHit))
 
 				startKillauraFireLoop()
 
@@ -11290,6 +11326,13 @@ run(function()
 		Darker = true,
 		Visible = false,
 		Tooltip = 'Controls hit spacing dynamically (1-100%) when Dynamic Hitreg Mode is selected'
+	})
+
+	DebugHitreg = Killaura:CreateToggle({
+		Name = 'Debug hitreg',
+		Default = false,
+		Tooltip = 'Prints every sent hit and every confirmed hit to the console (F9)',
+		Function = function() kaDbgReset() end
 	})
 
 	UseKits = Killaura:CreateToggle({
