@@ -239,10 +239,27 @@ local whitelist = {
 	localprio = 0,
 	said = {}
 }
+local function loadNyxLib(name, ...)
+	local suc, res = pcall(function()
+		return loadstring(downloadFile('newvape/libraries/'..name..'.lua'), name)(...)
+	end)
+	if not suc then
+		warn('[nyx] failed to load '..name..' library: '..tostring(res))
+		return nil
+	end
+	return res
+end
+local nyxcore = loadNyxLib('Core')
 vape.Libraries.entity = entitylib
 vape.Libraries.whitelist = whitelist
 vape.Libraries.prediction = prediction
 vape.Libraries.hash = hash
+vape.Libraries.nyxcore = nyxcore
+vape.Libraries.hitbox = loadNyxLib('Hitbox')
+vape.Libraries.silentaim = nyxcore and loadNyxLib('SilentAim', nyxcore) or nil
+vape.Libraries.projectileaim = nyxcore and loadNyxLib('ProjectileAim', nyxcore) or nil
+vape.Libraries.killaura = nyxcore and loadNyxLib('Killaura', nyxcore) or nil
+vape.Libraries.aimshake = loadNyxLib('AimShake')
 vape.Libraries.auraanims = {
 	Normal = {
 		{CFrame = CFrame.new(-0.17, -0.14, -0.12) * CFrame.Angles(math.rad(-53), math.rad(50), math.rad(-64)), Time = 0.1},
@@ -1163,6 +1180,7 @@ run(function()
 	ProjectileRaycast.RespectCanCollide = true
 	local fireoffset, rand, delayCheck = CFrame.identity, Random.new(), tick()
 	local oldnamecall, oldray
+	local nyxsilent, nyxhooks, silentaimcfg = vape.Libraries.silentaim, false, nil
 
 	local function getTarget(origin, obj)
 		if rand.NextNumber(rand, 0, 100) > (AutoFire.Enabled and 100 or HitChance.Value) then return end
@@ -1240,7 +1258,15 @@ run(function()
 				CircleObject.Visible = callback and Mode.Value == 'Mouse'
 			end
 			if callback then
-				if Method.Value == 'Ray' then
+				nyxhooks = false
+				if nyxsilent and silentaimcfg and hookmetamethod and getnamecallmethod and checkcaller and newcclosure
+					and table.find({'Raycast', 'FindPartOnRay', 'FindPartOnRayWithIgnoreList', 'FindPartOnRayWithWhitelist'}, Method.Value) then
+					nyxhooks = pcall(function()
+						nyxsilent.start(silentaimcfg)
+					end)
+				end
+				if not nyxhooks then
+					if Method.Value == 'Ray' then
 					oldray = hookfunction(Ray.new, function(origin, direction)
 						if checkcaller() then
 							return oldray(origin, direction)
@@ -1282,6 +1308,7 @@ run(function()
 						end
 						return oldnamecall(self, unpack(args))
 					end)
+					end
 				end
 
 				repeat
@@ -1321,6 +1348,10 @@ run(function()
 					task.wait()
 				until not SilentAim.Enabled
 			else
+				if nyxsilent then
+					pcall(nyxsilent.stop)
+				end
+				nyxhooks = false
 				if oldnamecall then
 					hookmetamethod(game, '__namecall', oldnamecall)
 				end
@@ -1515,6 +1546,23 @@ run(function()
 		Darker = true,
 		Visible = false
 	})
+	silentaimcfg = setmetatable({
+		AimPart = 'Head',
+		FOV = 250,
+		StickyMult = 1.35,
+		TeamCheck = true,
+		HitboxThroughWalls = true,
+		HitboxSize = 8,
+		MinRayLength = 100,
+		PingLeadScale = 1.0
+	}, {__index = function(_, k)
+		if k == 'WallCheck' then return Target.Walls.Enabled end
+		if k == 'HitChance' then return HitChance.Value end
+		if k == 'MaxDistance' then return Range.Value end
+		if k == 'hasProjectile' then return Projectile.Enabled end
+		if k == 'ProjectileSpeed' then return ProjectileSpeed.Value end
+		if k == 'Gravity' then return ProjectileGravity.Value end
+	end})
 end)
 	
 run(function()

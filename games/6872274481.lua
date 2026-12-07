@@ -42,6 +42,10 @@ local whitelist = vape.Libraries.whitelist
 local prediction = vape.Libraries.prediction
 local getfontsize = vape.Libraries.getfontsize
 local getcustomasset = vape.Libraries.getcustomasset
+local nyxcore = vape.Libraries.nyxcore
+local nyxhitbox = vape.Libraries.hitbox
+local nyxkillaura = vape.Libraries.killaura
+local nyxaimshake = vape.Libraries.aimshake
 
 local store = {
 	attackReach = 0,
@@ -1205,7 +1209,7 @@ run(function()
 	end)
 end)
 
-for _, v in {'AntiRagdoll', 'TriggerBot', 'SilentAim', 'AutoRejoin', 'Rejoin', 'Disabler', 'Timer', 'ServerHop', 'MouseTP', 'MurderMystery'} do
+for _, v in {'AntiRagdoll', 'TriggerBot', 'AutoRejoin', 'Rejoin', 'Disabler', 'Timer', 'ServerHop', 'MouseTP', 'MurderMystery'} do
 	vape:Remove(v)
 end
 run(function()
@@ -1218,7 +1222,8 @@ run(function()
 	local StrafeIncrease
 	local KillauraTarget
 	local ClickAim
-	
+	local shakecfg
+
 	AimAssist = vape.Categories.Combat:CreateModule({
 		Name = 'AimAssist',
 		Function = function(callback)
@@ -1345,24 +1350,36 @@ run(function()
 						aimPosition = ent.RootPart.Position
 					end
 
-					if ShakeToggle and ShakeToggle.Enabled and ShakeAmount.Value > 0 then
-						shakeTime = shakeTime + dt
-						local camCF = gameCamera.CFrame
-						local dist = (aimPosition - camCF.Position).Magnitude
-						local intensity = ShakeAmount.Value * 0.0035 * math.max(dist, 1)
-						local driftX = math.noise(shakeTime * 0.8, 0, shakeSeed) * 2
-						local driftY = math.noise(0, shakeTime * 0.7, shakeSeed) * 2
-						local microX = math.noise(shakeTime * 9.5, shakeSeed, 0) * 2
-						local microY = math.noise(shakeSeed, shakeTime * 10.7, 0) * 2
-						local sx = (driftX * 0.7 + microX * 0.3) * intensity
-						local sy = (driftY * 0.55 + microY * 0.25) * intensity
-						aimPosition = aimPosition + camCF.RightVector * sx + camCF.UpVector * sy
+					local shaken
+					if ShakeToggle and ShakeToggle.Enabled and ShakeAmount.Value > 0 and nyxaimshake and shakecfg then
+						local ok, res = pcall(nyxaimshake.compute, gameCamera, aimPosition, dt, shakecfg)
+						if ok then
+							shaken = res
+						end
 					end
 
-					local targetCFrame = CFrame.lookAt(gameCamera.CFrame.p, aimPosition)
-					local smoothVal = (SmoothnessToggle and SmoothnessToggle.Enabled and Smoothness) and Smoothness.Value or nil
-					local alpha = getAimAlpha(AimSpeed.Value, smoothVal, dt)
-					gameCamera.CFrame = gameCamera.CFrame:Lerp(targetCFrame, alpha)
+					if shaken then
+						gameCamera.CFrame = shaken
+					else
+						if ShakeToggle and ShakeToggle.Enabled and ShakeAmount.Value > 0 then
+							shakeTime = shakeTime + dt
+							local camCF = gameCamera.CFrame
+							local dist = (aimPosition - camCF.Position).Magnitude
+							local intensity = ShakeAmount.Value * 0.0035 * math.max(dist, 1)
+							local driftX = math.noise(shakeTime * 0.8, 0, shakeSeed) * 2
+							local driftY = math.noise(0, shakeTime * 0.7, shakeSeed) * 2
+							local microX = math.noise(shakeTime * 9.5, shakeSeed, 0) * 2
+							local microY = math.noise(shakeSeed, shakeTime * 10.7, 0) * 2
+							local sx = (driftX * 0.7 + microX * 0.3) * intensity
+							local sy = (driftY * 0.55 + microY * 0.25) * intensity
+							aimPosition = aimPosition + camCF.RightVector * sx + camCF.UpVector * sy
+						end
+
+						local targetCFrame = CFrame.lookAt(gameCamera.CFrame.p, aimPosition)
+						local smoothVal = (SmoothnessToggle and SmoothnessToggle.Enabled and Smoothness) and Smoothness.Value or nil
+						local alpha = getAimAlpha(AimSpeed.Value, smoothVal, dt)
+						gameCamera.CFrame = gameCamera.CFrame:Lerp(targetCFrame, alpha)
+					end
 				end))
 			else
 				lockedTarget = nil
@@ -1482,6 +1499,15 @@ run(function()
 		Name = 'Work With Projectiles',
 		Default = false,
 	})
+
+	shakecfg = setmetatable({
+		ShakeSpeed = 14,
+		MaxOffAxis = 10
+	}, {__index = function(_, k)
+		if k == 'ShakeAmp' then return ShakeAmount.Value * 2 end
+		if k == 'RollAmp' then return ShakeAmount.Value * 4 end
+		if k == 'Smooth' then return math.max(AimSpeed.Value, 1) * 3 end
+	end})
 
 	task.defer(function()
 		if Smoothness and Smoothness.Object then
@@ -2130,6 +2156,7 @@ run(function()
 	local Mode
 	local Expand
 	local objects, set = {}
+	local hitboxcfg, nyxhb
 	
 	local function createHitbox(ent)
 		if ent.Targetable and ent.Player then
@@ -2156,18 +2183,30 @@ run(function()
 					debug.setconstant(bedwars.SwordController.swingSwordInRegion, 6, (Expand.Value / 3))
 					set = true
 				else
-					HitBoxes:Clean(entitylib.Events.EntityAdded:Connect(createHitbox))
-					HitBoxes:Clean(entitylib.Events.EntityRemoving:Connect(function(ent)
-						if objects[ent] then
-							objects[ent]:Destroy()
-							objects[ent] = nil
+					nyxhb = false
+					if nyxhitbox and hitboxcfg then
+						nyxhb = pcall(function()
+							nyxhitbox.start(hitboxcfg)
+						end)
+					end
+					if not nyxhb then
+						HitBoxes:Clean(entitylib.Events.EntityAdded:Connect(createHitbox))
+						HitBoxes:Clean(entitylib.Events.EntityRemoving:Connect(function(ent)
+							if objects[ent] then
+								objects[ent]:Destroy()
+								objects[ent] = nil
+							end
+						end))
+						for _, ent in entitylib.List do
+							createHitbox(ent)
 						end
-					end))
-					for _, ent in entitylib.List do
-						createHitbox(ent)
 					end
 				end
 			else
+				if nyxhitbox then
+					pcall(nyxhitbox.stop)
+				end
+				nyxhb = false
 				if set then
 					debug.setconstant(bedwars.SwordController.swingSwordInRegion, 6, 3.8)
 					set = nil
@@ -2212,8 +2251,16 @@ run(function()
 			return val == 1 and 'stud' or 'studs'
 		end
 	})
+	hitboxcfg = setmetatable({
+		Part = 'HumanoidRootPart',
+		MaxSize = 15,
+		Transparency = 1,
+		TeamCheck = true
+	}, {__index = function(_, k)
+		if k == 'Size' then return Expand.Value end
+	end})
 end)
-	
+
 run(function()
 	vape.Categories.Blatant:CreateModule({
 		Name = 'KeepSprint',
@@ -2255,6 +2302,7 @@ run(function()
 	local Particles, Boxes = {}, {}
 	local anims, AnimDelay, AnimTween, armC0 = vape.Libraries.auraanims, tick()
 	local AttackRemote = {FireServer = function() end}
+	local killauracfg, nyxka
 	task.spawn(function()
 		AttackRemote = bedwars.Client:Get(remotes.AttackEntity).instance
 	end)
@@ -2287,6 +2335,13 @@ run(function()
 		Name = 'Killaura',
 		Function = function(callback)
 			if callback then
+				nyxka = false
+				if nyxkillaura and killauracfg then
+					nyxka = pcall(function()
+						nyxkillaura.start(killauracfg)
+					end)
+				end
+
 				if inputService.TouchEnabled then
 					pcall(function()
 						lplr.PlayerGui.MobileUI['2'].Visible = Limit.Enabled
@@ -2384,7 +2439,7 @@ run(function()
 								if not Attacking then
 									Attacking = true
 									store.KillauraTarget = v
-									if not Swing.Enabled and AnimDelay < tick() and not LegitAura.Enabled then
+									if not nyxka and not Swing.Enabled and AnimDelay < tick() and not LegitAura.Enabled then
 										AnimDelay = tick() + (meta.sword.respectAttackSpeedForEffects and meta.sword.attackSpeed or math.max(ChargeTime.Value, 0.11))
 										bedwars.SwordController:playSwordEffect(meta, false)
 										if meta.displayName:find(' Scythe') then
@@ -2397,6 +2452,7 @@ run(function()
 									end
 								end
 
+								if nyxka then continue end
 								if delta.Magnitude > AttackRange.Value then continue end
 								if delta.Magnitude < 14.4 and (tick() - swingCooldown) < math.max(ChargeTime.Value, 0.02) then continue end
 
@@ -2454,6 +2510,10 @@ run(function()
 					task.wait(1 / UpdateRate.Value)
 				until not Killaura.Enabled
 			else
+				if nyxkillaura then
+					pcall(nyxkillaura.stop)
+				end
+				nyxka = false
 				store.KillauraTarget = nil
 				for _, v in Boxes do
 					v.Adornee = nil
@@ -2722,6 +2782,68 @@ run(function()
 		Name = 'Swing only',
 		Tooltip = 'Only attacks while swinging manually'
 	})
+	killauracfg = setmetatable({
+		hasAttack = true,
+		Margin = 0.004,
+		MinInterval = 0.05,
+		MaxBurst = 2,
+		MaxPad = 4,
+		AssumedEnemySpeed = 16,
+		TeamCheck = true,
+		Attack = function(player, predictedPos)
+			if not entitylib.isAlive then return end
+			if Mouse.Enabled and not inputService:IsMouseButtonPressed(0) then return end
+			if GUI.Enabled and bedwars.AppController:isLayerOpen(bedwars.UILayers.MAIN) then return end
+			local sword = Limit.Enabled and store.hand or store.tools.sword
+			if not sword or not sword.tool then return end
+			if Limit.Enabled and (store.hand.toolType ~= 'sword' or bedwars.DaoController.chargingMaid) then return end
+			local char = player.Character
+			local actualRoot = char and char.PrimaryPart
+			if not actualRoot then return end
+			local meta = bedwars.ItemMeta[sword.tool.Name]
+			switchItem(sword.tool, 0)
+			local selfpos = entitylib.character.RootPart.Position
+			local targetpos = typeof(predictedPos) == 'Vector3' and predictedPos or actualRoot.Position
+			local delta = targetpos - selfpos
+			local dir = CFrame.lookAt(selfpos, targetpos).LookVector
+			local pos = selfpos + dir * math.max(delta.Magnitude - 14.399, 0)
+			bedwars.SwordController.lastAttack = workspace:GetServerTimeNow()
+			store.attackReach = (delta.Magnitude * 100) // 1 / 100
+			store.attackReachUpdate = tick() + 1
+			AttackRemote:FireServer({
+				weapon = sword.tool,
+				chargedAttack = {chargeRatio = 0},
+				lastSwingServerTimeDelta = 0.5,
+				entityInstance = char,
+				validate = {
+					raycast = {
+						cameraPosition = {value = pos},
+						cursorDirection = {value = dir}
+					},
+					targetPosition = {value = actualRoot.Position},
+					selfPosition = {value = pos}
+				}
+			})
+			if meta and not Swing.Enabled and AnimDelay < tick() and not LegitAura.Enabled then
+				AnimDelay = tick() + (meta.sword.respectAttackSpeedForEffects and meta.sword.attackSpeed or math.max(ChargeTime.Value, 0.11))
+				bedwars.SwordController:playSwordEffect(meta, false)
+				if meta.displayName:find(' Scythe') then
+					bedwars.ScytheController:playLocalAnimation()
+				end
+				if vape.ThreadFix then
+					setthreadidentity(8)
+				end
+			end
+		end
+	}, {__index = function(_, k)
+		if k == 'Cooldown' then
+			local sword = Limit.Enabled and store.hand or store.tools.sword
+			local meta = sword and sword.tool and bedwars.ItemMeta[sword.tool.Name]
+			return (meta and meta.sword and meta.sword.attackSpeed) or math.max(ChargeTime.Value, 0.11)
+		end
+		if k == 'Range' then return AttackRange.Value end
+		if k == 'Priority' then return Sort.Value == 'Damage' and 'Health' or 'Distance' end
+	end})
 end)
 	
 run(function()
@@ -3081,6 +3203,22 @@ run(function()
 		Name = 'ProjectileAimbot',
 		Function = function(callback)
 			if callback then
+				if nyxcore then
+					ProjectileAimbot:Clean(runService.Heartbeat:Connect(function()
+						pcall(function()
+							nyxcore.updatePing()
+							for _, ent in entitylib.List do
+								if ent.RootPart then
+									nyxcore.sample(ent.RootPart)
+								end
+								local head = ent.Character and ent.Character:FindFirstChild('Head')
+								if head then
+									nyxcore.sample(head)
+								end
+							end
+						end)
+					end))
+				end
 				old = bedwars.ProjectileController.calculateImportantLaunchValues
 				bedwars.ProjectileController.calculateImportantLaunchValues = function(...)
 					local self, projmeta, worldmeta, origin, shootpos = ...
@@ -3128,7 +3266,24 @@ run(function()
 						end
 	
 						local newlook = CFrame.new(offsetpos, plr[TargetPart.Value].Position) * CFrame.new(projmeta.projectile == 'owl_projectile' and Vector3.zero or Vector3.new(bedwars.BowConstantsTable.RelX, bedwars.BowConstantsTable.RelY, bedwars.BowConstantsTable.RelZ))
-						local calc = prediction.SolveTrajectory(newlook.p, projSpeed, gravity, plr[TargetPart.Value].Position, projmeta.projectile == 'telepearl' and Vector3.zero or plr[TargetPart.Value].Velocity, playerGravity, plr.HipHeight, plr.Jumping and 42.6 or nil, rayCheck)
+						local calc
+						if nyxcore then
+							local ok, point = pcall(function()
+								local targetPart = plr[TargetPart.Value]
+								local vel, stab = nyxcore.motion(targetPart)
+								if projmeta.projectile == 'telepearl' then
+									vel = Vector3.zero
+								end
+								local lead = nyxcore.oneWay() * 2 * (0.5 + 0.5 * stab)
+								return nyxcore.intercept(newlook.p, targetPart.Position, vel, projSpeed, gravity, lead)
+							end)
+							if ok then
+								calc = point
+							end
+						end
+						if not calc then
+							calc = prediction.SolveTrajectory(newlook.p, projSpeed, gravity, plr[TargetPart.Value].Position, projmeta.projectile == 'telepearl' and Vector3.zero or plr[TargetPart.Value].Velocity, playerGravity, plr.HipHeight, plr.Jumping and 42.6 or nil, rayCheck)
+						end
 						if calc then
 							targetinfo.Targets[plr] = tick() + 1
 							return {
