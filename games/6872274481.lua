@@ -9448,6 +9448,25 @@ run(function()
 		return 0.8
 	end
 
+	local oldSwingBuffer
+	local function setSwingBuffer(on)
+		pcall(function()
+			local consts = require(replicatedStorage.TS.combat['combat-constant']).SwordsConstants
+			if table.isfrozen(consts) and setreadonly then
+				setreadonly(consts, false)
+			end
+			if on then
+				if oldSwingBuffer == nil then
+					oldSwingBuffer = consts.swordSwingBufferMultiplier
+				end
+				consts.swordSwingBufferMultiplier = 0
+			elseif oldSwingBuffer ~= nil then
+				consts.swordSwingBufferMultiplier = oldSwingBuffer
+				oldSwingBuffer = nil
+			end
+		end)
+	end
+
 	local function getAttackDelay(meta)
 		local mode = (HitregMode and HitregMode.Value) or 'High Hitreg Mode'
 		mode = ({['Stealth Mode'] = 'High Hitreg Mode', ['Advanced Mode'] = 'Consistent Mode', ['Consistent Stealth Mode'] = 'Consistent Mode', ['Dynamic'] = 'Legit Hitreg Mode', ['Legit Only'] = 'Legit Hitreg Mode'})[mode] or mode
@@ -9616,11 +9635,10 @@ run(function()
 					if ok and res then return false end
 				end
 			end
+			if tick() - (store.silasAbilityTime or 0) < 2.2 then return false end
+			if tick() - (store.terraStompTime or 0) < 0.7 then return false end
+			if tick() - (store.terraKickTime or 0) < 0.5 then return false end
 		end
-
-		if tick() - (store.silasAbilityTime or 0) < 2.2 then return false end
-		if tick() - (store.terraStompTime or 0) < 0.7 then return false end
-		if tick() - (store.terraKickTime or 0) < 0.5 then return false end
 
 		local sword = store.hand
 		if not sword or not sword.tool or not isMeleeWeapon(sword.tool.Name) then
@@ -10959,6 +10977,7 @@ run(function()
 				Killaura:Clean(vapeEvents.EntityDamageEvent.Event:Connect(kaDbgHit))
 
 				startKillauraFireLoop()
+				setSwingBuffer(not (LegitAura and LegitAura.Enabled))
 
 				if Animation and Animation.Enabled and not (identifyexecutor and table.find({'Argon', 'Delta'}, ({identifyexecutor()})[1])) then
 					task.spawn(function()
@@ -11119,8 +11138,11 @@ run(function()
 
 						if shouldSwing or isLegitAura then
 							if not fhBusy and not regentBusy and store.hand and store.hand.tool ~= sword.tool and (tick() - (store._kaSwitch or 0)) > 0.25 then
-								store._kaSwitch = tick()
-								switchItem(sword.tool, 0)
+								local heldMeta = bedwars.ItemMeta and bedwars.ItemMeta[store.hand.tool.Name]
+								if not ((heldMeta and heldMeta.consumable) or store.hand.tool.Name:lower():find('potion')) then
+									store._kaSwitch = tick()
+									switchItem(sword.tool, 0)
+								end
 							end
 
 							if chosen then
@@ -11166,6 +11188,7 @@ run(function()
 				stopAutoShootLoop()
 				stopKillauraFireLoop()
 				stopUseKitsLoop()
+				setSwingBuffer(false)
 				store.KillauraTarget = nil
 				if inputService.TouchEnabled then
 					pcall(function() lplr.PlayerGui.MobileUI['2'].Visible = true end)
@@ -11285,7 +11308,10 @@ run(function()
 	})
 	LegitAura = Killaura:CreateToggle({
 		Name = 'Swing only',
-		Tooltip = 'only swings when yu swing manually'
+		Tooltip = 'only swings when yu swing manually',
+		Function = function(enabled)
+			if Killaura.Enabled then setSwingBuffer(not enabled) end
+		end
 	})
 	AirHit = Killaura:CreateToggle({
 		Name = 'Air Hits',
@@ -11318,6 +11344,11 @@ run(function()
 		local availSince = 0
 		while _watchersActive and vape.Loaded do
 			task.wait(0.05)
+			if not (Killaura.Enabled and AttackCheck and AttackCheck.Enabled) then
+				wasAvailable = false
+				availSince = 0
+				continue
+			end
 			if bedwars.AbilityController then
 				local ok, nowAvailable = pcall(bedwars.AbilityController.canUseAbility, bedwars.AbilityController, 'rebellion_shield')
 				if ok then
@@ -11339,6 +11370,11 @@ run(function()
 		local stompSince, kickSince = 0, 0
 		while _watchersActive and vape.Loaded do
 			task.wait(0.05)
+			if not (Killaura.Enabled and AttackCheck and AttackCheck.Enabled) then
+				wasStomp, wasKick = false, false
+				stompSince, kickSince = 0, 0
+				continue
+			end
 			if bedwars.AbilityController then
 				local ok1, nowStomp = pcall(bedwars.AbilityController.canUseAbility, bedwars.AbilityController, 'BLOCK_STOMP')
 				local ok2, nowKick = pcall(bedwars.AbilityController.canUseAbility, bedwars.AbilityController, 'BLOCK_KICK')
