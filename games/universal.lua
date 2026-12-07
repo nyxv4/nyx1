@@ -242,6 +242,15 @@ vape.Libraries.whitelist = whitelist
 vape.Libraries.prediction = prediction
 vape.Libraries.hash = hash
 vape.Libraries.fovcircle = fovcircle
+pcall(function()
+	local aimCore = loadstring(downloadFile('NYX/libraries/Core.lua'), 'aimcore')()
+	vape.Libraries.aimcore = aimCore
+	vape.Libraries.aimshake = loadstring(downloadFile('NYX/libraries/AimShake.lua'), 'aimshake')()
+	vape.Libraries.hitboxlib = loadstring(downloadFile('NYX/libraries/Hitbox.lua'), 'hitboxlib')()
+	vape.Libraries.silentaimlib = loadstring(downloadFile('NYX/libraries/SilentAim.lua'), 'silentaimlib')(aimCore)
+	vape.Libraries.projectileaimlib = loadstring(downloadFile('NYX/libraries/ProjectileAim.lua'), 'projectileaimlib')(aimCore)
+	vape.Libraries.killauraLib = loadstring(downloadFile('NYX/libraries/Killaura.lua'), 'killauraLib')(aimCore)
+end)
 vape.Libraries.auraanims = {
 	Normal = {
 		{CFrame = CFrame.new(-0.17, -0.14, -0.12) * CFrame.Angles(math.rad(-53), math.rad(50), math.rad(-64)), Time = 0.1},

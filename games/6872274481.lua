@@ -3494,6 +3494,7 @@ run(function()
 	local shakeTime = 0
 	local shakeSeed = rng:NextNumber() * 1000
 	local shakeLevel = 0
+	local lastAimGoal = nil
 
 	local function getAimAlpha(speedVal, smoothVal, dt)
 		local baseAlpha = math.clamp(speedVal * 0.025, 0.005, 0.98)
@@ -3598,12 +3599,30 @@ run(function()
 					shakeLevel += (target - shakeLevel) * (1 - math.exp(-rate * dt))
 					if shakeLevel < 0.001 and target == 0 then shakeLevel = 0 end
 					if shakeLevel <= 0.001 or not ShakeStrength or ShakeStrength.Value <= 0 then return end
-					local t = shakeTime * (ShakeSpeed and ShakeSpeed.Value or 2.5)
-					local amp = math.rad(ShakeStrength.Value * 0.5 * shakeLevel)
-					local yaw = math.noise(t, shakeSeed, 0) * amp
-					local pitch = math.noise(shakeSeed, t * 0.9, 0) * amp
-					local roll = math.noise(t * 0.7, shakeSeed * 0.7, 0) * amp * 0.4
-					gameCamera.CFrame = gameCamera.CFrame * CFrame.Angles(pitch, yaw, roll)
+					local ampDeg = ShakeStrength.Value * 0.5 * shakeLevel
+					local applied = false
+					local shakeLib = vape.Libraries and vape.Libraries.aimshake
+					if shakeLib and lastAimGoal then
+						local ok, result = pcall(shakeLib.compute, gameCamera, lastAimGoal, dt, {
+							ShakeAmp = ampDeg,
+							RollAmp = ampDeg * 0.4,
+							ShakeSpeed = (ShakeSpeed and ShakeSpeed.Value or 2.5),
+							MaxOffAxis = 10,
+							Smooth = 20,
+						})
+						if ok and result then
+							gameCamera.CFrame = result
+							applied = true
+						end
+					end
+					if not applied then
+						local t = shakeTime * (ShakeSpeed and ShakeSpeed.Value or 2.5)
+						local amp = math.rad(ampDeg)
+						local yaw = math.noise(t, shakeSeed, 0) * amp
+						local pitch = math.noise(shakeSeed, t * 0.9, 0) * amp
+						local roll = math.noise(t * 0.7, shakeSeed * 0.7, 0) * amp * 0.4
+						gameCamera.CFrame = gameCamera.CFrame * CFrame.Angles(pitch, yaw, roll)
+					end
 				end)
 				runService:BindToRenderStep(aimBindName, Enum.RenderPriority.Camera.Value + 1, (function(dt)
 					dt = math.min(dt, 1 / 30)
@@ -3781,6 +3800,7 @@ run(function()
 						aimReactAt = tick() + 0.04 + rng:NextNumber() * 0.05
 					end
 
+					lastAimGoal = aimPosition
 					local camCF = gameCamera.CFrame
 					local aimDelta = aimPosition - camCF.Position
 					if aimDelta.Magnitude < 0.01 then return end
@@ -4732,6 +4752,7 @@ end
 	local fireRemoteResolved
 	local fireRemoteObject
 	local clientHooked
+	local saCoreTarget, saCorePart = nil, nil
 	local circleLibrary = vape.Libraries and vape.Libraries.fovcircle
 
 	local function locateLaunch(args)
@@ -4942,6 +4963,37 @@ end
 		local gravity = tonumber(meta.gravitationalAcceleration)
 		if gravity == nil then gravity = 196.2 end
 		if gravity < 1 then gravity = 0 end
+
+		local coreLib = vape.Libraries and vape.Libraries.aimcore
+		if coreLib and saCorePart and saCorePart.Parent then
+			local hitboxModule = vape.Modules and vape.Modules['Projectile Hitbox']
+			local hbSize = store.projHitboxSize and store.projHitboxSize.X or nil
+			if hbSize and hbSize <= 0 then hbSize = nil end
+			local ok, point = pcall(function()
+				return coreLib.aimPoint(origin, saCorePart, {
+					AimPart = TargetPart.Value == 'Head' and 'Head' or 'HumanoidRootPart',
+					FOV = FOV.Value,
+					StickyMult = 1.35,
+					TeamCheck = true,
+					WallCheck = Targets.Walls.Enabled,
+					HitboxThroughWalls = (hitboxModule and hitboxModule.Enabled) or false,
+					HitboxSize = hbSize,
+					HitChance = 100,
+					MinRayLength = 100,
+					MaxDistance = Range.Value,
+					PingLeadScale = (Prediction and Prediction.Value) or 1,
+					hasProjectile = true,
+					ProjectileSpeed = sendSpeed,
+					Gravity = gravity,
+				})
+			end)
+			if ok and point then
+				diagTarget = (saCoreTarget and saCoreTarget.Name) or 'target'
+				diagReason = 'redirected at '..tostring(diagTarget)
+				diagShot = string.format('%.0f studs/s', sendSpeed)
+				return CFrame.lookAt(origin, point).LookVector * sendSpeed, velocityIndex, sendDraw
+			end
+		end
 
 		local map = workspace:FindFirstChild('Map')
 		if map ~= rayCheck.FilterDescendantsInstances[1] then
@@ -5231,6 +5283,38 @@ end
 				end
 				installClientHooks()
 
+				saCoreTarget, saCorePart = nil, nil
+				SilentAim:Clean(runService.Heartbeat:Connect(function()
+					local lib = vape.Libraries and vape.Libraries.aimcore
+					if not lib then return end
+					pcall(function()
+						lib.updatePing()
+						local hitboxModule = vape.Modules and vape.Modules['Projectile Hitbox']
+						local hbSize = store.projHitboxSize and store.projHitboxSize.X or nil
+						if hbSize and hbSize <= 0 then hbSize = nil end
+						local target, part = lib.pickTarget({
+							AimPart = TargetPart.Value == 'Head' and 'Head' or 'HumanoidRootPart',
+							FOV = FOV.Value,
+							StickyMult = 1.35,
+							TeamCheck = true,
+							WallCheck = Targets.Walls.Enabled,
+							HitboxThroughWalls = (hitboxModule and hitboxModule.Enabled) or false,
+							HitboxSize = hbSize,
+							HitChance = 100,
+							MinRayLength = 100,
+							MaxDistance = Range.Value,
+							PingLeadScale = (Prediction and Prediction.Value) or 1,
+							hasProjectile = false,
+							ProjectileSpeed = 0,
+							Gravity = 0,
+						}, saCoreTarget)
+						saCoreTarget, saCorePart = target, part
+						if part then
+							lib.sample(part)
+						end
+					end)
+				end))
+
 				if not namecallHooked then
 					namecallHooked = true
 					namecall = hookmetamethod(game, '__namecall', newcclosure(function(...)
@@ -5261,6 +5345,7 @@ end
 				end
 			else
 				lockedRandomPart = nil
+				saCoreTarget, saCorePart = nil, nil
 				table.clear(_saVelHistory)
 				table.clear(_saVelStamp)
 				runFOVCircle(false)
@@ -6528,6 +6613,7 @@ run(function()
 	}
 	local LimbOrder = {'Head', 'Torso', 'Left arm', 'Right arm', 'Left leg', 'Right leg'}
 	local RandomLimb = setmetatable({}, {__mode = 'k'})
+	local paCoreTarget, paCorePart = nil, nil
 
 	local function IsHeadshotProjectile(itemType)
 		if not itemType then return false end
@@ -6637,6 +6723,38 @@ run(function()
 			ArcCheck.FilterDescendantsInstances = {map}
 		end
 		local PartName = PartOption.Value == 'Dynamic' and (IsHeadshotProjectile(Tool and Tool.Name) and 'Head' or 'RootPart') or PartOption.Value
+
+		local coreLib = vape.Libraries and vape.Libraries.aimcore
+		if coreLib and paCorePart and paCorePart.Parent then
+			local hitboxModule = vape.Modules and vape.Modules['Projectile Hitbox']
+			local hbSize = store.projHitboxSize and store.projHitboxSize.X or nil
+			if hbSize and hbSize <= 0 then hbSize = nil end
+			local ok, result = pcall(function()
+				local point = coreLib.aimPoint(PositionFrom, paCorePart, {
+					AimPart = PartName == 'Head' and 'Head' or 'HumanoidRootPart',
+					FOV = FOV.Value,
+					StickyMult = 1.35,
+					TeamCheck = true,
+					WallCheck = Targets.Walls.Enabled,
+					HitboxThroughWalls = (hitboxModule and hitboxModule.Enabled) or false,
+					HitboxSize = hbSize,
+					HitChance = 100,
+					MinRayLength = 100,
+					MaxDistance = Distance.Value,
+					PingLeadScale = 1,
+					hasProjectile = true,
+					ProjectileSpeed = Speed,
+					Gravity = Gravity,
+				})
+				if point then
+					return CFrame.lookAt(PositionFrom, point).LookVector * Speed
+				end
+				return nil
+			end)
+			if ok and typeof(result) == 'Vector3' then
+				return result
+			end
+		end
 
 		local function Solve(Ent)
 			if not Ent.Character or not Ent.RootPart then
@@ -6789,12 +6907,45 @@ run(function()
 					controller.calculateImportantLaunchValues = Old
 				end
 				Old, Hook = nil, nil
+				paCoreTarget, paCorePart = nil, nil
 				if CircleObject then
 					CircleObject.Visible = false
 				end
 				return
 			end
 			vape.Libraries.projectileaim.Install()
+
+			paCoreTarget, paCorePart = nil, nil
+			ProjectileAimbot:Clean(runService.Heartbeat:Connect(function()
+				local lib = vape.Libraries and vape.Libraries.aimcore
+				if not lib then return end
+				pcall(function()
+					lib.updatePing()
+					local hitboxModule = vape.Modules and vape.Modules['Projectile Hitbox']
+					local hbSize = store.projHitboxSize and store.projHitboxSize.X or nil
+					if hbSize and hbSize <= 0 then hbSize = nil end
+					local target, part = lib.pickTarget({
+						AimPart = 'HumanoidRootPart',
+						FOV = FOV.Value,
+						StickyMult = 1.35,
+						TeamCheck = true,
+						WallCheck = Targets.Walls.Enabled,
+						HitboxThroughWalls = (hitboxModule and hitboxModule.Enabled) or false,
+						HitboxSize = hbSize,
+						HitChance = 100,
+						MinRayLength = 100,
+						MaxDistance = Distance.Value,
+						PingLeadScale = 1,
+						hasProjectile = false,
+						ProjectileSpeed = 0,
+						Gravity = 0,
+					}, paCoreTarget)
+					paCoreTarget, paCorePart = target, part
+					if part then
+						lib.sample(part)
+					end
+				end)
+			end))
 
 			if CircleObject then
 				CircleObject.Visible = true
@@ -7290,6 +7441,7 @@ run(function()
 
 	local function updateSize(val)
 		hitboxSize = Vector3.new(3, 6, 3) + Vector3.one * ((val or 0) / 5)
+		store.projHitboxSize = hitboxSize
 		for _, part in pairs(objects) do
 			part.Size = hitboxSize
 		end
@@ -10825,8 +10977,21 @@ run(function()
 		if not tchar or not tchar.PrimaryPart then return false end
 		local selfPos = entitylib.character.RootPart.Position
 		local targetPos = tchar.PrimaryPart.Position
+		local kaPad = 0
+		local coreLib = vape.Libraries and vape.Libraries.aimcore
+		if coreLib then
+			pcall(function()
+				coreLib.sample(tchar.PrimaryPart)
+				local velocity = coreLib.motion(tchar.PrimaryPart)
+				kaPad = math.min(4, coreLib.oneWay() * (entitylib.character.RootPart.AssemblyLinearVelocity.Magnitude + 16))
+				local predicted = targetPos + velocity * coreLib.oneWay()
+				if coreLib.finite(predicted) then
+					targetPos = predicted
+				end
+			end)
+		end
 		local dist = (targetPos - selfPos).Magnitude
-		if dist > AttackRange.Value + 0 then return false end
+		if dist > AttackRange.Value + kaPad then return false end
 
 		if AirHit and AirHit.Enabled and AirHitsChance and AirHitsChance.Value < 100 then
 			local hum = tchar:FindFirstChildOfClass('Humanoid')
@@ -10898,6 +11063,11 @@ run(function()
 		killauraFireLoop = task.spawn(function()
 			while Killaura and Killaura.Enabled do
 				runService.Heartbeat:Wait()
+
+				local corePingLib = vape.Libraries and vape.Libraries.aimcore
+				if corePingLib then
+					pcall(corePingLib.updatePing)
+				end
 
 				local sword, meta = getAttackData()
 				local fury = furyMultiplier() < 1
