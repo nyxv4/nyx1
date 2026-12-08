@@ -44,7 +44,6 @@ local getfontsize = vape.Libraries.getfontsize
 local getcustomasset = vape.Libraries.getcustomasset
 local nyxcore = vape.Libraries.nyxcore
 local nyxhitbox = vape.Libraries.hitbox
-local nyxkillaura = vape.Libraries.killaura
 local nyxaimshake = vape.Libraries.aimshake
 
 local store = {
@@ -2302,7 +2301,6 @@ run(function()
 	local Particles, Boxes = {}, {}
 	local anims, AnimDelay, AnimTween, armC0 = vape.Libraries.auraanims, tick()
 	local AttackRemote = {FireServer = function() end}
-	local killauracfg, nyxka
 	task.spawn(function()
 		AttackRemote = bedwars.Client:Get(remotes.AttackEntity).instance
 	end)
@@ -2335,13 +2333,6 @@ run(function()
 		Name = 'Killaura',
 		Function = function(callback)
 			if callback then
-				nyxka = false
-				if nyxkillaura and killauracfg then
-					nyxka = pcall(function()
-						nyxkillaura.start(killauracfg)
-					end)
-				end
-
 				if inputService.TouchEnabled then
 					pcall(function()
 						lplr.PlayerGui.MobileUI['2'].Visible = Limit.Enabled
@@ -2439,7 +2430,7 @@ run(function()
 								if not Attacking then
 									Attacking = true
 									store.KillauraTarget = v
-									if not nyxka and not Swing.Enabled and AnimDelay < tick() and not LegitAura.Enabled then
+									if not Swing.Enabled and AnimDelay < tick() and not LegitAura.Enabled then
 										AnimDelay = tick() + (meta.sword.respectAttackSpeedForEffects and meta.sword.attackSpeed or math.max(ChargeTime.Value, 0.11))
 										bedwars.SwordController:playSwordEffect(meta, false)
 										if meta.displayName:find(' Scythe') then
@@ -2452,7 +2443,6 @@ run(function()
 									end
 								end
 
-								if nyxka then continue end
 								if delta.Magnitude > AttackRange.Value then continue end
 								if delta.Magnitude < 14.4 and (tick() - swingCooldown) < math.max(ChargeTime.Value, 0.02) then continue end
 
@@ -2510,10 +2500,6 @@ run(function()
 					task.wait(1 / UpdateRate.Value)
 				until not Killaura.Enabled
 			else
-				if nyxkillaura then
-					pcall(nyxkillaura.stop)
-				end
-				nyxka = false
 				store.KillauraTarget = nil
 				for _, v in Boxes do
 					v.Adornee = nil
@@ -2782,68 +2768,6 @@ run(function()
 		Name = 'Swing only',
 		Tooltip = 'Only attacks while swinging manually'
 	})
-	killauracfg = setmetatable({
-		hasAttack = true,
-		Margin = 0.004,
-		MinInterval = 0.05,
-		MaxBurst = 2,
-		MaxPad = 4,
-		AssumedEnemySpeed = 16,
-		TeamCheck = true,
-		Attack = function(player, predictedPos)
-			if not entitylib.isAlive then return end
-			if Mouse.Enabled and not inputService:IsMouseButtonPressed(0) then return end
-			if GUI.Enabled and bedwars.AppController:isLayerOpen(bedwars.UILayers.MAIN) then return end
-			local sword = Limit.Enabled and store.hand or store.tools.sword
-			if not sword or not sword.tool then return end
-			if Limit.Enabled and (store.hand.toolType ~= 'sword' or bedwars.DaoController.chargingMaid) then return end
-			local char = player.Character
-			local actualRoot = char and char.PrimaryPart
-			if not actualRoot then return end
-			local meta = bedwars.ItemMeta[sword.tool.Name]
-			switchItem(sword.tool, 0)
-			local selfpos = entitylib.character.RootPart.Position
-			local targetpos = typeof(predictedPos) == 'Vector3' and predictedPos or actualRoot.Position
-			local delta = targetpos - selfpos
-			local dir = CFrame.lookAt(selfpos, targetpos).LookVector
-			local pos = selfpos + dir * math.max(delta.Magnitude - 14.399, 0)
-			bedwars.SwordController.lastAttack = workspace:GetServerTimeNow()
-			store.attackReach = (delta.Magnitude * 100) // 1 / 100
-			store.attackReachUpdate = tick() + 1
-			AttackRemote:FireServer({
-				weapon = sword.tool,
-				chargedAttack = {chargeRatio = 0},
-				lastSwingServerTimeDelta = 0.5,
-				entityInstance = char,
-				validate = {
-					raycast = {
-						cameraPosition = {value = pos},
-						cursorDirection = {value = dir}
-					},
-					targetPosition = {value = actualRoot.Position},
-					selfPosition = {value = pos}
-				}
-			})
-			if meta and not Swing.Enabled and AnimDelay < tick() and not LegitAura.Enabled then
-				AnimDelay = tick() + (meta.sword.respectAttackSpeedForEffects and meta.sword.attackSpeed or math.max(ChargeTime.Value, 0.11))
-				bedwars.SwordController:playSwordEffect(meta, false)
-				if meta.displayName:find(' Scythe') then
-					bedwars.ScytheController:playLocalAnimation()
-				end
-				if vape.ThreadFix then
-					setthreadidentity(8)
-				end
-			end
-		end
-	}, {__index = function(_, k)
-		if k == 'Cooldown' then
-			local sword = Limit.Enabled and store.hand or store.tools.sword
-			local meta = sword and sword.tool and bedwars.ItemMeta[sword.tool.Name]
-			return (meta and meta.sword and meta.sword.attackSpeed) or math.max(ChargeTime.Value, 0.11)
-		end
-		if k == 'Range' then return AttackRange.Value end
-		if k == 'Priority' then return Sort.Value == 'Damage' and 'Health' or 'Distance' end
-	end})
 end)
 	
 run(function()

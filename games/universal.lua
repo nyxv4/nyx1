@@ -239,9 +239,9 @@ local whitelist = {
 	localprio = 0,
 	said = {}
 }
-local function loadNyxLib(name, ...)
+local function loadNyxLib(name, core)
 	local suc, res = pcall(function()
-		return loadstring(downloadFile('newvape/libraries/'..name..'.lua'), name)(...)
+		return loadstring(downloadFile('newvape/libraries/'..name..'.lua'), name)(core)
 	end)
 	if not suc then
 		warn('[nyx] failed to load '..name..' library: '..tostring(res))
