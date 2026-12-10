@@ -5005,23 +5005,34 @@ end
 		end
 		_saVelStamp[_velKey] = _velNow
 
-		local calc, _, travelTime = prediction.SolveTrajectory(
-			origin,
-			sendSpeed * (Prediction and Prediction.Value or 1),
-			gravity,
-			targetPart.Position,
-			rawVel,
-			playerGravity,
-			plr.HipHeight,
-			plr.Jumping and 42.6 or nil,
-			rayCheck,
-			nil,
-			plr.RootPart.Position,
-			plr.RootPart,
-			nil,
-			true,
-			TargetPart.Value ~= 'Dynamic' or isHeadshotDynamic(projType)
-		)
+		local foeVel = pearl and Vector3.zero or _saVelHistory[_velKey] or rawVel
+		local foeInAir = (plr.Humanoid and plr.Humanoid.FloorMaterial == Enum.Material.Air) or math.abs(rawVel.Y) > 0.01
+
+		local function solveAt(part)
+			return prediction.SolveTrajectory(
+				origin,
+				sendSpeed * (Prediction and Prediction.Value or 1),
+				gravity,
+				part.Position,
+				foeVel,
+				playerGravity,
+				plr.HipHeight,
+				plr.Jumping and 42.6 or nil,
+				rayCheck,
+				foeInAir,
+				plr.RootPart.Position,
+				plr.RootPart,
+				nil,
+				true,
+				TargetPart.Value ~= 'Dynamic' or isHeadshotDynamic(projType)
+			)
+		end
+
+		local calc, _, travelTime = solveAt(targetPart)
+		if not calc and targetPart ~= plr.RootPart then
+			targetPart = plr.RootPart
+			calc, _, travelTime = solveAt(targetPart)
+		end
 		if not calc then
 			diagReason = 'no ballistic solution to '..diagTarget
 			return
@@ -14069,19 +14080,21 @@ run(function()
 	end
 
 	local function scanBed(bed)
-		table.clear(Layout)
 		local center = bedPosition(bed)
 		if not center then
 			return
 		end
+
+		local present = {}
 		for _, v in store.blocks do
-			if v:IsA('BasePart') and not v:HasTag('bed') and (v.Position - center).Magnitude <= Radius.Value then
+			if v:IsA('BasePart') and not v:HasTag('bed') and v:IsDescendantOf(workspace) and (v.Position - center).Magnitude <= Radius.Value then
 				Layout[v.Position] = v.Name
+				present[v.Position] = v.Name
 			end
 		end
 
 		local holes = {}
-		for position, name in Layout do
+		for position, name in present do
 			for _, offset in Adjacent do
 				local cell = position + offset
 				if Layout[cell] or holes[cell] or getPlacedBlock(cell) then
@@ -14090,7 +14103,7 @@ run(function()
 
 				local walls = 0
 				for _, side in Adjacent do
-					if Layout[cell + side] then
+					if present[cell + side] then
 						walls += 1
 					end
 				end
@@ -14104,6 +14117,19 @@ run(function()
 		for position, name in holes do
 			Layout[position] = name
 		end
+	end
+
+	local function blockNameAt(world)
+		local block = getPlacedBlock(world)
+		if block then
+			return block.Name
+		end
+		for _, v in store.blocks do
+			if v:IsA('BasePart') and (v.Position - world).Magnitude < 1.5 then
+				return v.Name
+			end
+		end
+		return nil
 	end
 
 	BedPatcher = vape.Categories.World:CreateModule({
@@ -14128,15 +14154,18 @@ run(function()
 
 				BedPatcher:Clean(vapeEvents.BreakBlockEvent.Event:Connect(function(blockTable)
 					local player = blockTable.player
-					if player and (player == lplr or player:GetAttribute('Team') == lplr:GetAttribute('Team')) then
-						local ref = blockTable.blockRef and blockTable.blockRef.blockPosition
-						if ref then
-							local world = ref * 3
-							if not Layout[world] and Layout[ref] then
-								world = ref
-							end
-							Layout[world] = nil
-						end
+					local ref = blockTable.blockRef and blockTable.blockRef.blockPosition
+					if not player or not ref then return end
+					local world = ref * 3
+					if not Layout[world] and Layout[ref] then
+						world = ref
+					end
+					if player == lplr or player:GetAttribute('Team') == lplr:GetAttribute('Team') then
+						Layout[world] = nil
+					else
+						local bedPos = bed and bedPosition(bed) or nil
+						if not bedPos or (world - bedPos).Magnitude > Radius.Value + 4 then return end
+						Layout[world] = Layout[world] or blockNameAt(world) or ''
 					end
 				end))
 
@@ -14146,11 +14175,10 @@ run(function()
 					if found ~= bed then
 						bed = found
 						failures = 0
+						table.clear(Layout)
 						if bed then
 							scanBed(bed)
 							lastScan = tick()
-						else
-							table.clear(Layout)
 						end
 					end
 
@@ -14169,8 +14197,9 @@ run(function()
 							end
 						end
 
+						local bedPos = bedPosition(bed) or localPosition
 						table.sort(holes, function(a, b)
-							return (a[1] - localPosition).Magnitude < (b[1] - localPosition).Magnitude
+							return (a[1] - bedPos).Magnitude < (b[1] - bedPos).Magnitude
 						end)
 
 						for _, v in holes do
