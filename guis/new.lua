@@ -4405,8 +4405,10 @@ function mainapi:CreateCategoryList(categorysettings)
 				if ind then
 					if val ~= 'default' then
 						table.remove(mainapi.Profiles, ind)
-						if isfile('newvape/profiles/'..val..mainapi.Place..'.txt') and delfile then
-							delfile('newvape/profiles/'..val..mainapi.Place..'.txt')
+						for _, path in {'newvape/profiles/'..val..mainapi.Place..'.txt', 'newvape/configs/'..val..mainapi.Place..'.json', 'newvape/configs/'..val..'.json'} do
+							if isfile(path) and delfile then
+								delfile(path)
+							end
 						end
 					end
 				else
@@ -5360,6 +5362,242 @@ function mainapi:CreateNotification(title, text, duration, type)
 	end)
 end
 
+--[[
+	Configs
+]]
+local configFolder = 'newvape/configs'
+if makefolder and (not isfolder or not isfolder(configFolder)) then
+	pcall(makefolder, configFolder)
+end
+
+local function getConfigPath(profile)
+	return configFolder..'/'..profile..mainapi.Place..'.json'
+end
+
+local function getImportPath(profile)
+	return configFolder..'/'..profile..'.json'
+end
+
+local function getLegacyProfilePath(profile)
+	return 'newvape/profiles/'..profile..mainapi.Place..'.txt'
+end
+
+local function refreshConfigProfiles()
+	local profiles, seen = {}, {}
+	local function addProfile(name, bind)
+		name = type(name) == 'string' and name:gsub('^%s*(.-)%s*$', '%1') or ''
+		if name ~= '' and not seen[name] then
+			seen[name] = true
+			table.insert(profiles, {Name = name, Bind = bind or {}})
+		end
+	end
+
+	for _, profile in mainapi.Profiles do
+		addProfile(profile.Name, profile.Bind)
+	end
+
+	if listfiles then
+		local suc, files = pcall(listfiles, configFolder)
+		if suc then
+			local suffix = tostring(mainapi.Place)
+			for _, path in files do
+				local file = tostring(path):gsub('\\', '/')
+				local name = file:match('/([^/]+)%.json$')
+				if name then
+					if name:sub(-#suffix) == suffix then
+						name = name:sub(1, -#suffix - 1)
+					end
+					addProfile(name)
+				end
+			end
+		end
+	end
+
+	addProfile('default')
+	table.sort(profiles, function(a, b)
+		if a.Name == 'default' then return true end
+		if b.Name == 'default' then return false end
+		return a.Name:lower() < b.Name:lower()
+	end)
+	mainapi.Profiles = profiles
+	return profiles
+end
+
+local function hexToHsv(hex)
+	hex = tostring(hex or ''):gsub('#', '')
+	local r = (tonumber(hex:sub(1, 2), 16) or 255) / 255
+	local g = (tonumber(hex:sub(3, 4), 16) or 255) / 255
+	local b = (tonumber(hex:sub(5, 6), 16) or 255) / 255
+	local max, min = math.max(r, g, b), math.min(r, g, b)
+	local delta = max - min
+	local hue = 0
+	if delta > 0 then
+		if max == r then
+			hue = ((g - b) / delta) % 6
+		elseif max == g then
+			hue = (b - r) / delta + 2
+		else
+			hue = (r - g) / delta + 4
+		end
+		hue = hue / 6
+	end
+	return hue, max == 0 and 0 or delta / max, max
+end
+
+local foreignMap = {
+	ragebot_enabled = {Module = 'Killaura', Kind = 'module'},
+	silent_toggle = {Module = 'SilentAim', Kind = 'module'},
+	aimbot_toggle = {Module = 'AimAssist', Kind = 'module'},
+	triggerbot_enabled = {Module = 'TriggerBot', Kind = 'module'},
+	exploits_full_auto = {Module = 'AutoClicker', Kind = 'module'},
+	movement_fly = {Module = 'Fly', Kind = 'module'},
+	movement_velocity = {Module = 'Speed', Kind = 'module'},
+	movement_noclip = {Module = 'Phase', Kind = 'module'},
+	movement_double_jump_height = {Module = 'HighJump', Kind = 'module'},
+	esp_name = {Module = 'NameTags', Kind = 'module'},
+	esp_healthbar = {Module = 'Health', Kind = 'module'},
+	esp_chams = {Module = 'Chams', Kind = 'module'},
+	target_tracer = {Module = 'Tracers', Kind = 'module'},
+	target_highlight = {Module = 'Killaura', Option = 'Show target', Kind = 'toggle'},
+	anti_aim_enabled = {Module = 'SpinBot', Kind = 'module'},
+	animation_player_enabled = {Module = 'AnimationPlayer', Kind = 'module'},
+	chat_spam_enabled = {Module = 'ChatSpammer', Kind = 'module'},
+	camera_fov_changer = {Module = 'FOV', Kind = 'module', Legit = true},
+	atmosphere_enabled = {Module = 'Atmosphere', Kind = 'module', Legit = true},
+	name_spoofer = {Module = 'Disguise', Kind = 'module', Legit = true},
+	esp_box = {Module = 'ESP', Option = 'Bounding Box', Kind = 'toggle', Enable = true},
+	esp_fill = {Module = 'ESP', Option = 'Filled', Kind = 'toggle'},
+	esp_skeleton = {Module = 'ESP', Option = 'Mode', Kind = 'const', Const = 'Skeleton', Enable = true},
+	esp_show_team = {Module = 'ESP', Option = 'Priority Only', Kind = 'invtoggle'},
+	esp_distance = {Module = 'NameTags', Option = 'Distance', Kind = 'toggle'},
+	silent_showfov = {Module = 'SilentAim', Option = 'Range Circle', Kind = 'toggle'},
+	silent_fov_fill = {Module = 'SilentAim', Option = 'Circle Filled', Kind = 'toggle'},
+	aimbot_showfov = {Module = 'AimAssist', Option = 'Range Circle', Kind = 'toggle'},
+	aimbot_fov_fill = {Module = 'AimAssist', Option = 'Circle Filled', Kind = 'toggle'},
+	silent_hitchance = {Module = 'SilentAim', Option = 'Hit Chance', Kind = 'slider'},
+	silent_radius = {Module = 'SilentAim', Option = 'Range', Kind = 'slider'},
+	aimbot_radius = {Module = 'AimAssist', Option = 'FOV', Kind = 'slider'},
+	aimbot_smoothing = {Module = 'AimAssist', Option = 'Speed', Kind = 'slider'},
+	movement_flyvalue = {Module = 'Fly', Option = 'Speed', Kind = 'slider'},
+	movement_velocityvalue = {Module = 'Speed', Option = 'Speed', Kind = 'slider'},
+	movement_double_jump_height_multiplier = {Module = 'HighJump', Option = 'Velocity', Kind = 'slider'},
+	triggerbot_max_distance = {Module = 'TriggerBot', Option = 'Distance', Kind = 'slider'},
+	triggerbot_shoot_delay = {Module = 'TriggerBot', Option = 'Next Shot Delay', Kind = 'slider'},
+	exploits_firerate = {Module = 'AutoClicker', Option = 'CPS', Kind = 'slider'},
+	lighting_number_ClockTime = {Module = 'TimeChanger', Option = 'Time', Kind = 'slider', Legit = true},
+	camera_fov_changer_amount = {Module = 'FOV', Option = 'FOV', Kind = 'slider', Legit = true},
+	animation_player_speed = {Module = 'AnimationPlayer', Option = 'Speed', Kind = 'slider'},
+	targeting_part = {Module = 'AimAssist', Option = 'Part', Kind = 'dropdown'},
+	targeting_visibleonly = {Module = 'SilentAim', Option = 'Targets', Kind = 'targets'},
+	animation_player_value = {Module = 'AnimationPlayer', Option = 'Animation', Kind = 'dropdown'},
+	ragebot_keybind = {Module = 'Killaura', Kind = 'bind'},
+	silent_keybind = {Module = 'SilentAim', Kind = 'bind'},
+	aimbot_keybind = {Module = 'AimAssist', Kind = 'bind'},
+	triggerbot_keybind = {Module = 'TriggerBot', Kind = 'bind'},
+	movement_flykeybind = {Module = 'Fly', Kind = 'bind'},
+	movement_velocitykeybind = {Module = 'Speed', Kind = 'bind'},
+	movement_noclipkeybind = {Module = 'Phase', Kind = 'bind'},
+	animation_player_keybind = {Module = 'AnimationPlayer', Kind = 'bind'},
+	MenuKeybind = {Kind = 'guibind'},
+	esp_box_color1 = {Module = 'ESP', Option = 'Player Color', Kind = 'color'},
+	esp_name_color1 = {Module = 'NameTags', Option = 'Player Color', Kind = 'color'},
+	esp_chams_color = {Module = 'Chams', Option = 'Color', Kind = 'color'},
+	esp_chams_color2 = {Module = 'Chams', Option = 'Outline Color', Kind = 'color'},
+	silent_fill_color1 = {Module = 'SilentAim', Option = 'Circle Color', Kind = 'color'},
+	aimbot_fill_color1 = {Module = 'AimAssist', Option = 'Circle Color', Kind = 'color'},
+	target_tracer_customization = {Module = 'Tracers', Option = 'Player Color', Kind = 'color'},
+	name_spoofer_name = {Module = 'Disguise', Option = 'Disguise', Kind = 'text', Legit = true},
+	chat_spam_text = {Module = 'ChatSpammer', Option = 'Lines', Kind = 'textlist'}
+}
+
+local function convertForeignConfig(data)
+	local savedata = {Modules = {}, Categories = {}, Legit = {}}
+	local entries = {}
+	for _, obj in data.objects do
+		if type(obj) == 'table' and obj.idx then
+			entries[obj.idx] = obj
+		end
+	end
+
+	local applied = 0
+	local function apply(module, legit)
+		local tab = legit and savedata.Legit or savedata.Modules
+		local m = tab[module]
+		if not m then
+			m = {Enabled = false, Bind = {}, Options = {}}
+			tab[module] = m
+		end
+		m.Options = m.Options or {}
+		return m
+	end
+
+	for idx, map in foreignMap do
+		local obj = entries[idx]
+		if obj then
+			local val = obj.value
+			local kind = map.Kind
+			if kind == 'module' then
+				apply(map.Module, map.Legit).Enabled = val == true
+			elseif kind == 'bind' then
+				local key = type(val) == 'string' and val:gsub('Enum%.KeyCode%.', '') or ''
+				apply(map.Module, map.Legit).Bind = key ~= '' and {key} or {}
+			elseif kind == 'guibind' then
+				local key = type(val) == 'string' and val:gsub('Enum%.KeyCode%.', '') or ''
+				if key ~= '' then
+					savedata.Keybind = {key}
+				end
+			elseif kind == 'const' then
+				if val then
+					local m = apply(map.Module, map.Legit)
+					m.Options[map.Option] = {Value = map.Const}
+					if map.Enable then
+						m.Enabled = true
+					end
+				end
+			elseif kind == 'toggle' then
+				local m = apply(map.Module, map.Legit)
+				m.Options[map.Option] = {Enabled = val == true}
+				if map.Enable and val == true then
+					m.Enabled = true
+				end
+			elseif kind == 'invtoggle' then
+				apply(map.Module, map.Legit).Options[map.Option] = {Enabled = val ~= true}
+			elseif kind == 'targets' then
+				apply(map.Module, map.Legit).Options[map.Option] = {Players = true, NPCs = false, Invisible = false, Walls = val == true}
+			elseif kind == 'slider' then
+				apply(map.Module, map.Legit).Options[map.Option] = {Value = tonumber(val) or 0}
+			elseif kind == 'dropdown' or kind == 'text' then
+				apply(map.Module, map.Legit).Options[map.Option] = {Value = tostring(val or '')}
+			elseif kind == 'textlist' then
+				local list = {}
+				if type(val) == 'table' then
+					for k, v in val do
+						table.insert(list, type(k) == 'number' and v or k)
+					end
+				elseif type(val) == 'string' then
+					for line in val:gmatch('[^\r\n]+') do
+						table.insert(list, line)
+					end
+				end
+				apply(map.Module, map.Legit).Options[map.Option] = {List = list, ListEnabled = table.clone(list)}
+			elseif kind == 'color' then
+				local h, s, v = hexToHsv(val)
+				apply(map.Module, map.Legit).Options[map.Option] = {Hue = h, Sat = s, Value = v, Opacity = 1, Rainbow = false}
+			end
+			applied += 1
+			entries[idx] = nil
+		end
+	end
+
+	return savedata, applied, (function()
+		local skipped = 0
+		for _ in entries do
+			skipped += 1
+		end
+		return skipped
+	end)()
+end
+
 function mainapi:Load(skipgui, profile)
 	if not skipgui then
 		self.GUIColor:SetValue(nil, nil, nil, 4)
@@ -5408,19 +5646,33 @@ function mainapi:Load(skipgui, profile)
 	self.Profiles = guidata.Profiles or {{
 		Name = 'default', Bind = {}
 	}}
+	refreshConfigProfiles()
 	self.Categories.Profiles:ChangeValue()
 	if self.ProfileLabel then
 		self.ProfileLabel.Text = #self.Profile > 10 and self.Profile:sub(1, 10)..'...' or self.Profile
 		self.ProfileLabel.Size = UDim2.fromOffset(getfontsize(self.ProfileLabel.Text, self.ProfileLabel.TextSize, self.ProfileLabel.Font).X + 16, 24)
 	end
 
-	if isfile('newvape/profiles/'..self.Profile..self.Place..'.txt') then
-		local savedata = loadJson('newvape/profiles/'..self.Profile..self.Place..'.txt')
+	local configPath = getConfigPath(self.Profile)
+	if not isfile(configPath) then
+		configPath = isfile(getImportPath(self.Profile)) and getImportPath(self.Profile) or getLegacyProfilePath(self.Profile)
+	end
+
+	if isfile(configPath) then
+		local savedata = loadJson(configPath)
+		if savedata and type(savedata.objects) == 'table' then
+			local applied, skipped
+			savedata, applied, skipped = convertForeignConfig(savedata)
+			self:CreateNotification('Vape', 'Loaded '..self.Profile..' config ('..applied..' applied, '..skipped..' skipped)', 10)
+		end
 		if not savedata then
 			savedata = {Categories = {}, Modules = {}, Legit = {}}
 			self:CreateNotification('Vape', 'Failed to load '..self.Profile..' profile.', 10, 'alert')
 			savecheck = false
 		end
+		savedata.Categories = savedata.Categories or {}
+		savedata.Modules = savedata.Modules or {}
+		savedata.Legit = savedata.Legit or {}
 
 		for i, v in savedata.Categories do
 			local object = self.Categories[i]
@@ -5473,6 +5725,10 @@ function mainapi:Load(skipgui, profile)
 			if v.Position and object.Children then
 				object.Children.Position = UDim2.fromOffset(v.Position.X, v.Position.Y)
 			end
+		end
+
+		if savedata.Keybind then
+			self.Keybind = savedata.Keybind
 		end
 
 		self:UpdateTextGUI(true)
@@ -5596,6 +5852,7 @@ function mainapi:Save(newprofile)
 
 	writefile('newvape/profiles/'..game.GameId..'.gui.txt', httpService:JSONEncode(guidata))
 	writefile('newvape/profiles/'..self.Profile..self.Place..'.txt', httpService:JSONEncode(savedata))
+	writefile(getConfigPath(self.Profile), httpService:JSONEncode(savedata))
 end
 
 function mainapi:SaveOptions(object, savedoptions)
