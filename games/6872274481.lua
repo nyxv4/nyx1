@@ -37790,3 +37790,139 @@ run(function()
 end)
 
 
+run(function()
+	local AnimationGiver
+	local AnimSpeed
+	local animIds = {
+		R15 = {
+			idle = 'rbxassetid://507766666',
+			walk = 'rbxassetid://507777826',
+			run = 'rbxassetid://507767714',
+			jump = 'rbxassetid://507765000',
+			fall = 'rbxassetid://507767968',
+			climb = 'rbxassetid://507765644',
+			swim = 'rbxassetid://913384386',
+			swimidle = 'rbxassetid://913389285'
+		},
+		R6 = {
+			idle = 'rbxassetid://180435571',
+			walk = 'rbxassetid://180426354',
+			run = 'rbxassetid://180426354',
+			jump = 'rbxassetid://125750702',
+			fall = 'rbxassetid://180436148',
+			climb = 'rbxassetid://180436334',
+			swim = 'rbxassetid://180426354',
+			swimidle = 'rbxassetid://180435571'
+		}
+	}
+	local tracks, current, currentName, humanoid = {}, nil, nil, nil
+
+	local function stopAll()
+		for _, track in tracks do
+			pcall(function()
+				track:Stop(0.1)
+				track:Destroy()
+			end)
+		end
+		table.clear(tracks)
+		current, currentName, humanoid = nil, nil, nil
+	end
+
+	local function setup(char)
+		stopAll()
+		if not AnimationGiver.Enabled or not char then return end
+		local hum = char:WaitForChild('Humanoid', 10)
+		if not hum or not AnimationGiver.Enabled or lplr.Character ~= char then return end
+		local animator = hum:FindFirstChildOfClass('Animator') or hum:WaitForChild('Animator', 5)
+		if not animator or not AnimationGiver.Enabled then return end
+		for name, id in animIds[hum.RigType == Enum.HumanoidRigType.R6 and 'R6' or 'R15'] do
+			local anim = Instance.new('Animation')
+			anim.AnimationId = id
+			local ok, track = pcall(animator.LoadAnimation, animator, anim)
+			if ok and track then
+				track.Priority = Enum.AnimationPriority.Core
+				track.Looped = name ~= 'jump'
+				tracks[name] = track
+			end
+		end
+		humanoid = hum
+	end
+
+	local function play(name, speed)
+		local track = tracks[name]
+		if not track then return end
+		if currentName ~= name then
+			if current then
+				current:Stop(0.2)
+			end
+			track:Play(0.2)
+			current, currentName = track, name
+		elseif not track.IsPlaying and track.Looped then
+			track:Play(0.2)
+		end
+		track:AdjustSpeed((speed or 1) * AnimSpeed.Value)
+	end
+
+	local function step()
+		local hum = humanoid
+		if not hum or not hum.Parent or hum.Health <= 0 then return end
+		local root = hum.RootPart
+		local velocity = root and root.AssemblyLinearVelocity or Vector3.zero
+		local flat = (velocity * Vector3.new(1, 0, 1)).Magnitude
+		local state = hum:GetState()
+		if state == Enum.HumanoidStateType.Jumping then
+			play('jump')
+		elseif state == Enum.HumanoidStateType.Freefall then
+			if currentName ~= 'jump' or not current.IsPlaying then
+				play('fall')
+			end
+		elseif state == Enum.HumanoidStateType.Climbing then
+			play('climb', math.max(math.abs(velocity.Y) / 5, 0.1))
+		elseif state == Enum.HumanoidStateType.Swimming then
+			if flat > 1 then
+				play('swim', flat / 10)
+			else
+				play('swimidle')
+			end
+		elseif state == Enum.HumanoidStateType.Seated or state == Enum.HumanoidStateType.Dead or state == Enum.HumanoidStateType.Physics then
+			if current then
+				current:Stop(0.2)
+				current, currentName = nil, nil
+			end
+		elseif flat > 0.5 and hum.MoveDirection.Magnitude > 0 then
+			if flat < 10 then
+				play('walk', flat / 6.4)
+			else
+				play('run', flat / 16)
+			end
+		else
+			play('idle')
+		end
+	end
+
+	AnimationGiver = vape.Categories.Render:CreateModule({
+		Name = 'AnimationGiver',
+		Function = function(callback)
+			if callback then
+				AnimationGiver:Clean(lplr.CharacterAdded:Connect(function(char)
+					task.spawn(setup, char)
+				end))
+				AnimationGiver:Clean(runService.Heartbeat:Connect(function()
+					pcall(step)
+				end))
+				task.spawn(setup, lplr.Character)
+			else
+				stopAll()
+			end
+		end,
+		Tooltip = 'brings back the normal roblox walk, run, jump, fall, climb and idle animations that bedwars turns off'
+	})
+	AnimSpeed = AnimationGiver:CreateSlider({
+		Name = 'Animation Speed',
+		Min = 0.1,
+		Max = 3,
+		Default = 1,
+		Decimal = 10
+	})
+	vape:Clean(stopAll)
+end)
