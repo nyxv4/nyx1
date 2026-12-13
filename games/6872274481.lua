@@ -37982,37 +37982,38 @@ run(function()
 			data.lastTime = now
 		end
 		local state = hum:GetState()
-		if state == Enum.HumanoidStateType.Jumping then
-			play(data, 'jump')
-		elseif state == Enum.HumanoidStateType.Freefall then
-			if data.currentName ~= 'jump' or not data.current.IsPlaying then
-				play(data, 'fall')
+		local grounded = hum.FloorMaterial ~= Enum.Material.Air
+		if state == Enum.HumanoidStateType.Seated or state == Enum.HumanoidStateType.Dead then
+			if data.current then
+				data.current:Stop(0.2)
+				data.current, data.currentName = nil, nil
 			end
-		elseif state == Enum.HumanoidStateType.Climbing then
-			play(data, 'climb', math.max(math.abs(vy) / 5, 0.1))
+		elseif grounded then
+			if flat > 0.5 then
+				if flat < 10 then
+					play(data, 'walk', flat / 6.4)
+				else
+					play(data, 'run', flat / 16)
+				end
+			elseif data.currentName == 'idle' or data.currentName == 'idle2' then
+				data.current:AdjustSpeed(1)
+			else
+				play(data, data.tracks.idle2 and math.random() < 0.1 and 'idle2' or 'idle')
+			end
 		elseif state == Enum.HumanoidStateType.Swimming then
 			if flat > 1 then
 				play(data, 'swim', flat / 10)
 			else
 				play(data, 'swimidle')
 			end
-		elseif state == Enum.HumanoidStateType.Seated or state == Enum.HumanoidStateType.Dead or state == Enum.HumanoidStateType.Physics then
-			if data.current then
-				data.current:Stop(0.2)
-				data.current, data.currentName = nil, nil
-			end
-		elseif flat > 0.5 then
-			if flat < 10 then
-				play(data, 'walk', flat / 6.4)
-			else
-				play(data, 'run', flat / 16)
-			end
-		else
-			if data.currentName == 'idle' or data.currentName == 'idle2' then
-				data.current:AdjustSpeed(1)
-				return
-			end
-			play(data, data.tracks.idle2 and math.random() < 0.1 and 'idle2' or 'idle')
+		elseif state == Enum.HumanoidStateType.Climbing then
+			play(data, 'climb', math.max(math.abs(vy) / 5, 0.1))
+		elseif vy > 1 then
+			play(data, 'jump')
+		elseif vy < -1 then
+			play(data, 'fall')
+		elseif not data.current then
+			play(data, 'idle')
 		end
 	end
 
