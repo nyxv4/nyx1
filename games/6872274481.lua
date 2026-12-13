@@ -37970,8 +37970,17 @@ run(function()
 		local hum = data.hum
 		if not hum or not hum.Parent or hum.Health <= 0 then return end
 		local root = hum.RootPart
-		local velocity = root and root.AssemblyLinearVelocity or Vector3.zero
-		local flat = (velocity * Vector3.new(1, 0, 1)).Magnitude
+		local now = os.clock()
+		local flat, vy = 0, 0
+		if root then
+			if data.lastPos and data.lastTime and now > data.lastTime then
+				local vel = (root.Position - data.lastPos) / math.max(now - data.lastTime, 0.001)
+				flat = (vel * Vector3.new(1, 0, 1)).Magnitude
+				vy = vel.Y
+			end
+			data.lastPos = root.Position
+			data.lastTime = now
+		end
 		local state = hum:GetState()
 		if state == Enum.HumanoidStateType.Jumping then
 			play(data, 'jump')
@@ -37980,7 +37989,7 @@ run(function()
 				play(data, 'fall')
 			end
 		elseif state == Enum.HumanoidStateType.Climbing then
-			play(data, 'climb', math.max(math.abs(velocity.Y) / 5, 0.1))
+			play(data, 'climb', math.max(math.abs(vy) / 5, 0.1))
 		elseif state == Enum.HumanoidStateType.Swimming then
 			if flat > 1 then
 				play(data, 'swim', flat / 10)
@@ -37992,7 +38001,7 @@ run(function()
 				data.current:Stop(0.2)
 				data.current, data.currentName = nil, nil
 			end
-		elseif flat > 0.5 and hum.MoveDirection.Magnitude > 0 then
+		elseif flat > 0.5 then
 			if flat < 10 then
 				play(data, 'walk', flat / 6.4)
 			else
