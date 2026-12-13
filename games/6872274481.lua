@@ -21534,23 +21534,33 @@ run(function()
 	})																								
 end)
 
+getgenv().aeroTeamColors = {
+	[1] = {name = 'blue', color = Color3.fromRGB(85, 150, 255)},
+	[2] = {name = 'orange', color = Color3.fromRGB(255, 150, 50)},
+	[3] = {name = 'pink', color = Color3.fromRGB(255, 100, 200)},
+	[4] = {name = 'yellow', color = Color3.fromRGB(255, 255, 50)},
+	[5] = {name = 'brown', color = Color3.fromRGB(139, 69, 19)},
+	[6] = {name = 'white', color = Color3.fromRGB(255, 255, 255)},
+	[7] = {name = 'cyan', color = Color3.fromRGB(120, 255, 255)},
+	[8] = {name = 'purple', color = Color3.fromRGB(180, 90, 255)},
+}
+
 run(function()
 	local KitRender
-	local LastKitToggle
-	local LastKitCount
-	local LevelToggle
-	local PartyToggle
 	local Players = playersService
 	local player = Players.LocalPlayer
 	local PlayerGui = player:WaitForChild("PlayerGui")
-	local scanThread = nil
-	local retryThread = nil
-	local currentDraft = nil
+	local teamColors = getgenv().aeroTeamColors
+	local PAST_KITS = 4
 	local lastKitCache = {}
 	local lastKitPending = {}
 	local lastKitRetry = {}
-	local partyCache = {}
-	local currentPartyNumbers = {}
+	local pendingCount = 0
+	local savedPos
+	local gui, panel, scroll, listLayout
+	local sections = {}
+	local rows = {}
+	local loop
 
 	local function resolveKitImage(kit)
 		kit = kit or "none"
@@ -21558,41 +21568,11 @@ run(function()
 		return (meta and meta.renderImage) or kitImageIds[kit] or kitImageIds["none"] or ""
 	end
 
-	local function clearLastKitCache()
-		table.clear(lastKitCache)
-		table.clear(lastKitPending)
-		table.clear(lastKitRetry)
-		table.clear(partyCache)
-		table.clear(currentPartyNumbers)
-	end
-
-	local function destroyNamed(root, name)
-		if not root then return end
-		for _, obj in root:GetDescendants() do
-			if obj.Name == name then
-				obj:Destroy()
-			end
-		end
-	end
-
-	local function cleanupVisuals()
-		destroyNamed(PlayerGui, "NYXKitRender")
-		destroyNamed(PlayerGui, "NYXKitIcon")
-		destroyNamed(PlayerGui, "NYXKitLevel")
-		destroyNamed(PlayerGui, "NYXLastKit")
-	end
-
-	local function cleanupLastMatch()
-		destroyNamed(PlayerGui, "NYXLastKit")
-	end
-
 	local function extractHistory(payload)
 		if type(payload) ~= "table" then return nil end
-
 		if type(payload.matchHistory) == "table" then
 			return payload.matchHistory
 		end
-
 		if type(payload.data) == "table" then
 			if type(payload.data.matchHistory) == "table" then
 				return payload.data.matchHistory
@@ -21604,11 +21584,9 @@ run(function()
 				return payload.data
 			end
 		end
-
 		if type(payload.history) == "table" then
 			return payload.history
 		end
-
 		return payload
 	end
 
@@ -21623,38 +21601,21 @@ run(function()
 		return nil
 	end
 
-	local function readLastCompletedKit(history, uid)
+	local function readLastKits(history, uid)
 		if type(history) ~= "table" then return nil end
-
 		local matches = {}
 		local order = 0
-
-		if history[1] ~= nil then
-			for index, match in ipairs(history) do
-				if type(match) == "table" then
-					order += 1
-					table.insert(matches, {
-						match = match,
-						time = tonumber(match.matchStartTime) or tonumber(match.startTime) or 0,
-						order = order,
-						index = index
-					})
-				end
-			end
-		else
-			for index, match in pairs(history) do
-				if type(match) == "table" then
-					order += 1
-					table.insert(matches, {
-						match = match,
-						time = tonumber(match.matchStartTime) or tonumber(match.startTime) or 0,
-						order = order,
-						index = tonumber(index) or order
-					})
-				end
+		for index, match in pairs(history) do
+			if type(match) == "table" then
+				order += 1
+				table.insert(matches, {
+					match = match,
+					time = tonumber(match.matchStartTime) or tonumber(match.startTime) or 0,
+					order = order,
+					index = tonumber(index) or order
+				})
 			end
 		end
-
 		table.sort(matches, function(a, b)
 			if a.time ~= b.time then
 				return a.time > b.time
@@ -21664,130 +21625,70 @@ run(function()
 			end
 			return a.order < b.order
 		end)
-
-		local kits = {}
-		local loose = {}
-
+		local kits, loose = {}, {}
 		for _, record in matches do
 			local entry = getMatchEntry(record.match, uid)
-			if entry then
-				local kit = entry.bedwars and entry.bedwars.kit
-				if type(kit) == "string" and kit ~= "" then
-					local outcome = entry.generic and string.lower(tostring(entry.generic.matchOutcome or "")) or ""
-					if outcome == "win"
-						or outcome == "loss"
-						or outcome == "lose"
-						or outcome == "lost"
-						or outcome == "defeat"
-						or outcome == "victory" then
-						table.insert(kits, kit)
-						if #kits >= 5 then break end
-					elseif #loose < 5 then
-						table.insert(loose, kit)
-					end
+			local kit = entry and entry.bedwars and entry.bedwars.kit
+			if type(kit) == "string" and kit ~= "" then
+				local outcome = entry.generic and string.lower(tostring(entry.generic.matchOutcome or "")) or ""
+				if outcome == "win" or outcome == "loss" or outcome == "lose" or outcome == "lost" or outcome == "defeat" or outcome == "victory" then
+					table.insert(kits, kit)
+					if #kits >= PAST_KITS then break end
+				elseif #loose < PAST_KITS then
+					table.insert(loose, kit)
 				end
 			end
 		end
-
 		if #kits == 0 then
 			kits = loose
 		end
-
 		return #kits > 0 and kits or nil
 	end
 
-	local function readTeammates(history, uid)
-		local found = {}
-		if type(history) ~= "table" then return found end
-		local matches = {}
-		for _, match in pairs(history) do
-			if type(match) == "table" and type(match.players) == "table" then
-				table.insert(matches, match)
-			end
-		end
-		table.sort(matches, function(a, b)
-			return (tonumber(a.matchStartTime) or 0) > (tonumber(b.matchStartTime) or 0)
-		end)
-		local decided = {}
-		for i = 1, math.min(5, #matches) do
-			local match = matches[i]
-			local me = getMatchEntry(match, uid)
-			local myTeam = me and (me.teamId or (me.generic and me.generic.team))
-			local myParty = me and me.partyId
-			if me then
-				for _, entry in match.players do
-					local info = entry and entry.playerInfo
-					local key = info and tonumber(info.userId)
-					if key and not entry.observer and tostring(info.userId) ~= tostring(uid) and not decided[key] then
-						if myParty ~= nil and entry.partyId ~= nil then
-							decided[key] = true
-							found[key] = tostring(entry.partyId) == tostring(myParty) and 2 or nil
-						elseif myTeam then
-							local otherTeam = entry.teamId or (entry.generic and entry.generic.team)
-							if tostring(otherTeam) == tostring(myTeam) then
-								found[key] = (found[key] or 0) + 1
-							end
-						end
-					end
-				end
-			end
-		end
-		return found
-	end
-
-	local function finishLastKit(uid, payload)
-		local history = extractHistory(payload)
-		local kit = readLastCompletedKit(history, uid)
-		lastKitCache[uid] = kit or false
-		partyCache[uid] = readTeammates(history, uid)
+	local function finishFetch(uid, payload)
+		lastKitCache[uid] = readLastKits(extractHistory(payload), uid) or false
 		lastKitPending[uid] = nil
 		lastKitRetry[uid] = nil
+		pendingCount = math.max(pendingCount - 1, 0)
 	end
 
-	local function failLastKit(uid)
+	local function failFetch(uid)
 		lastKitPending[uid] = nil
-		lastKitRetry[uid] = tick() + 1.5
+		lastKitRetry[uid] = tick() + 2
+		pendingCount = math.max(pendingCount - 1, 0)
 	end
 
-	local function consumeHistoryRequest(uid, request)
+	local function consumeRequest(uid, request)
 		if type(request) == "table" and type(request.andThen) == "function" then
 			local chained = pcall(function()
 				request:andThen(function(data)
-					finishLastKit(uid, data)
+					finishFetch(uid, data)
 				end):catch(function()
-					failLastKit(uid)
+					failFetch(uid)
 				end)
 			end)
 			if not chained then
-				failLastKit(uid)
+				failFetch(uid)
 			end
-			return
-		end
-
-		if type(request) == "table" then
-			finishLastKit(uid, request)
+		elseif type(request) == "table" then
+			finishFetch(uid, request)
 		else
-			failLastKit(uid)
+			failFetch(uid)
 		end
 	end
 
-	local function fetchLastKit(plr)
-		if not plr then return end
+	local function fetchLastKits(plr)
 		local uid = plr.UserId
-		if lastKitCache[uid] ~= nil or lastKitPending[uid] then return end
+		if lastKitCache[uid] ~= nil or lastKitPending[uid] or pendingCount >= 3 then return end
 		if lastKitRetry[uid] and tick() < lastKitRetry[uid] then return end
-
 		lastKitPending[uid] = true
-
+		pendingCount += 1
 		task.spawn(function()
 			local controllers = (bedwars.KnitClient and bedwars.KnitClient.Controllers)
 				or (bedwars.Knit and bedwars.Knit.Controllers)
 			local controller = bedwars.MatchHistoryController
 				or (controllers and controllers.MatchHistoryController)
-				or bedwars.MatchHistoryController
-
-			local request = nil
-
+			local request
 			if controller and type(controller.requestMatchHistory) == "function" then
 				local ok, result = pcall(function()
 					return controller:requestMatchHistory(plr.Name)
@@ -21796,543 +21697,447 @@ run(function()
 					request = result
 				end
 			end
-
 			if not request then
 				pcall(function()
 					request = bedwars.Client:Get("RequestMatchHistory"):CallServerAsync(plr.Name)
 				end)
 			end
-
 			if not request then
-				local _remotes = getgenv().remotes or remotes
-				pcall(function()
-					local remoteName = _remotes and (_remotes.RequestMatchHistory or "RequestMatchHistory") or "RequestMatchHistory"
-					request = bedwars.Client:Get(remoteName):CallServerAsync(plr.Name)
-				end)
-			end
-
-			if not request then
-				pcall(function()
-					local client = require(replicatedStorage.TS.remotes).default.Client
-					request = client:Get("RequestMatchHistory"):CallServerAsync(plr.Name)
-				end)
-			end
-
-			if not request then
-				failLastKit(uid)
+				failFetch(uid)
 				return
 			end
-
-			consumeHistoryRequest(uid, request)
+			consumeRequest(uid, request)
 		end)
 	end
 
-	local function unclip(inst)
-		local node = inst
-		for _ = 1, 7 do
-			if not node then break end
-			pcall(function()
-				node.ClipsDescendants = false
-			end)
-			node = node.Parent
-		end
-	end
-
-	local function findPlayerFromRender(render)
-		if not render then return nil end
-
-		local image = tostring(render.Image or "")
-		local userId = image:match("id=(%d+)")
-			or image:match("userId=(%d+)")
-			or image:match("(%d+)")
-
-		if userId then
-			local plr = Players:GetPlayerByUserId(tonumber(userId))
-			if plr then return plr end
-		end
-
-		local node = render.Parent
-		for _ = 1, 6 do
-			if not node then break end
-			local label = node:FindFirstChild("PlayerName", true)
-			if label and label:IsA("TextLabel") then
-				local text = label.Text
-				for _, plr in Players:GetPlayers() do
-					if plr.Name == text or plr.DisplayName == text or plr:GetAttribute("DisguiseDisplayName") == text then
-						return plr
-					end
-					local smName = nil
-					pcall(function()
-						smName = bedwars.KnitClient.Controllers.StreamerModeController:getDisplayName(plr)
-					end)
-					if smName and smName == text then
-						return plr
-					end
-				end
+	local function currentKit(plr)
+		local raw = plr:GetAttribute("PlayingAsKits")
+		if type(raw) ~= "string" then return nil end
+		for kit in raw:gmatch("[%w_]+") do
+			if kit ~= "none" then
+				return kit
 			end
-			node = node.Parent
 		end
-
 		return nil
 	end
 
-	local function findHost(render)
-		local node = render
-		local fallback = nil
-
-		for _ = 1, 8 do
-			node = node and node.Parent
-			if not node then break end
-
-			if node.Name == "MatchDraftPlayerCard" then
-				return node
-			end
-
-			if not fallback and node:FindFirstChild("PlayerName", true) and node:FindFirstChild("PlayerRender", true) then
-				fallback = node
-			end
-		end
-
-		return fallback or render.Parent
-	end
-
-	local function isEnemy(plr)
-		if not plr or plr == player then return false end
-		local myTeam = player:GetAttribute("Team")
-		local theirTeam = plr:GetAttribute("Team")
-		if not myTeam or not theirTeam then return false end
-		return myTeam ~= theirTeam
-	end
-
-	local function ensureCurrentKit(host, plr)
-		if not host or not host.Parent then return end
-		unclip(host)
-
-		local icon = host:FindFirstChild("NYXKitRender")
-		if not icon then
-			icon = Instance.new("ImageLabel")
-			icon.Name = "NYXKitRender"
-			icon.AnchorPoint = Vector2.new(1, 0.5)
-			icon.Position = UDim2.new(1.05, 0, 0.5, 0)
-			icon.Size = UDim2.new(1.5, 0, 1.5, 0)
-			icon.SizeConstraint = Enum.SizeConstraint.RelativeYY
-			icon.BackgroundTransparency = 1
-			icon.BorderSizePixel = 0
-			icon.ImageTransparency = 0.4
-			icon.ScaleType = Enum.ScaleType.Crop
-			icon.ZIndex = 5
-
-			local ratio = Instance.new("UIAspectRatioConstraint")
-			ratio.AspectRatio = 1
-			ratio.AspectType = Enum.AspectType.FitWithinMaxSize
-			ratio.DominantAxis = Enum.DominantAxis.Width
-			ratio.Parent = icon
-
-			icon.Parent = host
-		end
-
-		local kit = plr:GetAttribute("PlayingAsKits") or "none"
-		local image = resolveKitImage(kit)
-		if icon.Image ~= image then
-			icon.Image = image
-		end
-	end
-
-	local function ensureLevel(host, plr)
-		if not host or not host.Parent then return end
-		local nameLabel = host:FindFirstChild("PlayerName", true)
-		if not nameLabel then return end
-		unclip(nameLabel)
-
-		local levelLabel = nameLabel:FindFirstChild("NYXKitLevel")
-		if not levelLabel then
-			levelLabel = Instance.new("TextLabel")
-			levelLabel.Name = "NYXKitLevel"
-			levelLabel.AnchorPoint = Vector2.new(0, 0.5)
-			levelLabel.Position = UDim2.new(1, 5, 0.5, 0)
-			levelLabel.Size = UDim2.fromOffset(44, 15)
-			levelLabel.BackgroundTransparency = 1
-			levelLabel.TextColor3 = Color3.fromRGB(255, 214, 51)
-			levelLabel.TextSize = 12
-			levelLabel.Font = Enum.Font.GothamBold
-			levelLabel.TextStrokeTransparency = 0.25
-			levelLabel.TextStrokeColor3 = Color3.new(0, 0, 0)
-			levelLabel.TextXAlignment = Enum.TextXAlignment.Left
-			levelLabel.TextYAlignment = Enum.TextYAlignment.Center
-			levelLabel.ZIndex = 10001
-			levelLabel.Parent = nameLabel
-		end
-
-		local level = plr:GetAttribute("PlayerLevel") or 0
-		local text = "[" .. tostring(level) .. "]"
-		if levelLabel.Text ~= text then
-			levelLabel.Text = text
-		end
-	end
-
-	local function createLastMatchBadge(host, plr, slot)
-		slot = slot or 1
-		local badge = Instance.new("Frame")
-		badge.Name = "NYXLastKit"
-		badge:SetAttribute("UserId", plr.UserId)
-		badge:SetAttribute("Slot", slot)
-		badge.AnchorPoint = Vector2.new(0.5, 0.5)
-		badge.Position = UDim2.new(0.41, (slot - 1) * 58, 0.5, 0)
-		badge.Size = UDim2.fromOffset(54, 56)
-		badge.BackgroundTransparency = 1
-		badge.BorderSizePixel = 0
-		badge.ClipsDescendants = false
-		badge.ZIndex = 10000
-		badge.Visible = false
-
-		local tag = Instance.new("TextLabel")
-		tag.Name = "Tag"
-		tag.AnchorPoint = Vector2.new(0.5, 0)
-		tag.Position = UDim2.new(0.5, 0, 0, -1)
-		tag.Size = UDim2.new(1.1, 0, 0, 14)
-		tag.BackgroundTransparency = 1
-		tag.Text = slot == 1 and "last game" or (slot .. " games ago")
-		tag.TextColor3 = Color3.fromRGB(255, 64, 64)
-		tag.TextSize = 10
-		tag.Font = Enum.Font.FredokaOne
-		tag.TextStrokeTransparency = 0.35
-		tag.TextStrokeColor3 = Color3.new(0, 0, 0)
-		tag.TextXAlignment = Enum.TextXAlignment.Center
-		tag.ZIndex = 10002
-		tag.Parent = badge
-
-		local img = Instance.new("ImageLabel")
-		img.Name = "Render"
-		img.AnchorPoint = Vector2.new(0.5, 1)
-		img.Position = UDim2.new(0.5, 0, 1, 1)
-		img.Size = UDim2.fromOffset(44, 41)
-		img.BackgroundTransparency = 1
-		img.BorderSizePixel = 0
-		img.ImageTransparency = 0.05
-		img.ScaleType = Enum.ScaleType.Fit
-		img.ZIndex = 10001
-		img.Parent = badge
-
-		badge.Parent = host
-		return badge
-	end
-
-	local function ensureLastMatch(host, plr)
-		if not host or not host.Parent then return end
-
-		if not (LastKitToggle and LastKitToggle.Enabled) then
-			for _, old in host:GetChildren() do
-				if old.Name == "NYXLastKit" then
-					old:Destroy()
-				end
-			end
-			return
-		end
-
-		unclip(host)
-
-		local count = LastKitCount and LastKitCount.Value or 1
-		local badges = {}
-		for _, obj in host:GetChildren() do
-			if obj.Name == "NYXLastKit" then
-				local slot = obj:GetAttribute("Slot") or 1
-				if slot > count or badges[slot] then
-					obj:Destroy()
-				else
-					badges[slot] = obj
-				end
-			end
-		end
-
-		local cached = lastKitCache[plr.UserId]
-		if cached == nil then
-			fetchLastKit(plr)
-		end
-
-		for slot = 1, count do
-			local badge = badges[slot] or createLastMatchBadge(host, plr, slot)
-			local kit = type(cached) == "table" and cached[slot]
-			if kit then
-				local img = badge:FindFirstChild("Render")
-				local image = resolveKitImage(kit)
-				if img and img.Image ~= image then
-					img.Image = image
-				end
-				badge.Visible = true
-			else
-				badge.Visible = false
-			end
-		end
-	end
-
-	local function getPartyNumbers()
-		local list = {}
-		for _, plr in Players:GetPlayers() do
-			if partyCache[plr.UserId] then
-				table.insert(list, plr)
-			end
-		end
-		table.sort(list, function(a, b)
-			return a.UserId < b.UserId
+	local function collectTeams()
+		local out = {}
+		local myId
+		local ok, state = pcall(function()
+			return bedwars.Store:getState()
 		end)
-		local parent = {}
-		local function find(x)
-			while parent[x] ~= x do
-				x = parent[x]
-			end
-			return x
-		end
-		for _, plr in list do
-			parent[plr.UserId] = plr.UserId
-		end
-		for i, a in list do
-			for j = i + 1, #list do
-				local b = list[j]
-				if a:GetAttribute("Team") == b:GetAttribute("Team") then
-					local ab = partyCache[a.UserId][b.UserId] or 0
-					local ba = partyCache[b.UserId][a.UserId] or 0
-					if math.max(ab, ba) >= 2 then
-						parent[find(b.UserId)] = find(a.UserId)
+		local gameState = ok and state and state.Game
+		local list = gameState and gameState.teams
+		myId = gameState and gameState.myTeam and gameState.myTeam.id
+		if type(list) == "table" then
+			for index, team in list do
+				if type(team) == "table" and type(team.members) == "table" then
+					local members = {}
+					for _, member in team.members do
+						local uid = type(member) == "table" and tonumber(member.userId) or tonumber(member)
+						if uid then
+							table.insert(members, uid)
+						end
+					end
+					if #members > 0 then
+						local palette = teamColors[tonumber(team.id)]
+						table.insert(out, {
+							key = tostring(team.id or index),
+							name = string.lower(tostring(team.name or (palette and palette.name) or "team")),
+							color = typeof(team.color) == "Color3" and team.color or (palette and palette.color) or Color3.new(1, 1, 1),
+							members = members,
+							mine = myId ~= nil and team.id == myId
+						})
 					end
 				end
 			end
 		end
-		local groups, order = {}, {}
-		for _, plr in list do
-			local root = find(plr.UserId)
-			if not groups[root] then
-				groups[root] = {}
-				table.insert(order, root)
-			end
-			table.insert(groups[root], plr.UserId)
-		end
-		local numbers = {}
-		local n = 0
-		for _, root in order do
-			if #groups[root] >= 2 then
-				n += 1
-				for _, id in groups[root] do
-					numbers[id] = n
+		if #out == 0 then
+			local byTeam, order = {}, {}
+			for _, plr in Players:GetPlayers() do
+				local id = tonumber(plr:GetAttribute("Team"))
+				if id then
+					local entry = byTeam[id]
+					if not entry then
+						local palette = teamColors[id]
+						entry = {
+							key = tostring(id),
+							name = palette and palette.name or ("team " .. id),
+							color = palette and palette.color or Color3.new(1, 1, 1),
+							members = {},
+							mine = tonumber(player:GetAttribute("Team")) == id
+						}
+						byTeam[id] = entry
+						table.insert(order, id)
+					end
+					table.insert(entry.members, plr.UserId)
 				end
 			end
-		end
-		return numbers
-	end
-
-	local function ensureParty(host, plr)
-		local icon = host and host:FindFirstChild("NYXKitRender")
-		if not icon then return end
-		local badge = icon:FindFirstChild("NYXParty")
-		local num = PartyToggle and PartyToggle.Enabled and currentPartyNumbers[plr.UserId]
-		if not num then
-			if badge then
-				badge.Visible = false
-			end
-			return
-		end
-		if not badge then
-			badge = Instance.new("TextLabel")
-			badge.Name = "NYXParty"
-			badge.AnchorPoint = Vector2.new(1, 0)
-			badge.Position = UDim2.new(1, 2, 0, -2)
-			badge.Size = UDim2.fromOffset(16, 16)
-			badge.BackgroundColor3 = Color3.fromRGB(40, 120, 255)
-			badge.BorderSizePixel = 0
-			badge.TextColor3 = Color3.new(1, 1, 1)
-			badge.TextSize = 11
-			badge.Font = Enum.Font.GothamBold
-			badge.ZIndex = 10003
-			local corner = Instance.new("UICorner")
-			corner.CornerRadius = UDim.new(1, 0)
-			corner.Parent = badge
-			local stroke = Instance.new("UIStroke")
-			stroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
-			stroke.Thickness = 1
-			stroke.Color = Color3.new(0, 0, 0)
-			stroke.Parent = badge
-			badge.Parent = icon
-		end
-		local text = tostring(num)
-		if badge.Text ~= text then
-			badge.Text = text
-		end
-		badge.Visible = true
-	end
-
-	local function processRender(render)
-		if not KitRender.Enabled or not render or not render.Parent then return end
-		if render.Name ~= "PlayerRender" or not render:IsA("ImageLabel") then return end
-
-		local plr = findPlayerFromRender(render)
-		if not plr then return end
-		if not isEnemy(plr) then
-			local mine, theirs = player:GetAttribute("Team"), plr:GetAttribute("Team")
-			if mine and theirs and mine == theirs then
-				local mateHost = findHost(render)
-				destroyNamed(mateHost, "NYXKitRender")
-				destroyNamed(mateHost, "NYXKitLevel")
-				destroyNamed(mateHost, "NYXLastKit")
-			end
-			return
-		end
-
-		local host = findHost(render)
-		if not host or not host.Parent then return end
-
-		ensureCurrentKit(host, plr)
-		if LevelToggle and LevelToggle.Enabled then
-			ensureLevel(host, plr)
-		else
-			destroyNamed(host, "NYXKitLevel")
-		end
-		ensureLastMatch(host, plr)
-		if PartyToggle and PartyToggle.Enabled and lastKitCache[plr.UserId] == nil then
-			fetchLastKit(plr)
-		end
-		ensureParty(host, plr)
-	end
-
-	local function scanDraft(app)
-		if not app or not app.Parent then return end
-		currentPartyNumbers = getPartyNumbers()
-		for _, obj in app:GetDescendants() do
-			if obj.Name == "PlayerRender" and obj:IsA("ImageLabel") then
-				pcall(processRender, obj)
+			table.sort(order)
+			for _, id in order do
+				table.insert(out, byTeam[id])
 			end
 		end
-	end
-
-	local function startScanner()
-		if scanThread then return end
-
-		scanThread = task.spawn(function()
-			while KitRender and KitRender.Enabled do
-				local app = PlayerGui:FindFirstChild("MatchDraftApp")
-
-				if app ~= currentDraft then
-					cleanupVisuals()
-					clearLastKitCache()
-					currentDraft = app
-				end
-
-				if app then
-					pcall(scanDraft, app)
-				end
-
-				task.wait(0.25)
+		table.sort(out, function(a, b)
+			if a.mine ~= b.mine then
+				return a.mine
 			end
-
-			scanThread = nil
+			return false
 		end)
+		return out
 	end
 
-	local function stopScanner()
-		if scanThread then
-			pcall(task.cancel, scanThread)
-			scanThread = nil
+	local NAME_W = 80
+	local FACE = 18
+	local ROW_H = 24
+	local NOW_X = 104
+	local NOW_SIZE = 22
+	local PAST_X = 136
+	local PAST_STEP = 22
+	local PAST_SIZE = 18
+	local PANEL_WIDTH = PAST_X + PAST_KITS * PAST_STEP + 8
+	local C_BG = Color3.fromRGB(22, 22, 24)
+	local C_LINE = Color3.fromRGB(50, 50, 54)
+	local C_TEXT = Color3.fromRGB(210, 210, 210)
+	local C_DIM = Color3.fromRGB(125, 125, 130)
+
+	local function draftActive()
+		local ok, state = pcall(function()
+			return bedwars.Store:getState()
+		end)
+		local draft = ok and state and state.Draft
+		if draft and draft.draftMode ~= nil then
+			return true
+		end
+		local meta = bedwars.QueueMeta and bedwars.QueueMeta[store.queueType]
+		return (meta and meta.drafting and meta.drafting.enabled and player:GetAttribute("CustomMatchRole") == nil) == true
+	end
+
+	local function text(parent, str, font, size, color, x, y, w, h, align)
+		local l = Instance.new("TextLabel")
+		l.BackgroundTransparency = 1
+		l.Position = UDim2.fromOffset(x, y)
+		l.Size = UDim2.fromOffset(w, h)
+		l.Font = font
+		l.TextSize = size
+		l.TextColor3 = color
+		l.Text = str
+		l.TextXAlignment = align or Enum.TextXAlignment.Left
+		l.Parent = parent
+		return l
+	end
+
+	local function makeSection(team)
+		local frame = Instance.new("Frame")
+		frame.Name = team.key
+		frame.BackgroundTransparency = 1
+		frame.Size = UDim2.new(1, 0, 0, 0)
+		frame.AutomaticSize = Enum.AutomaticSize.Y
+		frame.Parent = scroll
+
+		local layout = Instance.new("UIListLayout")
+		layout.Padding = UDim.new(0, 1)
+		layout.SortOrder = Enum.SortOrder.LayoutOrder
+		layout.Parent = frame
+
+		local header = Instance.new("TextLabel")
+		header.Name = "Header"
+		header.LayoutOrder = 0
+		header.BackgroundTransparency = 1
+		header.Size = UDim2.new(1, 0, 0, 20)
+		header.Font = Enum.Font.RobotoMono
+		header.TextSize = 11
+		header.RichText = true
+		header.TextXAlignment = Enum.TextXAlignment.Left
+		header.TextYAlignment = Enum.TextYAlignment.Bottom
+		header.Parent = frame
+
+		sections[team.key] = {frame = frame, header = header}
+		return sections[team.key]
+	end
+
+	local function makeRow(plr)
+		local frame = Instance.new("Frame")
+		frame.Name = tostring(plr.UserId)
+		frame.Size = UDim2.new(1, 0, 0, ROW_H)
+		frame.BackgroundTransparency = 1
+
+		local face = Instance.new("ImageLabel")
+		face.Name = "Face"
+		face.Position = UDim2.fromOffset(0, (ROW_H - FACE) / 2)
+		face.Size = UDim2.fromOffset(FACE, FACE)
+		face.BackgroundColor3 = C_LINE
+		face.BorderSizePixel = 0
+		face.Image = "rbxthumb://type=AvatarHeadShot&id=" .. plr.UserId .. "&w=150&h=150"
+		face.Parent = frame
+		local round = Instance.new("UICorner")
+		round.CornerRadius = UDim.new(0, 2)
+		round.Parent = face
+
+		local name = text(frame, "", Enum.Font.SourceSansSemibold, 14, C_TEXT, FACE + 6, 0, NAME_W - FACE - 6, ROW_H)
+		name.Name = "PName"
+		name.TextTruncate = Enum.TextTruncate.AtEnd
+
+		local slots = {}
+		for i = 1, PAST_KITS + 1 do
+			local size = i == 1 and NOW_SIZE or PAST_SIZE
+			local x = i == 1 and NOW_X or PAST_X + (i - 2) * PAST_STEP
+			local img = Instance.new("ImageLabel")
+			img.Name = "Kit" .. i
+			img.BackgroundTransparency = 1
+			img.Position = UDim2.fromOffset(x + ((i == 1 and NOW_SIZE or PAST_STEP) - size) / 2, (ROW_H - size) / 2)
+			img.Size = UDim2.fromOffset(size, size)
+			img.ScaleType = Enum.ScaleType.Fit
+			img.ImageTransparency = i == 1 and 0 or 0.35
+			img.Visible = false
+			img.Parent = frame
+			slots[i] = img
 		end
 
-		if retryThread then
-			pcall(task.cancel, retryThread)
-			retryThread = nil
+		local row = {frame = frame, name = name, slots = slots}
+		rows[plr.UserId] = row
+		return row
+	end
+
+	local function updateRow(row, plr)
+		local shown = plr:GetAttribute("DisguiseDisplayName") or plr.DisplayName
+		if row.name.Text ~= shown then
+			row.name.Text = shown
+		end
+		row.name.TextColor3 = plr == player and Color3.new(1, 1, 1) or C_TEXT
+		local now = currentKit(plr)
+		local cur = row.slots[1]
+		if now then
+			local image = resolveKitImage(now)
+			if cur.Image ~= image then
+				cur.Image = image
+			end
+			cur.Visible = true
+		else
+			cur.Visible = false
+		end
+		local cached = lastKitCache[plr.UserId]
+		if cached == nil then
+			fetchLastKits(plr)
+		end
+		for i = 1, PAST_KITS do
+			local slot = row.slots[i + 1]
+			local kit = type(cached) == "table" and cached[i]
+			if kit then
+				local image = resolveKitImage(kit)
+				if slot.Image ~= image then
+					slot.Image = image
+				end
+				slot.Visible = true
+			else
+				slot.Visible = false
+			end
+		end
+	end
+
+	local function resize()
+		local camera = workspace.CurrentCamera
+		local maxHeight = (camera and camera.ViewportSize.Y or 800) * 0.75
+		local want = math.min(listLayout.AbsoluteContentSize.Y, maxHeight)
+		scroll.Size = UDim2.new(1, 0, 0, math.max(want, 0))
+		panel.Visible = want > 0
+	end
+
+	local function refresh()
+		if not draftActive() then
+			if panel then
+				panel.Visible = false
+			end
+			return
+		end
+		local teams = collectTeams()
+		local seenTeams, seenRows = {}, {}
+		for teamIndex, team in teams do
+			local section = sections[team.key] or makeSection(team)
+			seenTeams[team.key] = true
+			section.frame.LayoutOrder = teamIndex
+			local r, g, b = math.floor(team.color.R * 255), math.floor(team.color.G * 255), math.floor(team.color.B * 255)
+			section.header.Text = string.format('<font color="rgb(%d,%d,%d)">%s</font>%s', r, g, b, team.name, team.mine and '  <font color="rgb(125,125,130)">you</font>' or "")
+			for memberIndex, uid in team.members do
+				local plr = Players:GetPlayerByUserId(uid)
+				if plr then
+					local row = rows[uid] or makeRow(plr)
+					row.frame.Parent = section.frame
+					row.frame.LayoutOrder = memberIndex
+					updateRow(row, plr)
+					seenRows[uid] = true
+				end
+			end
+		end
+		for uid, row in rows do
+			if not seenRows[uid] then
+				row.frame:Destroy()
+				rows[uid] = nil
+			end
+		end
+		for key, section in sections do
+			if not seenTeams[key] then
+				section.frame:Destroy()
+				sections[key] = nil
+			end
+		end
+		resize()
+	end
+
+	local function clampPosition(x, y)
+		local camera = workspace.CurrentCamera
+		local view = camera and camera.ViewportSize or Vector2.new(1280, 720)
+		return math.clamp(x, 0, math.max(view.X - 60, 0)), math.clamp(y, 0, math.max(view.Y - 30, 0))
+	end
+
+	local function makeGui()
+		gui = Instance.new("ScreenGui")
+		gui.Name = "aerov4KitRender"
+		gui.ResetOnSpawn = false
+		gui.IgnoreGuiInset = true
+		gui.DisplayOrder = 2000
+		gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+		pcall(function()
+			gui.Parent = gethui and gethui() or coreGui
+		end)
+		if not gui.Parent then
+			gui.Parent = PlayerGui
 		end
 
-		currentDraft = nil
-		clearLastKitCache()
-		cleanupVisuals()
+		local camera = workspace.CurrentCamera
+		local view = camera and camera.ViewportSize or Vector2.new(1280, 720)
+		local startX, startY = clampPosition(view.X - PANEL_WIDTH - 12, 70)
+		panel = Instance.new("Frame")
+		panel.Name = "Panel"
+		panel.Position = savedPos or UDim2.fromOffset(startX, startY)
+		panel.Size = UDim2.fromOffset(PANEL_WIDTH, 0)
+		panel.AutomaticSize = Enum.AutomaticSize.Y
+		panel.BackgroundColor3 = C_BG
+		panel.BackgroundTransparency = 0.08
+		panel.BorderSizePixel = 0
+		panel.Visible = false
+		panel.Parent = gui
+		local round = Instance.new("UICorner")
+		round.CornerRadius = UDim.new(0, 3)
+		round.Parent = panel
+		local stroke = Instance.new("UIStroke")
+		stroke.Thickness = 1
+		stroke.Color = C_LINE
+		stroke.Parent = panel
+
+		local layout = Instance.new("UIListLayout")
+		layout.SortOrder = Enum.SortOrder.LayoutOrder
+		layout.Parent = panel
+
+		local bar = Instance.new("Frame")
+		bar.Name = "Bar"
+		bar.LayoutOrder = 0
+		bar.Size = UDim2.new(1, 0, 0, 22)
+		bar.BackgroundTransparency = 1
+		bar.Active = true
+		bar.Parent = panel
+		text(bar, "kits", Enum.Font.RobotoMono, 12, C_TEXT, 8, 0, 60, 22)
+		text(bar, "1 is last game", Enum.Font.RobotoMono, 10, C_DIM, 0, 1, PANEL_WIDTH - 8, 22, Enum.TextXAlignment.Right)
+
+		local heads = Instance.new("Frame")
+		heads.Name = "Columns"
+		heads.LayoutOrder = 1
+		heads.Size = UDim2.new(1, 0, 0, 14)
+		heads.BackgroundTransparency = 1
+		heads.Parent = panel
+		local ruler = Instance.new("Frame")
+		ruler.Position = UDim2.new(0, 6, 1, -1)
+		ruler.Size = UDim2.new(1, -12, 0, 1)
+		ruler.BackgroundColor3 = C_LINE
+		ruler.BorderSizePixel = 0
+		ruler.Parent = heads
+		text(heads, "now", Enum.Font.RobotoMono, 10, C_TEXT, 6 + NOW_X - 3, 0, NOW_SIZE + 6, 13, Enum.TextXAlignment.Center)
+		for i = 1, PAST_KITS do
+			text(heads, tostring(i), Enum.Font.RobotoMono, 10, C_DIM, 6 + PAST_X + (i - 1) * PAST_STEP, 0, PAST_STEP, 13, Enum.TextXAlignment.Center)
+		end
+
+		scroll = Instance.new("ScrollingFrame")
+		scroll.Name = "List"
+		scroll.LayoutOrder = 2
+		scroll.Size = UDim2.new(1, 0, 0, 0)
+		scroll.BackgroundTransparency = 1
+		scroll.BorderSizePixel = 0
+		scroll.ScrollBarThickness = 2
+		scroll.CanvasSize = UDim2.new()
+		scroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
+		scroll.ScrollingDirection = Enum.ScrollingDirection.Y
+		scroll.Parent = panel
+
+		local pad = Instance.new("UIPadding")
+		pad.PaddingLeft = UDim.new(0, 6)
+		pad.PaddingRight = UDim.new(0, 6)
+		pad.PaddingBottom = UDim.new(0, 5)
+		pad.Parent = scroll
+
+		listLayout = Instance.new("UIListLayout")
+		listLayout.Padding = UDim.new(0, 3)
+		listLayout.SortOrder = Enum.SortOrder.LayoutOrder
+		listLayout.Parent = scroll
+		listLayout:GetPropertyChangedSignal("AbsoluteContentSize"):Connect(resize)
+
+		local dragging, dragStart, startPos = false, nil, nil
+		KitRender:Clean(bar.InputBegan:Connect(function(input)
+			if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+				dragging = true
+				dragStart = input.Position
+				startPos = panel.Position
+			end
+		end))
+		KitRender:Clean(inputService.InputChanged:Connect(function(input)
+			if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+				local delta = input.Position - dragStart
+				local x, y = clampPosition(startPos.X.Offset + delta.X, startPos.Y.Offset + delta.Y)
+				panel.Position = UDim2.fromOffset(x, y)
+			end
+		end))
+		KitRender:Clean(inputService.InputEnded:Connect(function(input)
+			if dragging and (input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch) then
+				dragging = false
+				savedPos = panel.Position
+			end
+		end))
+	end
+
+	local function teardown()
+		if loop then
+			pcall(task.cancel, loop)
+			loop = nil
+		end
+		if gui then
+			gui:Destroy()
+			gui = nil
+		end
+		panel, scroll, listLayout = nil, nil, nil
+		table.clear(sections)
+		table.clear(rows)
+		table.clear(lastKitCache)
+		table.clear(lastKitPending)
+		table.clear(lastKitRetry)
+		pendingCount = 0
 	end
 
 	KitRender = vape.Categories.Utility:CreateModule({
 		Name = "KitRender",
-		Tooltip = "renders enemy kits during draft and shows their last match kit",
+		Tooltip = "shows every player's current kit and the last 4 kits they played in kit draft games, 1 is the last game",
 		Function = function(callback)
 			if callback then
-				cleanupVisuals()
-				clearLastKitCache()
-				startScanner()
-
-				if not PlayerGui:FindFirstChild("MatchDraftApp") then
-					retryThread = task.spawn(function()
-						while KitRender.Enabled and not PlayerGui:FindFirstChild("MatchDraftApp") do
-							task.wait(0.25)
-						end
-						if KitRender.Enabled then
-							startScanner()
-						end
-						retryThread = nil
-					end)
-				end
+				teardown()
+				makeGui()
+				loop = task.spawn(function()
+					while KitRender.Enabled do
+						pcall(refresh)
+						task.wait(0.5)
+					end
+					loop = nil
+				end)
 			else
-				stopScanner()
-			end
-		end
-	})
-
-	LastKitToggle = KitRender:CreateToggle({
-		Name = "Show Last Match",
-		Default = true,
-		Tooltip = "shows the kit they used in their last completed match",
-		Function = function(callback)
-			if LastKitCount then
-				LastKitCount.Object.Visible = callback
-			end
-
-			if not callback then
-				cleanupLastMatch()
-				return
-			end
-
-			clearLastKitCache()
-			if KitRender and KitRender.Enabled then
-				local app = PlayerGui:FindFirstChild("MatchDraftApp")
-				if app then
-					pcall(scanDraft, app)
-				end
-			end
-		end
-	})
-
-	LastKitCount = KitRender:CreateSlider({
-		Name = "last match count",
-		Min = 1,
-		Max = 5,
-		Default = 1,
-		Tooltip = "how many of they old kits u tryna see gng, 1 is they last game and 5 is 5 games ago",
-		Function = function()
-			if KitRender and KitRender.Enabled then
-				local app = PlayerGui:FindFirstChild("MatchDraftApp")
-				if app then
-					pcall(scanDraft, app)
-				end
-			end
-		end
-	})
-	LastKitCount.Object.Visible = LastKitToggle.Enabled
-
-	LevelToggle = KitRender:CreateToggle({
-		Name = "show level",
-		Default = true,
-		Tooltip = "shows they level next to they name so u know if they a sweat or not",
-		Function = function()
-			if KitRender and KitRender.Enabled then
-				local app = PlayerGui:FindFirstChild("MatchDraftApp")
-				if app then
-					pcall(scanDraft, app)
-				end
-			end
-		end
-	})
-
-	PartyToggle = KitRender:CreateToggle({
-		Name = "show party",
-		Default = true,
-		Tooltip = "puts a number on ppl who queue together, same number means same party",
-		Function = function()
-			if KitRender and KitRender.Enabled then
-				local app = PlayerGui:FindFirstChild("MatchDraftApp")
-				if app then
-					pcall(scanDraft, app)
-				end
+				teardown()
 			end
 		end
 	})
