@@ -9538,15 +9538,15 @@ run(function()
 		local root = tchar.PrimaryPart
 		if not root then return targetPos end
 		local vel = root.AssemblyLinearVelocity
-		local lead = math.clamp(netPing() + 0.05, 0, 0.3)
+		local lead = math.clamp(netPing() + 0.05 + pingJitter, 0, 0.45)
 		local dy = 0
 		local hum = tchar:FindFirstChildOfClass('Humanoid')
 		if (hum and hum.FloorMaterial == Enum.Material.Air) or math.abs(vel.Y) > 3 then
 			dy = math.clamp(vel.Y * lead - 0.5 * workspace.Gravity * lead * lead, -6, 6)
 		end
 		local offset = Vector3.new(vel.X * lead, dy, vel.Z * lead)
-		if offset.Magnitude > 7 then
-			offset = offset.Unit * 7
+		if offset.Magnitude > 10 then
+			offset = offset.Unit * 10
 		end
 		return targetPos + offset
 	end
@@ -9558,6 +9558,11 @@ run(function()
 		pingJitter = pingJitter * 0.9 + math.abs(p - pingAvg) * 0.1
 		pingAvg = pingAvg * 0.9 + p * 0.1
 		return math.clamp(pingJitter, 0, 0.03)
+	end
+
+	local function pingReachBonus()
+		if not (PingComp and PingComp.Enabled) then return 0 end
+		return math.clamp(netPing() * 6, 0, 3)
 	end
 
 	local function isOnTinker()
@@ -10703,7 +10708,7 @@ run(function()
 	local function inReach(v)
 		local root = entitylib.character and entitylib.character.RootPart
 		if not root or not v or not v.RootPart then return false end
-		return (v.RootPart.Position - root.Position).Magnitude <= (AttackRange.Value + 0)
+		return (v.RootPart.Position - root.Position).Magnitude <= (AttackRange.Value + pingReachBonus())
 	end
 
 	local function aliveTarget(v)
@@ -10735,7 +10740,7 @@ run(function()
 		_fastAcqTime = now
 		_fastAcqRes = nil
 		local list = entitylib.AllPosition({
-			Range = AttackRange.Value + 0,
+			Range = AttackRange.Value + pingReachBonus(),
 			Wallcheck = Targets.Walls.Enabled or nil,
 			Part = 'RootPart',
 			Players = Targets.Players.Enabled,
@@ -10781,7 +10786,7 @@ run(function()
 		local selfPos = entitylib.character.RootPart.Position
 		local targetPos = tchar.PrimaryPart.Position
 		local dist = (targetPos - selfPos).Magnitude
-		if dist > AttackRange.Value + 0 then return false end
+		if dist > AttackRange.Value + pingReachBonus() then return false end
 		targetPos = compensateTarget(tchar, targetPos)
 
 		if AirHit and AirHit.Enabled and AirHitsChance and AirHitsChance.Value < 100 then
@@ -10864,7 +10869,8 @@ run(function()
 				updatePreciseClock()
 
 				local heartbeatDt = 1 / 60
-				local target = kaPeriod - math.min(heartbeatDt * 0.5, kaPeriod * 0.06) + getJitterMargin()
+				local pingShave = (PingComp and PingComp.Enabled) and math.clamp(math.min(netPing() * 0.05, kaPeriod - 0.2843), 0, 0.012) or 0
+				local target = kaPeriod - math.min(heartbeatDt * 0.5, kaPeriod * 0.06) + getJitterMargin() - pingShave
 				if (workspace:GetServerTimeNow() - kaLastSrv) >= target then
 					pcall(attemptFire)
 				end
