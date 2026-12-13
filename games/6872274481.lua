@@ -37894,13 +37894,16 @@ run(function()
 		if not hum or not AnimationGiver.Enabled or hum.Parent ~= char then return end
 		local animator, localAnimator
 		if plr == lplr and HideOthers.Enabled then
+			animator = nil
+		else
+			animator = hum:FindFirstChildOfClass('Animator') or hum:WaitForChild('Animator', 3)
+		end
+		if not animator then
 			localAnimator = Instance.new('Animator')
 			localAnimator.Parent = hum
 			animator = localAnimator
-		else
-			animator = hum:FindFirstChildOfClass('Animator') or hum:WaitForChild('Animator', 5)
 		end
-		if not animator or not AnimationGiver.Enabled or hum.Parent ~= char then
+		if not AnimationGiver.Enabled or hum.Parent ~= char then
 			if localAnimator then localAnimator:Destroy() end
 			return
 		end
@@ -37929,6 +37932,9 @@ run(function()
 			if key == 'swim' and tonumber(pack.swimidle) then
 				loadSlot('swimidle', pack.swimidle)
 			end
+		end
+		if plr == lplr and not next(data.tracks) then
+			notif('Animation Giver', 'failed to load any animations, the pack asset ids may be blocked', 8, 'warning')
 		end
 		applied[char] = data
 	end
