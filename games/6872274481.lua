@@ -9341,6 +9341,8 @@ run(function()
 	local kaLastSrv = 0
 	local kaLastSend = 0
 	local lastProjectileTime = 0 -- Track when last projectile was fired
+	local PingComp
+	local pingAvg, pingJitter = nil, 0
 	local glueRemote = {InvokeServer = function() end}
 	local projectileRemote = {InvokeServer = function() end}
 	local gloopTracker = {}
@@ -9514,6 +9516,33 @@ run(function()
 			}
 		})
 		return true
+	end
+
+	local function compensateTarget(tchar, targetPos)
+		if not (PingComp and PingComp.Enabled) then return targetPos end
+		local root = tchar.PrimaryPart
+		if not root then return targetPos end
+		local vel = root.AssemblyLinearVelocity
+		local lead = math.clamp(netPing() + 0.05, 0, 0.3)
+		local dy = 0
+		local hum = tchar:FindFirstChildOfClass('Humanoid')
+		if (hum and hum.FloorMaterial == Enum.Material.Air) or math.abs(vel.Y) > 3 then
+			dy = math.clamp(vel.Y * lead - 0.5 * workspace.Gravity * lead * lead, -6, 6)
+		end
+		local offset = Vector3.new(vel.X * lead, dy, vel.Z * lead)
+		if offset.Magnitude > 7 then
+			offset = offset.Unit * 7
+		end
+		return targetPos + offset
+	end
+
+	local function getJitterMargin()
+		if not (PingComp and PingComp.Enabled) then return 0 end
+		local p = netPing()
+		pingAvg = pingAvg or p
+		pingJitter = pingJitter * 0.9 + math.abs(p - pingAvg) * 0.1
+		pingAvg = pingAvg * 0.9 + p * 0.1
+		return math.clamp(pingJitter, 0, 0.03)
 	end
 
 	local function isOnTinker()
@@ -10738,6 +10767,7 @@ run(function()
 		local targetPos = tchar.PrimaryPart.Position
 		local dist = (targetPos - selfPos).Magnitude
 		if dist > AttackRange.Value + 0 then return false end
+		targetPos = compensateTarget(tchar, targetPos)
 
 		if AirHit and AirHit.Enabled and AirHitsChance and AirHitsChance.Value < 100 then
 			local hum = tchar:FindFirstChildOfClass('Humanoid')
@@ -10819,7 +10849,7 @@ run(function()
 				updatePreciseClock()
 
 				local heartbeatDt = 1 / 60
-				local target = kaPeriod - math.min(heartbeatDt * 0.5, kaPeriod * 0.06)
+				local target = kaPeriod - math.min(heartbeatDt * 0.5, kaPeriod * 0.06) + getJitterMargin()
 				if (workspace:GetServerTimeNow() - kaLastSrv) >= target then
 					pcall(attemptFire)
 				end
@@ -11301,6 +11331,12 @@ run(function()
 		Darker = true,
 		Visible = false,
 		Tooltip = 'Controls hit spacing dynamically (1-100%) when Dynamic Hitreg Mode is selected'
+	})
+
+	PingComp = Killaura:CreateToggle({
+		Name = 'Ping Compensation',
+		Default = true,
+		Tooltip = 'Leads the target position by your ping so hits on moving and airborne players register on high ping, and pads hit spacing when your ping is unstable'
 	})
 
 	UseKits = Killaura:CreateToggle({

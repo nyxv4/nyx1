@@ -8195,13 +8195,50 @@ run(function()
 		'DFIntWarpFactor'
 	}
 	local defaults = {}
+	local workingKey = {}
+
+	local function flagCandidates(name)
+		local bare = (name:gsub('^D?FInt', ''))
+		return bare ~= name and {bare, name} or {name}
+	end
+
+	local function readFlag(name)
+		if type(getFlag) ~= 'function' then return end
+		for _, key in (workingKey[name] and {workingKey[name]} or flagCandidates(name)) do
+			local ok, val = pcall(getFlag, key)
+			if ok and val ~= nil then
+				return tostring(val), key
+			end
+		end
+	end
+
+	local function writeFlag(name, value)
+		if type(setFlag) ~= 'function' then return false end
+		local key = workingKey[name]
+		if key then
+			return (pcall(setFlag, key, value))
+		end
+		for _, candidate in flagCandidates(name) do
+			if pcall(setFlag, candidate, value) then
+				local confirmed = true
+				if type(getFlag) == 'function' then
+					local ok, val = pcall(getFlag, candidate)
+					confirmed = ok and val ~= nil and tostring(val) == tostring(value)
+				end
+				if confirmed then
+					workingKey[name] = candidate
+					return true
+				end
+			end
+		end
+		return false
+	end
 
 	local function captureDefaults()
-		if type(getFlag) ~= 'function' then return end
 		for _, name in flagNames do
-			local ok, val = pcall(getFlag, name)
-			if ok and val ~= nil then
-				defaults[name] = tostring(val)
+			local val = readFlag(name)
+			if val then
+				defaults[name] = val
 			end
 		end
 	end
@@ -8212,7 +8249,7 @@ run(function()
 		for _, name in flagNames do
 			local val = defaults[name]
 			if val then
-				pcall(setFlag, name, val)
+				writeFlag(name, val)
 			end
 		end
 	end
@@ -8230,12 +8267,20 @@ run(function()
 		local str = string.format('%.0f', NEW)
 		local str2 = string.format('%.0f', NEW2)
 
-		pcall(setFlag, 'DFIntDebugDefaultTargetWorldStepsPerFrame', str)
-		pcall(setFlag, 'DFIntMaxMissedWorldStepsRemembered', str)
-		pcall(setFlag, 'DFIntWorldStepsOffsetAdjustRate', str2)
-		pcall(setFlag, 'DFIntDebugSendDistInSteps', str)
-		pcall(setFlag, 'DFIntWorldStepMax', str)
-		pcall(setFlag, 'DFIntWarpFactor', str2)
+		local failed = {}
+		for name, value in {
+			DFIntDebugDefaultTargetWorldStepsPerFrame = str,
+			DFIntMaxMissedWorldStepsRemembered = str,
+			DFIntWorldStepsOffsetAdjustRate = str2,
+			DFIntDebugSendDistInSteps = str,
+			DFIntWorldStepMax = str,
+			DFIntWarpFactor = str2
+		} do
+			if not writeFlag(name, value) then
+				table.insert(failed, name)
+			end
+		end
+		return failed
 	end
 
 	FrameBuffer = vape.Categories.Blatant:CreateModule({
@@ -8251,13 +8296,13 @@ run(function()
 				end
 				local verified = false
 				repeat
-					applyFFlags(Latency.Value, Rate.Value)
-					if not verified and type(getFlag) == 'function' then
+					local failed = applyFFlags(Latency.Value, Rate.Value)
+					if not verified then
 						verified = true
-						local ok, val = pcall(getFlag, 'DFIntWorldStepMax')
-						local applied = tostring(string.format('%.0f', -2147483648 * ((tonumber(Latency.Value) or 0) <= 1 and 1.5 or tonumber(Latency.Value)) / 1000))
-						if not (ok and val ~= nil and tostring(val) == applied) then
-							pcall(warn or print, '[FrameBuffer] executor blocked DFInt flag writes - module may not work')
+						if #failed == #flagNames then
+							notif('FrameBuffer', 'your executor blocked every flag write, FrameBuffer cannot work here', 6, 'alert')
+						elseif #failed > 0 then
+							notif('FrameBuffer', 'these flags did not apply: '..table.concat(failed, ', '), 6, 'warning')
 						end
 					end
 					task.wait(1 / math.max(tonumber(Rate.Value) or 60, 1))
