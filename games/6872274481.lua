@@ -5608,13 +5608,24 @@ run(function()
     local _sharedHitBlock = nil
     local _hitBlockPatchers = {}
 
+    local _patchedBreaker = nil
+
+    local function liveBreaker()
+        local ok, live = pcall(function()
+            return bedwars.BlockBreakController and bedwars.BlockBreakController.blockBreaker
+        end)
+        return (ok and live) or bedwars.BlockBreaker
+    end
+
     getgenv().registerHitBlockPatch = function(key, fn)
         _hitBlockPatchers[key] = fn
-        if not _sharedHitBlock and bedwars.BlockBreaker then
-            _sharedHitBlock = bedwars.BlockBreaker.hitBlock
+        local breaker = _patchedBreaker or liveBreaker()
+        if not breaker then return end
+        if not _sharedHitBlock then
+            _sharedHitBlock = breaker.hitBlock
         end
-        if not bedwars.BlockBreaker then return end
-        bedwars.BlockBreaker.hitBlock = function(self, maid, raycastparams, ...)
+        _patchedBreaker = breaker
+        breaker.hitBlock = function(self, maid, raycastparams, ...)
             for _, patcher in _hitBlockPatchers do
                 local result = patcher(self, maid, raycastparams, ...)
                 if result ~= nil then return result end
@@ -5626,10 +5637,12 @@ run(function()
     getgenv().unregisterHitBlockPatch = function(key)
         _hitBlockPatchers[key] = nil
         if not next(_hitBlockPatchers) then
-            if bedwars.BlockBreaker then
-                bedwars.BlockBreaker.hitBlock = _sharedHitBlock
+            local breaker = _patchedBreaker or bedwars.BlockBreaker
+            if breaker then
+                breaker.hitBlock = _sharedHitBlock
             end
             _sharedHitBlock = nil
+            _patchedBreaker = nil
         end
     end
 
@@ -5747,9 +5760,11 @@ run(function()
 						currentBlock = block
 						updateBreakSpeed()
 					end
+					pcall(self.setCooldown, self, shouldSkip(currentBlock) and 0.3 or Time.Value)
 					end)
                 
                 updateBlacklistCache()
+                updateBreakSpeed()
                 
                 task.spawn(function()
                     while FastBreak.Enabled do
@@ -5758,7 +5773,7 @@ run(function()
                             bedCache = {}
                             blacklistCache = {}
                         end
-                        if pendingUpdate then updateBreakSpeed() end
+                        updateBreakSpeed()
                         task_wait(0.05) 
                     end
                 end)
@@ -27553,6 +27568,8 @@ run(function()
 	local BlockHighlight
 	local BreakerHighlightColor
 	local BreakerAngle
+	local SmartNuke
+	local smartLock
 	local FACES = {Vector3.new(3, 0, 0), Vector3.new(-3, 0, 0), Vector3.new(0, 3, 0), Vector3.new(0, -3, 0), Vector3.new(0, 0, 3), Vector3.new(0, 0, -3)}
 	local parts = {}
 	local highlightBox
@@ -27907,6 +27924,7 @@ run(function()
 
 	local function cleanupAll()
 		plan = nil
+		smartLock = nil
 		table.clear(breakableCache)
 		if highlightBox then
 			pcall(function() highlightBox:Destroy() end)
@@ -28018,6 +28036,126 @@ run(function()
 				end
 			end)
 		end)
+	end
+
+	local function smartRadiusOk(cell, originCell, radius)
+		local d = cell - originCell
+		return math.max(math.abs(d.X), math.abs(d.Y), math.abs(d.Z)) <= radius
+	end
+
+	local function smartReachableAir(origin, radius)
+		local originCell = bedwars.BlockController:getBlockPosition(origin) * 3
+		local air, queue, head = {}, {}, 1
+		for _, start in {originCell - Vector3.new(0, 3, 0), originCell, originCell + Vector3.new(0, 3, 0)} do
+			if not air[start] and not getPlacedBlock(start) then
+				air[start] = true
+				table.insert(queue, start)
+			end
+		end
+		while queue[head] do
+			local cell = queue[head]
+			head += 1
+			for _, f in FACES do
+				local nxt = cell + f
+				if not air[nxt] and smartRadiusOk(nxt, originCell, radius) and not getPlacedBlock(nxt) then
+					air[nxt] = true
+					table.insert(queue, nxt)
+				end
+			end
+		end
+		return air, originCell
+	end
+
+	local function smartHasFace(cell, air)
+		for _, f in FACES do
+			local nxt = cell + f
+			if air and air[nxt] or (not air and not getPlacedBlock(nxt)) then
+				return true
+			end
+		end
+		return false
+	end
+
+	local function smartFindBlock(bed, origin)
+		local radius = math.ceil(Range.Value / 3) * 3 + 3
+		local air, originCell = smartReachableAir(origin, radius)
+		local visited, layer = {}, {}
+		for _, cell in containedCells(bed) do
+			if (cell - origin).Magnitude < Range.Value and smartHasFace(cell, air) then
+				return cell, bed
+			end
+			visited[cell] = true
+			table.insert(layer, cell)
+		end
+		for _ = 1, 64 do
+			local nextLayer, best, bestBlock, bestDist = {}
+			local i = 1
+			while layer[i] do
+				local cell = layer[i]
+				i += 1
+				for _, f in FACES do
+					local nxt = cell + f
+					if visited[nxt] or not smartRadiusOk(nxt, originCell, radius) then continue end
+					visited[nxt] = true
+					local blk = getPlacedBlock(nxt)
+					if not blk then
+						if not air[nxt] then
+							table.insert(layer, nxt)
+						end
+						continue
+					end
+					if blk == bed or not blockAllowed(blk) or not isBreakable(blk) then continue end
+					local d = (nxt - origin).Magnitude
+					if d >= Range.Value then continue end
+					table.insert(nextLayer, nxt)
+					if smartHasFace(nxt, air) and (not bestDist or d < bestDist) then
+						best, bestBlock, bestDist = nxt, blk, d
+					end
+				end
+			end
+			if best then
+				return best, bestBlock
+			end
+			if #nextLayer == 0 then break end
+			layer = nextLayer
+		end
+	end
+
+	local function smartStep(beds, origin)
+		if smartLock then
+			local blk = getPlacedBlock(smartLock.cell)
+			if blk ~= smartLock.block or not smartLock.bed.Parent or (smartLock.cell - origin).Magnitude >= Range.Value or not smartHasFace(smartLock.cell) then
+				smartLock = nil
+			end
+		end
+		if not smartLock then
+			local bed, bedDist
+			for _, v in beds do
+				if v.Parent and (v:GetAttribute('BedShieldEndTime') or 0) <= workspace:GetServerTimeNow() and blockAllowed(v) and isBreakable(v) then
+					local d = nearestCellDistance(v, origin)
+					if d < Range.Value and (not bedDist or d < bedDist) then
+						bed, bedDist = v, d
+					end
+				end
+			end
+			if not bed then return false end
+			local cell, blk = smartFindBlock(bed, origin)
+			if not cell then return false end
+			smartLock = {cell = cell, block = blk, bed = bed}
+		end
+		plan = nil
+		drawRoute({smartLock.cell}, smartLock.cell)
+		setHighlight(smartLock.block)
+		local gap = BreakSpeed.Value
+		if BedCheck.Enabled and smartLock.block == smartLock.bed then
+			gap = math.max(gap, 0.3)
+		end
+		if tick() - lastHit >= gap and holdingCorrectTool(smartLock.block) then
+			lastHit = tick()
+			useKitAbilities()
+			hitCell(smartLock.cell, smartLock.block, origin)
+		end
+		return true
 	end
 
 	local ignoreList = {}
@@ -28138,6 +28276,10 @@ run(function()
 					end
 					local ok = pcall(function()
 						local origin = root.Position
+						if SmartNuke.Enabled and Bed.Enabled and Mode.Value ~= 'Legit' and smartStep(beds, origin) then
+							return
+						end
+						smartLock = nil
 						local target = pickTarget(origin)
 						if not target then
 							plan = nil
@@ -28198,6 +28340,7 @@ run(function()
 					end)
 					if not ok then
 						plan = nil
+						smartLock = nil
 						table.clear(breakableCache)
 					end
 				until not Nuker.Enabled
@@ -28287,6 +28430,15 @@ run(function()
 		Name = 'Bed Check',
 		Darker = true,
 		Tooltip = 'slows down to normal speed once ur actually hittin the bed'
+	})
+	SmartNuke = Nuker:CreateToggle({
+		Name = 'Smart Nuke',
+		Darker = true,
+		Tooltip = 'goes for the bed only: breaks the block covering it thats closest to u first, stays locked on that block till its gone, and only hits the bed once u can actually reach it (gaps sealed by another block dont count)',
+		Function = function()
+			smartLock = nil
+			plan = nil
+		end
 	})
 	LuckyBlock = Nuker:CreateToggle({
 		Name = 'Break Lucky Block',
