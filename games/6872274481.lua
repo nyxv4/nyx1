@@ -37793,28 +37793,58 @@ end)
 run(function()
 	local AnimationGiver
 	local AnimSpeed
-	local animIds = {
-		R15 = {
-			idle = 'rbxassetid://507766666',
-			walk = 'rbxassetid://507777826',
-			run = 'rbxassetid://507767714',
-			jump = 'rbxassetid://507765000',
-			fall = 'rbxassetid://507767968',
-			climb = 'rbxassetid://507765644',
-			swim = 'rbxassetid://913384386',
-			swimidle = 'rbxassetid://913389285'
+	local Pack
+	local animPacks = {
+		['Default'] = {
+			R15 = {idle = '507766666', walk = '507777826', run = '507767714', jump = '507765000', fall = '507767968', climb = '507765644', swim = '913384386', swimidle = '913389285'},
+			R6 = {idle = '180435571', walk = '180426354', run = '180426354', jump = '125750702', fall = '180436148', climb = '180436334', swim = '180426354', swimidle = '180435571'}
 		},
-		R6 = {
-			idle = 'rbxassetid://180435571',
-			walk = 'rbxassetid://180426354',
-			run = 'rbxassetid://180426354',
-			jump = 'rbxassetid://125750702',
-			fall = 'rbxassetid://180436148',
-			climb = 'rbxassetid://180436334',
-			swim = 'rbxassetid://180426354',
-			swimidle = 'rbxassetid://180435571'
-		}
+		['Ninja'] = {idle = '656117400', idle2 = '656118341', walk = '656121766', run = '656118852', jump = '656117878', fall = '656115606', climb = '656114359', swim = '656119721', swimidle = '656121397'},
+		['Toy'] = {idle = '782841498', idle2 = '782845736', walk = '782843345', run = '782842708', jump = '782847020', fall = '782846423', climb = '782843869', swim = '782844582', swimidle = '782845186'},
+		['Zombie'] = {idle = '616158929', idle2 = '616160636', walk = '616168032', run = '616163682', jump = '616161997', fall = '616157476', climb = '616156119', swim = '616165109', swimidle = '616166655'},
+		['Stylish'] = {idle = '616136790', idle2 = '616138447', walk = '616146177', run = '616140816', jump = '616139451', fall = '616134815', climb = '616133594', swim = '616143378', swimidle = '616144772'},
+		['Robot'] = {idle = '616088211', idle2 = '616089559', walk = '616095330', run = '616091570', jump = '616090535', fall = '616087089', climb = '616086039', swim = '616092998', swimidle = '616094091'},
+		['Cartoony'] = {idle = '742637544', idle2 = '742638445', walk = '742640026', run = '742638842', jump = '742637942', fall = '742637151', climb = '742636889', swim = '742639220', swimidle = '742639812'},
+		['Superhero'] = {idle = '616111295', idle2 = '616113536', walk = '616122287', run = '616117076', jump = '616115533', fall = '616108001', climb = '616104706', swim = '616119360', swimidle = '616120861'},
+		['Mage'] = {idle = '707742142', idle2 = '707855907', walk = '707897309', run = '707861613', jump = '707853694', fall = '707829716', climb = '707826056', swim = '707876443', swimidle = '707894699'},
+		['Levitation'] = {idle = '616006778', idle2 = '616008087', walk = '616013216', run = '616010382', jump = '616008936', fall = '616005863', climb = '616003713', swim = '616011509', swimidle = '616012453'},
+		['Vampire'] = {idle = '1083445855', idle2 = '1083450166', walk = '1083473930', run = '1083462077', jump = '1083455352', fall = '1083443587', climb = '1083439238', swim = '1083464683', swimidle = '1083467779'},
+		['Elder'] = {idle = '845397899', idle2 = '845400520', walk = '845403856', run = '845386501', jump = '845398858', fall = '845396048', climb = '845392038', swim = '845401742', swimidle = '845403127'},
+		['Werewolf'] = {idle = '1083195517', idle2 = '1083214717', walk = '1083178339', run = '1083216690', jump = '1083218792', fall = '1083189019', climb = '1083182000', swim = '1083222527', swimidle = '1083225406'},
+		['Knight'] = {idle = '657595757', idle2 = '657568135', walk = '657552124', run = '657564596', jump = '658409194', fall = '657600338', climb = '658360781', swim = '657560551', swimidle = '657557095'},
+		['Bold'] = {idle = '16738333868', idle2 = '16738334710', walk = '16738340646', run = '16738337225', jump = '16738336650', fall = '16738333171', climb = '16738332169', swim = '16738339158', swimidle = '16738339817'},
+		['Astronaut'] = {idle = '891621366', idle2 = '891633237', walk = '891667138', run = '891636393', jump = '891627522', fall = '891617961', climb = '891609353', swim = '891639666', swimidle = '891663592'},
+		['Bubbly'] = {idle = '910004836', idle2 = '910009958', walk = '910034870', run = '910025107', jump = '910016857', fall = '910001910', climb = '909997997', swim = '910028158', swimidle = '910030921'},
+		['Pirate'] = {idle = '750781874', idle2 = '750782770', walk = '750785693', run = '750783738', jump = '750782230', fall = '750780242', climb = '750779899', swim = '750784579', swimidle = '750785176'},
+		['Rthro'] = {idle = '2510196951', idle2 = '2510197257', walk = '2510202577', run = '2510198475', jump = '2510197830', fall = '2510195892', climb = '2510192778', swim = '2510199791', swimidle = '2510201162'},
+		['Oldschool'] = {idle = '5319828216', idle2 = '5319831086', walk = '5319847204', run = '5319844329', jump = '5319841935', fall = '5319839762', climb = '5319816685', swim = '5319850266', swimidle = '5319852613'},
+		['Realistic'] = {idle = '17172918855', idle2 = '17173014241', walk = '11600249883', run = '11600211410', jump = '11600210487', fall = '11600206437', climb = '11600205519', swim = '11600212676', swimidle = '11600213505'},
+		['No Boundaries'] = {idle = '18747067405', idle2 = '18747063918', walk = '18747074203', run = '18747070484', jump = '18747069148', fall = '18747062535', climb = '18747060903', swim = '18747073181', swimidle = '18747071682'},
+		['NFL Animation'] = {idle = '92080889861410', idle2 = '74451233229259', walk = '110358958299415', run = '117333533048078', jump = '119846112151352', fall = '129773241321032', climb = '134630013742019', swim = '132697394189921', swimidle = '79090109939093'},
+		['Adidas Aura'] = {idle = '110211186840347', idle2 = '114191137265065', walk = '83842218823011', run = '118320322718866', jump = '109996626521204', fall = '95603166884636', climb = '97824616490448', swim = '134530128383903', swimidle = '94922130551805'},
+		['Adidas Sports'] = {idle = '18537376492', idle2 = '18537371272', walk = '18537392113', run = '18537384940', jump = '18537380791', fall = '18537367238', climb = '18537363391', swim = '18537389531', swimidle = '18537387180'},
+		['Adidas Community'] = {idle = '122257458498464', idle2 = '102357151005774', walk = '122150855457006', run = '82598234841035', jump = '75290611992385', fall = '98600215928904', climb = '88763136693023', swim = '133308483266208', swimidle = '109346520324160'},
+		['Wickled Popular'] = {idle = '118832222982049', idle2 = '76049494037641', walk = '92072849924640', run = '72301599441680', jump = '104325245285198', fall = '121152442762481', climb = '131326830509784', swim = '99384245425157', swimidle = '113199415118199'},
+		['Catwalk Glam'] = {idle = '133806214992291', idle2 = '94970088341563', walk = '109168724482748', run = '81024476153754', jump = '116936326516985', fall = '92294537340807', climb = '119377220967554', swim = '134591743181628', swimidle = '98854111361360'},
+		['Princess'] = {idle = '941003647', idle2 = '941013098', walk = '941028902', run = '941015281', jump = '941008832', fall = '941000007', climb = '940996062', swim = '941018893', swimidle = '941025398'},
+		['Confident'] = {idle = '1069977950', idle2 = '1069987858', walk = '1070017263', run = '1070001516', jump = '1069984524', fall = '1069973677', climb = '1069946257', swim = '1070009914', swimidle = '1070012133'},
+		['Popstar'] = {idle = '1212900985', idle2 = '1150842221', walk = '1212980338', run = '1212980348', jump = '1212954642', fall = '1212900995', climb = '1213044953', swim = '1212852603', swimidle = '1070012133'},
+		['Patrol'] = {idle = '1149612882', idle2 = '1150842221', walk = '1151231493', run = '1150967949', jump = '1150944216', fall = '1148863382', climb = '1148811837', swim = '1151204998', swimidle = '1151221899'},
+		['Sneaky'] = {idle = '1132473842', idle2 = '1132477671', walk = '1132510133', run = '1132494274', jump = '1132489853', fall = '1132469004', climb = '1132461372', swim = '1132500520', swimidle = '1132506407'},
+		['Cowboy'] = {idle = '1014390418', idle2 = '1014398616', walk = '1014421541', run = '1014401683', jump = '1014394726', fall = '1014384571', climb = '1014380606', swim = '1014406523', swimidle = '1014411816'},
+		['Ghost'] = {idle = '616006778', idle2 = '616008087', walk = '616013216', run = '616013216', jump = '616008936', fall = '616005863', climb = '616003713', swim = '616011509', swimidle = '616012453'},
+		['Stylized Female'] = {idle = '4708191566', idle2 = '4708192150', walk = '4708193840', run = '4708192705', jump = '4708188025', fall = '4708186162', climb = '4708184253', swim = '4708189360', swimidle = '4708190607'},
+		['R15'] = {idle = '4211217646', idle2 = '4211218409', walk = '4211223236', run = '4211220381', jump = '4211219390', fall = '4211216152', climb = '4211214992', swim = '4211221314', swimidle = '4374694239'},
+		['Mocap'] = {idle = '913367814', idle2 = '913373430', walk = '913402848', run = '913376220', jump = '913370268', fall = '913365531', climb = '913362637', swim = '913384386', swimidle = '913389285'},
+		['Mr. Toilet'] = {idle = '4417977954', idle2 = '4417978624', walk = '2510202577', run = '4417979645', jump = '2510197830', fall = '2510195892', climb = '2510192778', swim = '2510199791', swimidle = '2510201162'},
+		['Blocky Mech'] = {idle = '4417977954', idle2 = '4417978624', walk = '2510202577', run = '4417979645', jump = '2510197830', fall = '2510195892', climb = '2510192778', swim = '2510199791', swimidle = '2510201162'},
+		['Udzal'] = {idle = '3303162274', idle2 = '3303162549', walk = '3303162967', run = '3236836670', jump = '2510197830', fall = '2510195892', climb = '2510192778', swim = '2510199791', swimidle = '2510201162'},
+		['Borock'] = {idle = '3293641938', idle2 = '3293642554', walk = '2510202577', run = '3236836670', jump = '2510197830', fall = '2510195892', climb = '2510192778', swim = '2510199791', swimidle = '2510201162'},
+		['Oinan Thickhoof'] = {idle = '657595757', idle2 = '657568135', walk = '2510202577', run = '3236836670', jump = '2510197830', fall = '2510195892', climb = '2510192778', swim = '2510199791', swimidle = '2510201162'},
+		['Wicked'] = {idle = '92849173543269', idle2 = '132238900951109', walk = '73718308412641', run = '135515454877967', jump = '78508480717326', fall = '78147885297412', climb = '129447497744818', swim = '110657013921774', swimidle = '129183123083281'},
+		['Unboxed'] = {idle = '98281136301627', idle2 = '138183121662404', walk = '90478085024465', run = '134824450619865', jump = '121454505477205', fall = '94788218468396', climb = '121145883950231', swim = '105962919001086', swimidle = '129126268464847'}
 	}
+	local packOrder = {'Default', 'Adidas Aura', 'Adidas Community', 'Adidas Sports', 'Astronaut', 'Blocky Mech', 'Bold', 'Borock', 'Bubbly', 'Cartoony', 'Catwalk Glam', 'Confident', 'Cowboy', 'Elder', 'Ghost', 'Knight', 'Levitation', 'Mage', 'Mocap', 'Mr. Toilet', 'NFL Animation', 'Ninja', 'No Boundaries', 'Oinan Thickhoof', 'Oldschool', 'Patrol', 'Pirate', 'Popstar', 'Princess', 'R15', 'Realistic', 'Robot', 'Rthro', 'Sneaky', 'Stylish', 'Stylized Female', 'Superhero', 'Toy', 'Udzal', 'Unboxed', 'Vampire', 'Werewolf', 'Wicked', 'Wickled Popular', 'Zombie'}
 	local tracks, current, currentName, humanoid = {}, nil, nil, nil
 
 	local function stopAll()
@@ -37835,14 +37865,20 @@ run(function()
 		if not hum or not AnimationGiver.Enabled or lplr.Character ~= char then return end
 		local animator = hum:FindFirstChildOfClass('Animator') or hum:WaitForChild('Animator', 5)
 		if not animator or not AnimationGiver.Enabled then return end
-		for name, id in animIds[hum.RigType == Enum.HumanoidRigType.R6 and 'R6' or 'R15'] do
-			local anim = Instance.new('Animation')
-			anim.AnimationId = id
-			local ok, track = pcall(animator.LoadAnimation, animator, anim)
-			if ok and track then
-				track.Priority = Enum.AnimationPriority.Core
-				track.Looped = name ~= 'jump'
-				tracks[name] = track
+		local pack = animPacks[Pack.Value] or animPacks.Default
+		if pack.R15 or pack.R6 then
+			pack = hum.RigType == Enum.HumanoidRigType.R6 and pack.R6 or pack.R15
+		end
+		for name, id in pack do
+			if tonumber(id) then
+				local anim = Instance.new('Animation')
+				anim.AnimationId = 'rbxassetid://' .. id
+				local ok, track = pcall(animator.LoadAnimation, animator, anim)
+				if ok and track then
+					track.Priority = Enum.AnimationPriority.Core
+					track.Looped = name ~= 'jump'
+					tracks[name] = track
+				end
 			end
 		end
 		humanoid = hum
@@ -37896,7 +37932,11 @@ run(function()
 				play('run', flat / 16)
 			end
 		else
-			play('idle')
+			if currentName == 'idle' or currentName == 'idle2' then
+				current:AdjustSpeed(AnimSpeed.Value)
+				return
+			end
+			play(tracks.idle2 and math.random() < 0.1 and 'idle2' or 'idle')
 		end
 	end
 
@@ -37915,7 +37955,17 @@ run(function()
 				stopAll()
 			end
 		end,
-		Tooltip = 'brings back the normal roblox walk, run, jump, fall, climb and idle animations that bedwars turns off'
+		Tooltip = 'brings back the normal roblox walk, run, jump, fall, climb and idle animations that bedwars turns off, with all the roblox animation packs'
+	})
+	Pack = AnimationGiver:CreateDropdown({
+		Name = 'Animation Pack',
+		List = packOrder,
+		Default = 'Default',
+		Function = function()
+			if AnimationGiver.Enabled then
+				task.spawn(setup, lplr.Character)
+			end
+		end
 	})
 	AnimSpeed = AnimationGiver:CreateSlider({
 		Name = 'Animation Speed',
