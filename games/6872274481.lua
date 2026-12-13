@@ -37792,8 +37792,10 @@ end)
 
 run(function()
 	local AnimationGiver
-	local AnimSpeed
-	local Pack
+	local ApplyTo
+	local HideOthers
+	local StatusLine
+	local slotDropdowns = {}
 	local animPacks = {
 		['Default'] = {
 			R15 = {idle = '507766666', walk = '507777826', run = '507767714', jump = '507765000', fall = '507767968', climb = '507765644', swim = '913384386', swimidle = '913389285'},
@@ -37845,134 +37847,250 @@ run(function()
 		['Unboxed'] = {idle = '98281136301627', idle2 = '138183121662404', walk = '90478085024465', run = '134824450619865', jump = '121454505477205', fall = '94788218468396', climb = '121145883950231', swim = '105962919001086', swimidle = '129126268464847'}
 	}
 	local packOrder = {'Default', 'Adidas Aura', 'Adidas Community', 'Adidas Sports', 'Astronaut', 'Blocky Mech', 'Bold', 'Borock', 'Bubbly', 'Cartoony', 'Catwalk Glam', 'Confident', 'Cowboy', 'Elder', 'Ghost', 'Knight', 'Levitation', 'Mage', 'Mocap', 'Mr. Toilet', 'NFL Animation', 'Ninja', 'No Boundaries', 'Oinan Thickhoof', 'Oldschool', 'Patrol', 'Pirate', 'Popstar', 'Princess', 'R15', 'Realistic', 'Robot', 'Rthro', 'Sneaky', 'Stylish', 'Stylized Female', 'Superhero', 'Toy', 'Udzal', 'Unboxed', 'Vampire', 'Werewolf', 'Wicked', 'Wickled Popular', 'Zombie'}
-	local tracks, current, currentName, humanoid = {}, nil, nil, nil
+	local applied = {}
+	local statusText
 
-	local function stopAll()
-		for _, track in tracks do
+	local function getPack(name)
+		return animPacks[name] or animPacks.Default
+	end
+
+	local function updateStatus()
+		if not statusText then return end
+		local parts = {}
+		for _, slot in {'Idle', 'Walk', 'Run', 'Jump', 'Fall', 'Climb', 'Swim'} do
+			table.insert(parts, slot .. ' - ' .. (slotDropdowns[slot] and slotDropdowns[slot].Value or 'Default'))
+		end
+		statusText.Text = 'Animation Giver | ' .. table.concat(parts, ', ')
+		statusText.Position = Vector2.new(10, gameCamera.ViewportSize.Y - 40)
+	end
+
+	local function stopChar(data)
+		for _, track in data.tracks do
 			pcall(function()
 				track:Stop(0.1)
 				track:Destroy()
 			end)
 		end
-		table.clear(tracks)
-		current, currentName, humanoid = nil, nil, nil
+		if data.localAnimator then
+			pcall(function()
+				data.localAnimator:Destroy()
+			end)
+		end
+	end
+
+	local function stopAll()
+		for _, data in applied do
+			stopChar(data)
+		end
+		table.clear(applied)
 	end
 
 	local function setup(char)
-		stopAll()
-		if not AnimationGiver.Enabled or not char then return end
+		if not AnimationGiver.Enabled or not char or applied[char] then return end
+		local plr = playersService:GetPlayerFromCharacter(char)
+		if not plr then return end
+		if ApplyTo.Value ~= 'Everyone' and plr ~= lplr then return end
 		local hum = char:WaitForChild('Humanoid', 10)
-		if not hum or not AnimationGiver.Enabled or lplr.Character ~= char then return end
-		local animator = hum:FindFirstChildOfClass('Animator') or hum:WaitForChild('Animator', 5)
-		if not animator or not AnimationGiver.Enabled then return end
-		local pack = animPacks[Pack.Value] or animPacks.Default
-		if pack.R15 or pack.R6 then
-			pack = hum.RigType == Enum.HumanoidRigType.R6 and pack.R6 or pack.R15
+		if not hum or not AnimationGiver.Enabled or hum.Parent ~= char then return end
+		local animator, localAnimator
+		if plr == lplr and HideOthers.Enabled then
+			localAnimator = Instance.new('Animator')
+			localAnimator.Parent = hum
+			animator = localAnimator
+		else
+			animator = hum:FindFirstChildOfClass('Animator') or hum:WaitForChild('Animator', 5)
 		end
-		for name, id in pack do
-			if tonumber(id) then
-				local anim = Instance.new('Animation')
-				anim.AnimationId = 'rbxassetid://' .. id
-				local ok, track = pcall(animator.LoadAnimation, animator, anim)
-				if ok and track then
-					track.Priority = Enum.AnimationPriority.Core
-					track.Looped = name ~= 'jump'
-					tracks[name] = track
+		if not animator or not AnimationGiver.Enabled or hum.Parent ~= char then
+			if localAnimator then localAnimator:Destroy() end
+			return
+		end
+		local data = {hum = hum, tracks = {}, current = nil, currentName = nil, localAnimator = localAnimator}
+		local r6 = hum.RigType == Enum.HumanoidRigType.R6
+		local function loadSlot(slot, id)
+			local anim = Instance.new('Animation')
+			anim.AnimationId = 'rbxassetid://' .. id
+			local ok, track = pcall(animator.LoadAnimation, animator, anim)
+			if ok and track then
+				track.Priority = Enum.AnimationPriority.Core
+				track.Looped = slot ~= 'jump'
+				data.tracks[slot] = track
+			end
+		end
+		for _, slot in {'Idle', 'Walk', 'Run', 'Jump', 'Fall', 'Climb', 'Swim'} do
+			local pack = getPack(slotDropdowns[slot] and slotDropdowns[slot].Value or 'Default')
+			if pack.R15 or pack.R6 then
+				pack = r6 and pack.R6 or pack.R15
+			end
+			local key = slot:lower()
+			loadSlot(key, pack[key])
+			if key == 'idle' and tonumber(pack.idle2) then
+				loadSlot('idle2', pack.idle2)
+			end
+			if key == 'swim' and tonumber(pack.swimidle) then
+				loadSlot('swimidle', pack.swimidle)
+			end
+		end
+		applied[char] = data
+	end
+
+	local function refreshAll()
+		stopAll()
+		setup(lplr.Character)
+		if ApplyTo.Value == 'Everyone' then
+			for _, plr in playersService:GetPlayers() do
+				if plr ~= lplr then
+					setup(plr.Character)
 				end
 			end
 		end
-		humanoid = hum
 	end
 
-	local function play(name, speed)
-		local track = tracks[name]
+	local function play(data, name, speed)
+		local track = data.tracks[name]
 		if not track then return end
-		if currentName ~= name then
-			if current then
-				current:Stop(0.2)
+		if data.currentName ~= name then
+			if data.current then
+				data.current:Stop(0.2)
 			end
 			track:Play(0.2)
-			current, currentName = track, name
+			data.current, data.currentName = track, name
 		elseif not track.IsPlaying and track.Looped then
 			track:Play(0.2)
 		end
-		track:AdjustSpeed((speed or 1) * AnimSpeed.Value)
+		track:AdjustSpeed(speed or 1)
 	end
 
-	local function step()
-		local hum = humanoid
+	local function step(data)
+		local hum = data.hum
 		if not hum or not hum.Parent or hum.Health <= 0 then return end
 		local root = hum.RootPart
 		local velocity = root and root.AssemblyLinearVelocity or Vector3.zero
 		local flat = (velocity * Vector3.new(1, 0, 1)).Magnitude
 		local state = hum:GetState()
 		if state == Enum.HumanoidStateType.Jumping then
-			play('jump')
+			play(data, 'jump')
 		elseif state == Enum.HumanoidStateType.Freefall then
-			if currentName ~= 'jump' or not current.IsPlaying then
-				play('fall')
+			if data.currentName ~= 'jump' or not data.current.IsPlaying then
+				play(data, 'fall')
 			end
 		elseif state == Enum.HumanoidStateType.Climbing then
-			play('climb', math.max(math.abs(velocity.Y) / 5, 0.1))
+			play(data, 'climb', math.max(math.abs(velocity.Y) / 5, 0.1))
 		elseif state == Enum.HumanoidStateType.Swimming then
 			if flat > 1 then
-				play('swim', flat / 10)
+				play(data, 'swim', flat / 10)
 			else
-				play('swimidle')
+				play(data, 'swimidle')
 			end
 		elseif state == Enum.HumanoidStateType.Seated or state == Enum.HumanoidStateType.Dead or state == Enum.HumanoidStateType.Physics then
-			if current then
-				current:Stop(0.2)
-				current, currentName = nil, nil
+			if data.current then
+				data.current:Stop(0.2)
+				data.current, data.currentName = nil, nil
 			end
 		elseif flat > 0.5 and hum.MoveDirection.Magnitude > 0 then
 			if flat < 10 then
-				play('walk', flat / 6.4)
+				play(data, 'walk', flat / 6.4)
 			else
-				play('run', flat / 16)
+				play(data, 'run', flat / 16)
 			end
 		else
-			if currentName == 'idle' or currentName == 'idle2' then
-				current:AdjustSpeed(AnimSpeed.Value)
+			if data.currentName == 'idle' or data.currentName == 'idle2' then
+				data.current:AdjustSpeed(1)
 				return
 			end
-			play(tracks.idle2 and math.random() < 0.1 and 'idle2' or 'idle')
+			play(data, data.tracks.idle2 and math.random() < 0.1 and 'idle2' or 'idle')
 		end
 	end
 
-	AnimationGiver = vape.Categories.Render:CreateModule({
-		Name = 'AnimationGiver',
+	AnimationGiver = vape.Categories.Utility:CreateModule({
+		Name = 'Animation Giver',
 		Function = function(callback)
 			if callback then
 				AnimationGiver:Clean(lplr.CharacterAdded:Connect(function(char)
 					task.spawn(setup, char)
 				end))
-				AnimationGiver:Clean(runService.Heartbeat:Connect(function()
-					pcall(step)
+				AnimationGiver:Clean(playersService.PlayerAdded:Connect(function(plr)
+					plr.CharacterAdded:Connect(function(char)
+						task.spawn(setup, char)
+					end)
 				end))
-				task.spawn(setup, lplr.Character)
+				AnimationGiver:Clean(playersService.PlayerRemoving:Connect(function(plr)
+					if applied[plr.Character] then
+						stopChar(applied[plr.Character])
+						applied[plr.Character] = nil
+					end
+				end))
+				AnimationGiver:Clean(runService.Heartbeat:Connect(function()
+					for char, data in applied do
+						if char.Parent then
+							pcall(step, data)
+						else
+							stopChar(data)
+							applied[char] = nil
+						end
+					end
+				end))
+				statusText = Drawing.new('Text')
+				statusText.Size = 15
+				statusText.Color = Color3.new(1, 1, 1)
+				statusText.Outline = true
+				statusText.Visible = StatusLine.Enabled
+				AnimationGiver:Clean(function()
+					if statusText then
+						pcall(function()
+							statusText:Remove()
+						end)
+						statusText = nil
+					end
+				end)
+				task.spawn(updateStatus)
+				task.spawn(refreshAll)
 			else
 				stopAll()
 			end
 		end,
-		Tooltip = 'brings back the normal roblox walk, run, jump, fall, climb and idle animations that bedwars turns off, with all the roblox animation packs'
+		Tooltip = 'brings back the normal roblox movement animations that bedwars turns off, with every roblox animation pack'
 	})
-	Pack = AnimationGiver:CreateDropdown({
-		Name = 'Animation Pack',
-		List = packOrder,
-		Default = 'Default',
+	for _, slot in {'Idle', 'Walk', 'Run', 'Jump', 'Fall', 'Climb', 'Swim'} do
+		slotDropdowns[slot] = AnimationGiver:CreateDropdown({
+			Name = slot,
+			List = packOrder,
+			Default = 'Default',
+			Function = function()
+				task.spawn(updateStatus)
+				if AnimationGiver.Enabled then
+					task.spawn(refreshAll)
+				end
+			end
+		})
+	end
+	ApplyTo = AnimationGiver:CreateDropdown({
+		Name = 'Apply To',
+		List = {'LocalPlayer', 'Everyone'},
+		Default = 'LocalPlayer',
 		Function = function()
 			if AnimationGiver.Enabled then
-				task.spawn(setup, lplr.Character)
+				task.spawn(refreshAll)
 			end
 		end
 	})
-	AnimSpeed = AnimationGiver:CreateSlider({
-		Name = 'Animation Speed',
-		Min = 0.1,
-		Max = 3,
-		Default = 1,
-		Decimal = 10
+	HideOthers = AnimationGiver:CreateToggle({
+		Name = 'Hide From Others',
+		Default = false,
+		Function = function()
+			if AnimationGiver.Enabled then
+				task.spawn(refreshAll)
+			end
+		end
+	})
+	StatusLine = AnimationGiver:CreateToggle({
+		Name = 'Status Line',
+		Default = false,
+		Function = function(callback)
+			if statusText then
+				statusText.Visible = callback
+				updateStatus()
+			end
+		end
 	})
 	vape:Clean(stopAll)
 end)
