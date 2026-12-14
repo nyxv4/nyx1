@@ -431,7 +431,7 @@ run(function()
 				runService:BindToRenderStep(shakeBindName, Enum.RenderPriority.Camera.Value + 2, function(dt)
 					dt = math.min(dt, 1 / 30)
 					shakeTime += dt
-					local target = (ShakeToggle and ShakeToggle.Enabled and ent ~= nil) and 1 or 0
+					local target = (ShakeToggle and ShakeToggle.Enabled) and 1 or 0
 					shakeLevel += (target - shakeLevel) * (1 - math.exp(-6 * dt))
 					if shakeLevel < 0.001 then
 						if target == 0 then shakeLevel = 0 end
