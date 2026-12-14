@@ -7663,8 +7663,10 @@ run(function()
 		end
 
 		if not AttackRemote then return false end
+		-- Raw FireServer is dropped server-side (see comment above); reporting it as a
+		-- send would hide a dead net path. Try it anyway, but don't count it.
 		AttackRemote:FireServer(payload)
-		return true
+		return false
 	end
 
 	local function isOnTinker()
@@ -9301,7 +9303,7 @@ run(function()
 					lastAttemptFireError = tick()
 					warn('[Killaura] timing update error: ' .. tostring(updateErr))
 				end
-				-- throttled blocker report so a dead aura says why
+				-- throttled status report: either why it's blocked, or send/confirm counts
 				local nowT = tick()
 				if nowT - (store._kaDiagT or 0) >= 5 then
 					store._kaDiagT = nowT
@@ -9310,6 +9312,8 @@ run(function()
 							tostring(store.kaBlock), tostring(store.kaDataBlock), kaPeriod, tostring(AttackRange and AttackRange.Value),
 							tostring(Targets and Targets.Players and Targets.Players.Enabled),
 							tostring(Targets and Targets.NPCs and Targets.NPCs.Enabled)))
+					else
+						warn(('[Killaura] sending: %d sent, %d hit-confirmed'):format(store.kaSent or 0, store.kaHits or 0))
 					end
 				end
 			end
