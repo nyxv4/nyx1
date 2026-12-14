@@ -9074,7 +9074,11 @@ run(function()
 	local function inReach(v)
 		local root = entitylib.character and entitylib.character.RootPart
 		if not root or not v or not v.RootPart then return false end
-		return (v.RootPart.Position - root.Position).Magnitude <= (AttackRange.Value + 0)
+		if (v.RootPart.Position - root.Position).Magnitude <= AttackRange.Value then return true end
+		if PingComp and PingComp.Enabled then
+			return predictedDist(v.Character) <= AttackRange.Value
+		end
+		return false
 	end
 
 	local function aliveTarget(v)
@@ -9533,14 +9537,15 @@ run(function()
 		return true
 	end
 
-	local function compensateTarget(tchar, targetPos)
-		if not (PingComp and PingComp.Enabled) then return targetPos end
-		local root = tchar.PrimaryPart
-		if not root then return targetPos end
+	local function predictPos(char, leadScale)
+		local root = char and char.PrimaryPart
+		if not root then return nil end
+		local pos = root.Position
+		if not (PingComp and PingComp.Enabled) then return pos end
 		local vel = root.AssemblyLinearVelocity
-		local lead = math.clamp(netPing() + 0.05, 0, 0.3)
+		local lead = math.clamp(netPing() + 0.05, 0, 0.3) * (leadScale or 1)
 		local dy = 0
-		local hum = tchar:FindFirstChildOfClass('Humanoid')
+		local hum = char:FindFirstChildOfClass('Humanoid')
 		if (hum and hum.FloorMaterial == Enum.Material.Air) or math.abs(vel.Y) > 3 then
 			dy = math.clamp(vel.Y * lead - 0.5 * workspace.Gravity * lead * lead, -6, 6)
 		end
@@ -9548,7 +9553,17 @@ run(function()
 		if offset.Magnitude > 7 then
 			offset = offset.Unit * 7
 		end
-		return targetPos + offset
+		return pos + offset
+	end
+
+	local function compensateTarget(tchar, targetPos)
+		return predictPos(tchar, 1) or targetPos
+	end
+
+	local function predictedDist(tchar)
+		local t = predictPos(tchar, 1)
+		local s = predictPos(lplr.Character, 0.5)
+		return (t and s) and (t - s).Magnitude or math.huge
 	end
 
 	local function getJitterMargin()
@@ -10735,7 +10750,7 @@ run(function()
 		_fastAcqTime = now
 		_fastAcqRes = nil
 		local list = entitylib.AllPosition({
-			Range = AttackRange.Value + 0,
+			Range = AttackRange.Value + ((PingComp and PingComp.Enabled) and math.clamp(netPing() * 3, 0, 1.5) or 0),
 			Wallcheck = Targets.Walls.Enabled or nil,
 			Part = 'RootPart',
 			Players = Targets.Players.Enabled,
@@ -10781,8 +10796,11 @@ run(function()
 		local selfPos = entitylib.character.RootPart.Position
 		local targetPos = tchar.PrimaryPart.Position
 		local dist = (targetPos - selfPos).Magnitude
-		if dist > AttackRange.Value + 0 then return false end
 		targetPos = compensateTarget(tchar, targetPos)
+		if PingComp and PingComp.Enabled then
+			dist = predictedDist(tchar)
+		end
+		if dist > AttackRange.Value + 0 then return false end
 
 		if AirHit and AirHit.Enabled and AirHitsChance and AirHitsChance.Value < 100 then
 			local hum = tchar:FindFirstChildOfClass('Humanoid')
