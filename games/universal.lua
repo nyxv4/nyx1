@@ -392,7 +392,19 @@ run(function()
 	local CircleObject
 	local RightClick
 	local ShowTarget
+	local ShakeToggle
+	local ShakeStrength
+	local ShakeHorizontal
+	local ShakeVertical
+	local ShakeHSmooth
+	local ShakeVSmooth
+	local ShakeSpeed
 	local moveConst = Vector2.new(1, 0.77) * math.rad(0.5)
+	local shakeLevel = 0
+	local shakeSmH = 0
+	local shakeSmV = 0
+	local shakeTime = 0
+	local shakeSeed = 0
 
 	local function wrapAngle(num)
 		num = num % math.pi
@@ -410,6 +422,40 @@ run(function()
 			if callback then
 				local ent
 				local rightClicked = not RightClick.Enabled or inputService:IsMouseButtonPressed(1)
+				shakeLevel = 0
+				shakeSmH = 0
+				shakeSmV = 0
+				shakeTime = 0
+				shakeSeed = Random.new():NextNumber() * 1000
+				local shakeBindName = 'vapeAimAssistShake'
+				AimAssist:Clean(function()
+					pcall(function() runService:UnbindFromRenderStep(shakeBindName) end)
+					shakeLevel = 0
+				end)
+				-- Camera+2: composes the offset on top of this frame's final CFrame, no accumulation
+				runService:BindToRenderStep(shakeBindName, Enum.RenderPriority.Camera.Value + 2, function(dt)
+					dt = math.min(dt, 1 / 30)
+					shakeTime += dt
+					local target = (ShakeToggle and ShakeToggle.Enabled and ent ~= nil) and 1 or 0
+					shakeLevel += (target - shakeLevel) * (1 - math.exp(-6 * dt))
+					if shakeLevel < 0.001 then
+						if target == 0 then shakeLevel = 0 end
+						return
+					end
+					local str = math.clamp(ShakeStrength and ShakeStrength.Value or 0, 0, 100) / 100
+					local hAmt = math.clamp(ShakeHorizontal and ShakeHorizontal.Value or 0, 0, 100) / 100
+					local vAmt = math.clamp(ShakeVertical and ShakeVertical.Value or 0, 0, 100) / 100
+					if str <= 0 or (hAmt <= 0 and vAmt <= 0) then return end
+					local t = shakeTime * (ShakeSpeed and ShakeSpeed.Value or 2.5)
+					local rawH = math.noise(t, shakeSeed, 0) * 0.75 + math.noise(t * 2.3, shakeSeed + 40, 0) * 0.25
+					local rawV = math.noise(shakeSeed + 80, t * 0.9, 0) * 0.75 + math.noise(shakeSeed + 120, t * 2.1, 0) * 0.25
+					shakeSmH += (rawH - shakeSmH) * (1 - math.exp(-(30 - math.clamp(ShakeHSmooth and ShakeHSmooth.Value or 0, 0, 100) * 0.28) * dt))
+					shakeSmV += (rawV - shakeSmV) * (1 - math.exp(-(30 - math.clamp(ShakeVSmooth and ShakeVSmooth.Value or 0, 0, 100) * 0.28) * dt))
+					local cam = workspace.CurrentCamera
+					if not cam then return end
+					local amp = math.rad(3) * str * shakeLevel
+					cam.CFrame = cam.CFrame * CFrame.Angles(shakeSmV * amp * vAmt, shakeSmH * amp * hAmt, 0)
+				end)
 				AimAssist:Clean(runService.RenderStepped:Connect(function(dt)
 					if CircleObject then
 						CircleObject.Position = inputService:GetMouseLocation()
@@ -554,6 +600,65 @@ run(function()
 	})
 	ShowTarget = AimAssist:CreateToggle({
 		Name = 'Show target info'
+	})
+	ShakeToggle = AimAssist:CreateToggle({
+		Name = 'Shake',
+		Default = false,
+		Tooltip = 'camera shake while a target is being aimed at',
+		Function = function(callback)
+			for _, opt in {ShakeStrength, ShakeHorizontal, ShakeVertical, ShakeHSmooth, ShakeVSmooth, ShakeSpeed} do
+				if opt and opt.Object then opt.Object.Visible = callback end
+			end
+		end
+	})
+	ShakeStrength = AimAssist:CreateSlider({
+		Name = 'Shake Strength',
+		Min = 0,
+		Max = 100,
+		Default = 40,
+		Visible = false,
+		Tooltip = 'overall shake intensity (0-100)'
+	})
+	ShakeHorizontal = AimAssist:CreateSlider({
+		Name = 'Shake Horizontal',
+		Min = 0,
+		Max = 100,
+		Default = 60,
+		Visible = false,
+		Tooltip = 'left-right shake amount'
+	})
+	ShakeVertical = AimAssist:CreateSlider({
+		Name = 'Shake Vertical',
+		Min = 0,
+		Max = 100,
+		Default = 40,
+		Visible = false,
+		Tooltip = 'up-down shake amount'
+	})
+	ShakeHSmooth = AimAssist:CreateSlider({
+		Name = 'Shake Horizontal Smoothness',
+		Min = 0,
+		Max = 100,
+		Default = 55,
+		Visible = false,
+		Tooltip = 'higher = smoother horizontal motion'
+	})
+	ShakeVSmooth = AimAssist:CreateSlider({
+		Name = 'Shake Vertical Smoothness',
+		Min = 0,
+		Max = 100,
+		Default = 55,
+		Visible = false,
+		Tooltip = 'higher = smoother vertical motion'
+	})
+	ShakeSpeed = AimAssist:CreateSlider({
+		Name = 'Shake Speed',
+		Min = 0.1,
+		Max = 20,
+		Default = 2.5,
+		Decimal = 10,
+		Visible = false,
+		Tooltip = 'frequency of the shake'
 	})
 end)
 	

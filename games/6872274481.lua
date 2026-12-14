@@ -3442,6 +3442,13 @@ run(function()
 	local AimPart
 	local ViewMode
 	local PriorityMode
+	local ShakeToggle
+	local ShakeStrength
+	local ShakeHorizontal
+	local ShakeVertical
+	local ShakeHSmooth
+	local ShakeVSmooth
+	local ShakeSpeed
 	local WorkWithProjectiles
 	local projRayCheck = RaycastParams.new()
 	projRayCheck.FilterType = Enum.RaycastFilterType.Include
@@ -3484,6 +3491,12 @@ run(function()
 	local aimTarget = nil
 	local aimReactAt = 0
 	local rng = Random.new()
+	local shakeLevel = 0
+	local shakeSmH = 0
+	local shakeSmV = 0
+	local shakeTime = 0
+	local shakeSeed = 0
+	local aimEngaged = false
 
 	local function getAimAlpha(speedVal, smoothVal, dt)
 		local baseAlpha = math.clamp(speedVal * 0.025, 0.005, 0.98)
@@ -3548,12 +3561,50 @@ run(function()
 				lockedTarget = nil
 				lastValidTarget = nil
 				lastValidTime = 0
+				shakeLevel = 0
+				shakeSmH = 0
+				shakeSmV = 0
+				shakeTime = 0
+				shakeSeed = rng:NextNumber() * 1000
+				aimEngaged = false
 				local aimBindName = 'vapeAimAssist'
+				local shakeBindName = 'vapeAimAssistShake'
 				AimAssist:Clean(function()
 					pcall(function() runService:UnbindFromRenderStep(aimBindName) end)
+					pcall(function() runService:UnbindFromRenderStep(shakeBindName) end)
+					aimEngaged = false
+					shakeLevel = 0
+				end)
+				-- Runs at Camera+2, after the camera script and the aim bind at +1, so the
+				-- offset composes on top of this frame's final CFrame and never accumulates.
+				runService:BindToRenderStep(shakeBindName, Enum.RenderPriority.Camera.Value + 2, function(dt)
+					dt = math.min(dt, 1 / 30)
+					shakeTime += dt
+					local target = (ShakeToggle and ShakeToggle.Enabled and aimEngaged) and 1 or 0
+					shakeLevel += (target - shakeLevel) * (1 - math.exp(-6 * dt))
+					if shakeLevel < 0.001 then
+						if target == 0 then shakeLevel = 0 end
+						return
+					end
+					local str = math.clamp(ShakeStrength and ShakeStrength.Value or 0, 0, 100) / 100
+					local hAmt = math.clamp(ShakeHorizontal and ShakeHorizontal.Value or 0, 0, 100) / 100
+					local vAmt = math.clamp(ShakeVertical and ShakeVertical.Value or 0, 0, 100) / 100
+					if str <= 0 or (hAmt <= 0 and vAmt <= 0) then return end
+					local t = shakeTime * (ShakeSpeed and ShakeSpeed.Value or 2.5)
+					-- two noise octaves per axis: organic motion, deterministic per frame
+					local rawH = math.noise(t, shakeSeed, 0) * 0.75 + math.noise(t * 2.3, shakeSeed + 40, 0) * 0.25
+					local rawV = math.noise(shakeSeed + 80, t * 0.9, 0) * 0.75 + math.noise(shakeSeed + 120, t * 2.1, 0) * 0.25
+					-- per-axis smoothing: higher slider = slower tracking of the raw noise
+					shakeSmH += (rawH - shakeSmH) * (1 - math.exp(-(30 - math.clamp(ShakeHSmooth and ShakeHSmooth.Value or 0, 0, 100) * 0.28) * dt))
+					shakeSmV += (rawV - shakeSmV) * (1 - math.exp(-(30 - math.clamp(ShakeVSmooth and ShakeVSmooth.Value or 0, 0, 100) * 0.28) * dt))
+					local cam = workspace.CurrentCamera
+					if not cam then return end
+					local amp = math.rad(3) * str * shakeLevel
+					cam.CFrame = cam.CFrame * CFrame.Angles(shakeSmV * amp * vAmt, shakeSmH * amp * hAmt, 0)
 				end)
 				runService:BindToRenderStep(aimBindName, Enum.RenderPriority.Camera.Value + 1, (function(dt)
 					dt = math.min(dt, 1 / 30)
+					aimEngaged = false
 
 					if not entitylib.isAlive or not entitylib.character or not entitylib.character.RootPart then
 						lockedTarget = nil
@@ -3644,6 +3695,7 @@ run(function()
 					end
 
 					if not ent then return end
+					aimEngaged = true
 
 					if not (KillauraTarget and KillauraTarget.Enabled) then
 						if not isEntValid(ent) then
@@ -3747,6 +3799,8 @@ run(function()
 			else
 				lockedTarget = nil
 				lastValidTarget = nil
+				aimEngaged = false
+				shakeLevel = 0
 			end
 		end,
 		Tooltip = 'aa with smooth tracking'
@@ -3833,6 +3887,66 @@ run(function()
 
 	KillauraTarget = AimAssist:CreateToggle({
 		Name = 'Use Killaura Target',
+	})
+
+	ShakeToggle = AimAssist:CreateToggle({
+		Name = 'Shake',
+		Default = false,
+		Tooltip = 'camera shake while a target is being aimed at',
+		Function = function(callback)
+			for _, opt in {ShakeStrength, ShakeHorizontal, ShakeVertical, ShakeHSmooth, ShakeVSmooth, ShakeSpeed} do
+				if opt and opt.Object then opt.Object.Visible = callback end
+			end
+		end
+	})
+	ShakeStrength = AimAssist:CreateSlider({
+		Name = 'Shake Strength',
+		Min = 0,
+		Max = 100,
+		Default = 40,
+		Visible = false,
+		Tooltip = 'overall shake intensity (0-100)'
+	})
+	ShakeHorizontal = AimAssist:CreateSlider({
+		Name = 'Shake Horizontal',
+		Min = 0,
+		Max = 100,
+		Default = 60,
+		Visible = false,
+		Tooltip = 'left-right shake amount'
+	})
+	ShakeVertical = AimAssist:CreateSlider({
+		Name = 'Shake Vertical',
+		Min = 0,
+		Max = 100,
+		Default = 40,
+		Visible = false,
+		Tooltip = 'up-down shake amount'
+	})
+	ShakeHSmooth = AimAssist:CreateSlider({
+		Name = 'Shake Horizontal Smoothness',
+		Min = 0,
+		Max = 100,
+		Default = 55,
+		Visible = false,
+		Tooltip = 'higher = smoother horizontal motion'
+	})
+	ShakeVSmooth = AimAssist:CreateSlider({
+		Name = 'Shake Vertical Smoothness',
+		Min = 0,
+		Max = 100,
+		Default = 55,
+		Visible = false,
+		Tooltip = 'higher = smoother vertical motion'
+	})
+	ShakeSpeed = AimAssist:CreateSlider({
+		Name = 'Shake Speed',
+		Min = 0.1,
+		Max = 20,
+		Default = 2.5,
+		Decimal = 10,
+		Visible = false,
+		Tooltip = 'frequency of the shake'
 	})
 
 	ShopCheck = AimAssist:CreateToggle({
