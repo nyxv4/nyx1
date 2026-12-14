@@ -27115,6 +27115,7 @@ run(function()
 	local highlightBox
 	local plan
 	local lastHit = 0
+	local nukerFailUntil = 0
 	local lastYetiUse = 0
 	local breakableCache = setmetatable({}, {__mode = 'k'})
 	local hbMounted, hbPart, hbRef, hbBlock, hbMax, hbLast, hbPercent = nil, nil, nil, nil, 1, 0, -1
@@ -27558,7 +27559,11 @@ run(function()
 			hitNormal = faceNormal(cell, origin)
 		}):andThen(function(result)
 			if result == 'cancelled' then
+				if BreakSpeed.Value <= 0 then
+					nukerFailUntil = tick() + 4.5
+				end
 				plan = nil
+				smartLock = nil
 				return
 			end
 			if not Effect.Enabled then return end
@@ -27690,7 +27695,7 @@ run(function()
 		if BedCheck.Enabled and smartLock.block == smartLock.bed then
 			gap = math.max(gap, 0.3)
 		end
-		if tick() - lastHit >= gap and holdingCorrectTool(smartLock.block) then
+		if tick() - lastHit >= gap and tick() >= nukerFailUntil and holdingCorrectTool(smartLock.block) then
 			lastHit = tick()
 			useKitAbilities()
 			hitCell(smartLock.cell, smartLock.block, origin)
@@ -27872,7 +27877,7 @@ run(function()
 						if BedCheck.Enabled and frontBlock == target and target.Name == 'bed' then
 							gap = math.max(gap, 0.3)
 						end
-						if tick() - lastHit >= gap and holdingCorrectTool(frontBlock) then
+						if tick() - lastHit >= gap and tick() >= nukerFailUntil and holdingCorrectTool(frontBlock) then
 							lastHit = tick()
 							useKitAbilities()
 							hitCell(front, frontBlock, origin)
