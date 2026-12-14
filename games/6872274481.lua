@@ -1399,10 +1399,29 @@ run(function()
 		PlayerProfileUIController = require(lplr.PlayerScripts.TS.controllers.global['player-profile']['player-profile-ui-controller']),
 		HudAliveCount = require(lplr.PlayerScripts.TS.controllers.global['top-bar'].ui.game['hud-alive-player-counts']).HudAlivePlayerCounts,
 		ItemMeta = (function()
-			local fn = require(replicatedStorage.TS.item['item-meta']).getItemMeta
-			for i = 1, 6 do
-				local v = debug.getupvalue(fn, i)
-				if type(v) == 'table' and next(v) then return v end
+			local okM, mod = pcall(require, replicatedStorage.TS.item['item-meta'])
+			if okM and type(mod) == 'table' then
+				for _, k in {'ItemMeta', 'itemMeta', 'ItemMetadata', 'ItemMetaTable', 'Defaults'} do
+					local v = mod[k]
+					if type(v) == 'table' and next(v) then return v end
+				end
+				for _, v in pairs(mod) do
+					if type(v) == 'table' then
+						local n = 0
+						for key in pairs(v) do
+							if type(key) == 'string' then
+								n = n + 1
+								if n > 30 then return v end
+							end
+						end
+					end
+				end
+			end
+			local fn = okM and mod and mod.getItemMeta
+			if type(fn) ~= 'function' then return {} end
+			for i = 1, 15 do
+				local okU, _, v = pcall(debug.getupvalue, fn, i)
+				if okU and type(v) == 'table' and next(v) then return v end
 			end
 			return {}
 		end)(),
@@ -7678,14 +7697,43 @@ run(function()
 	local _adCacheMeta = nil
 	local _adCacheTime = 0
 
+	local function findItemMeta(toolName)
+		local itemMeta = bedwars.ItemMeta
+		if not itemMeta or type(itemMeta) ~= 'table' or not toolName then return nil end
+		local direct = itemMeta[toolName]
+		if direct then return direct end
+		local lower = toolName:lower()
+		local underscored = lower:gsub('[%s%-]+', '_')
+		for key, meta in pairs(itemMeta) do
+			if type(key) == 'string' and (key:lower() == lower or key:lower() == underscored or key:lower():gsub('[%s%-]+', '_') == underscored) then
+				return meta
+			end
+		end
+		return nil
+	end
+
 	local function isMeleeWeapon(toolName)
 		if not toolName then return false end
 		local lower = toolName:lower()
 		if lower:find('frosty_hammer') or lower:find('tinker') or lower:find('chainsaw') or lower:find('sword') or lower:find('blade') or lower:find('scythe') or lower:find('dagger') or lower:find('hammer') or lower:find('axe') then
 			return true
 		end
-		local meta = bedwars.ItemMeta and bedwars.ItemMeta[toolName]
+		local meta = findItemMeta(toolName)
 		return meta and (meta.sword ~= nil or meta.tinkerChainsaw ~= nil or meta.tinkerMech ~= nil)
+	end
+
+	local function findEquippedMeleeTool()
+		local char = lplr.Character
+		local function scan(parent)
+			if not parent then return nil end
+			for _, c in parent:GetChildren() do
+				if c:IsA('Tool') and isMeleeWeapon(c.Name) then
+					return {tool = c, amount = 1}
+				end
+			end
+			return nil
+		end
+		return scan(char) or scan(lplr:FindFirstChildOfClass('Backpack'))
 	end
 
 	-- True when the held item is definitely not a melee weapon (blocks, bows,
@@ -7701,58 +7749,65 @@ run(function()
 	local function handIsBlock()
 		local live = liveHandTool()
 		if live then
-			local meta = bedwars.ItemMeta and bedwars.ItemMeta[live.Name]
+			local meta = findItemMeta(live.Name)
 			if meta then return meta.block == true end
 		end
 		return store.hand ~= nil and store.hand.toolType == 'block'
 	end
 
 	local function computeAttackData()
-		if not entitylib.isAlive then return false end
+		store.kaDataBlock = nil
+		if not entitylib.isAlive then store.kaDataBlock = 'dead' return false end
 
 		local casting = lplr:GetAttribute('IsCasting')
 		if casting ~= nil and casting ~= false and casting ~= 0 and casting ~= '' then
-			if casting == true then return false end
-			if type(casting) == 'number' and casting > workspace:GetServerTimeNow() then return false end
+			if casting == true then store.kaDataBlock = 'casting' return false end
+			if type(casting) == 'number' and casting > workspace:GetServerTimeNow() then store.kaDataBlock = 'casting' return false end
 		end
 
-		if bedwars.SwordController and bedwars.SwordController.disableSwingState then return false end
+		if bedwars.SwordController and bedwars.SwordController.disableSwingState then store.kaDataBlock = 'swing-disabled' return false end
 
 		local stunned = lplr.Character and lplr.Character:GetAttribute('StunnedUntilTime')
-		if stunned and stunned > workspace:GetServerTimeNow() then return false end
+		if stunned and stunned > workspace:GetServerTimeNow() then store.kaDataBlock = 'stunned' return false end
 
 		if AttackCheck and AttackCheck.Enabled then
 			if kitChecks then
 				for _, check in pairs(kitChecks) do
 					local ok, res = pcall(check)
-					if ok and res then return false end
+					if ok and res then store.kaDataBlock = 'kitcheck' return false end
 				end
 			end
 		end
 
-		if tick() - (store.silasAbilityTime or 0) < 2.2 then return false end
-		if tick() - (store.terraStompTime or 0) < 0.7 then return false end
-		if tick() - (store.terraKickTime or 0) < 0.5 then return false end
+		if tick() - (store.silasAbilityTime or 0) < 2.2 then store.kaDataBlock = 'silas-cd' return false end
+		if tick() - (store.terraStompTime or 0) < 0.7 then store.kaDataBlock = 'terra-stomp' return false end
+		if tick() - (store.terraKickTime or 0) < 0.5 then store.kaDataBlock = 'terra-kick' return false end
 
 		local sword = store.hand
 		if not sword or not sword.tool or not isMeleeWeapon(sword.tool.Name) then
 			sword = (Limit and Limit.Enabled) and nil or store.tools.sword
 		end
-		if not sword or not sword.tool then return false end
+		if (not sword or not sword.tool) and not (Limit and Limit.Enabled) then
+			sword = findEquippedMeleeTool()
+		end
+		if not sword or not sword.tool then store.kaDataBlock = 'no-sword-tool' return false end
 
 		local itemMeta = bedwars.ItemMeta
-		local meta = itemMeta and itemMeta[sword.tool.Name]
-		if not meta then return false end
+		local meta = itemMeta and (itemMeta[sword.tool.Name] or findItemMeta(sword.tool.Name))
+		if not meta then
+			meta = {sword = {attackSpeed = 0.35, damage = 10, attackRange = 14.4}}
+		end
 
 		if Limit and Limit.Enabled then
 			if not isMeleeWeapon(sword.tool.Name) or (bedwars.DaoController and bedwars.DaoController.chargingMaid) then
+				store.kaDataBlock = 'limit-block'
 				return false
 			end
 		end
 
 		if LegitAura and LegitAura.Enabled then
 			local lastSwing = bedwars.SwordController and bedwars.SwordController.lastSwing
-			if not lastSwing or (tick() - lastSwing) > 0.25 then return false end
+			if not lastSwing or (tick() - lastSwing) > 0.25 then store.kaDataBlock = 'legit-swing-wait' return false end
 		end
 
 		return sword, meta
@@ -9056,25 +9111,28 @@ run(function()
 	end
 
 	local function attemptFire(forcedTarget, rangeLimit, frameDelta, attackData)
+		store.kaBlock = 'start'
 		-- A sword hit while a bow/other projectile is in hand cancels the shot; the player
 		-- picked that item on purpose, so the aura stands down until they switch back.
-		if handIsProjectile() and tick() - (store.lastToolUpdate or 0) > 0.5 then return false end
-		if handIsBlock() then return false end
-		if fhBusy and (workspace:GetServerTimeNow() - (store._fhBusySince or 0)) < 0.10 then return false end
+		if handIsProjectile() and tick() - (store.lastToolUpdate or 0) > 0.5 then store.kaBlock = 'projectile-hand' return false end
+		if handIsBlock() then store.kaBlock = 'block-hand' return false end
+		if fhBusy and (workspace:GetServerTimeNow() - (store._fhBusySince or 0)) < 0.10 then store.kaBlock = 'fh-busy' return false end
 
 		-- A sword hit sent right behind a bolt would cancel it; the bow stays raised until the
 		-- swap finishes, so a short fixed guard is enough. Ping is identical on both packets.
 		if lastProjectileTime > 0 and (workspace:GetServerTimeNow() - lastProjectileTime) < 0.075 then
+			store.kaBlock = 'proj-cooldown'
 			return false
 		end
 
 		local v = forcedTarget or resolveTarget()
-		if not v then return false end
+		if not v then store.kaBlock = 'no-target' return false end
 
 		local sword, meta = attackData and attackData[1], attackData and attackData[2]
 		if not sword or not meta then
 			sword, meta = getAttackData()
-			if not sword or not meta then return false end
+			if not sword then store.kaBlock = 'no-sword' return false end
+			if not meta then store.kaBlock = 'no-meta' return false end
 		end
 
 		local weaponInst = sword.tool
@@ -9086,15 +9144,15 @@ run(function()
 		end)
 
 		local char = lplr.Character
-		if not char then return false end
+		if not char then store.kaBlock = 'no-char' return false end
 		local tchar = v.Character
-		if not tchar or not tchar.Parent then return false end
+		if not tchar or not tchar.Parent then store.kaBlock = 'no-tchar' return false end
 		local selfRoot = entitylib.character and entitylib.character.RootPart
 		local selfPos = selfRoot and selfRoot.Position
 		local targetPos = v.RootPart and v.RootPart.Position
-		if not selfPos or not targetPos then return false end
+		if not selfPos or not targetPos then store.kaBlock = 'no-pos' return false end
 		local dist = (targetPos - selfPos).Magnitude
-		if dist > (rangeLimit or AttackRange.Value) + 0 then return false end
+		if dist > (rangeLimit or AttackRange.Value) + 0 then store.kaBlock = 'out-of-range' return false end
 
 		if AirHit and AirHit.Enabled and AirHitsChance and AirHitsChance.Value < 100 then
 			local hum = tchar:FindFirstChildOfClass('Humanoid')
@@ -9110,17 +9168,19 @@ run(function()
 					inAir = math.abs(vy) > 3
 				end
 				if inAir then
-					if math.random(1, 100) > AirHitsChance.Value then return false end
+					if math.random(1, 100) > AirHitsChance.Value then store.kaBlock = 'airhit-roll' return false end
 				end
 			end
 		end
 
 		if sword.tool.Name:find('summoner_claw') then
 			pcall(function() KaidaController:request(tchar) end)
+			store.kaBlock = 'summoner-claw'
 			return false
 		end
 
 		if not FireAttackRemote(weaponInst, tchar, selfPos, targetPos) then
+			store.kaBlock = 'fire-fail'
 			markAttackResult(false)
 			return false
 		end
@@ -9140,6 +9200,17 @@ run(function()
 
 		-- Mark attack as successful for dynamic delay system
 		markAttackResult(true)
+
+		store.kaSent = (store.kaSent or 0) + 1
+		store._kaLastSendAt = tick()
+		store.kaTrackChar = tchar
+		local trackHum = tchar:FindFirstChildOfClass('Humanoid')
+		store.kaTrackHP = trackHum and trackHum.Health or nil
+		store.kaSentWindow = store.kaSentWindow or {n = 0, t = srvNow}
+		if srvNow - store.kaSentWindow.t >= 5 then
+			store.kaSentWindow = {n = 0, t = srvNow}
+		end
+		store.kaSentWindow.n = store.kaSentWindow.n + 1
 
 		if kaLastSrv > 0 then
 			kaLastSrv = kaLastSrv + kaPeriod
@@ -9213,10 +9284,33 @@ run(function()
 					end
 					animPeriod = NORMAL_SWORD_SWING_SPEED
 					updatePreciseClock()
+					local tc = store.kaTrackChar
+					if tc and tc.Parent then
+						local hum = tc:FindFirstChildOfClass('Humanoid')
+						local hp = hum and hum.Health
+						if hp and store.kaTrackHP and hp < store.kaTrackHP - 0.5 then
+							store.kaHits = (store.kaHits or 0) + 1
+						end
+						if hp then store.kaTrackHP = hp end
+					else
+						store.kaTrackChar = nil
+						store.kaTrackHP = nil
+					end
 				end)
 				if not updateOk and (tick() - lastAttemptFireError) >= 2 then
 					lastAttemptFireError = tick()
 					warn('[Killaura] timing update error: ' .. tostring(updateErr))
+				end
+				-- throttled blocker report so a dead aura says why
+				local nowT = tick()
+				if nowT - (store._kaDiagT or 0) >= 5 then
+					store._kaDiagT = nowT
+					if nowT - (store._kaLastSendAt or 0) > 5 then
+						warn(('[Killaura] blocked: %s data=%s period=%.3f range=%s targets(P=%s,N=%s)'):format(
+							tostring(store.kaBlock), tostring(store.kaDataBlock), kaPeriod, tostring(AttackRange and AttackRange.Value),
+							tostring(Targets and Targets.Players and Targets.Players.Enabled),
+							tostring(Targets and Targets.NPCs and Targets.NPCs.Enabled)))
+					end
 				end
 			end
 		end)
@@ -9248,6 +9342,10 @@ run(function()
 				lastTargetTime = 0
 				lastAnimTime = 0
 				lastSwingAnim = 0
+				store.kaHits = 0
+				store.kaSent = 0
+				store.kaBlock = nil
+				store.kaDataBlock = nil
 				resetSwordCooldown()
 				preciseRemainder = 0
 				preciseTimestamp = tick()
