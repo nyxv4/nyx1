@@ -7452,6 +7452,8 @@ run(function()
 	local AttackRemote
 	local HitregMode
 	local DynamicDelaySlider
+	local PingComp
+	local pingAvg, pingJitter = nil, 0
 	local lastAttackTime = 0
 	local lastTargetTime = 0
 	local lastAnimTime = 0 -- Track when last animation was played to prevent doubling
@@ -7667,6 +7669,44 @@ run(function()
 		-- send would hide a dead net path. Try it anyway, but don't count it.
 		AttackRemote:FireServer(payload)
 		return false
+	end
+
+	local function predictPos(char, leadScale)
+		local root = char and char.PrimaryPart
+		if not root then return nil end
+		local pos = root.Position
+		if not (PingComp and PingComp.Enabled) then return pos end
+		local vel = root.AssemblyLinearVelocity
+		local lead = math.clamp(netPing() + 0.05, 0, 0.3) * (leadScale or 1)
+		local dy = 0
+		local hum = char:FindFirstChildOfClass('Humanoid')
+		if (hum and hum.FloorMaterial == Enum.Material.Air) or math.abs(vel.Y) > 3 then
+			dy = math.clamp(vel.Y * lead - 0.5 * workspace.Gravity * lead * lead, -6, 6)
+		end
+		local offset = Vector3.new(vel.X * lead, dy, vel.Z * lead)
+		if offset.Magnitude > 7 then
+			offset = offset.Unit * 7
+		end
+		return pos + offset
+	end
+
+	local function compensateTarget(tchar, targetPos)
+		return predictPos(tchar, 1) or targetPos
+	end
+
+	local function predictedDist(tchar)
+		local t = predictPos(tchar, 1)
+		local s = predictPos(lplr.Character, 0.5)
+		return (t and s) and (t - s).Magnitude or math.huge
+	end
+
+	local function getJitterMargin()
+		if not (PingComp and PingComp.Enabled) then return 0 end
+		local p = netPing()
+		pingAvg = pingAvg or p
+		pingJitter = pingJitter * 0.9 + math.abs(p - pingAvg) * 0.1
+		pingAvg = pingAvg * 0.9 + p * 0.1
+		return math.clamp(pingJitter, 0, 0.03)
 	end
 
 	local function isOnTinker()
@@ -9093,7 +9133,7 @@ run(function()
 		-- instead of once per entity inside AllPosition. Same result, far fewer rays per attempt.
 		local walls = Targets.Walls.Enabled
 		local list = entitylib.AllPosition({
-			Range = AttackRange.Value + 0,
+			Range = AttackRange.Value + ((PingComp and PingComp.Enabled) and math.clamp(netPing() * 3, 0, 1.5) or 0),
 			Part = 'RootPart',
 			Players = Targets.Players.Enabled,
 			NPCs = Targets.NPCs.Enabled,
@@ -9154,6 +9194,10 @@ run(function()
 		local targetPos = v.RootPart and v.RootPart.Position
 		if not selfPos or not targetPos then store.kaBlock = 'no-pos' return false end
 		local dist = (targetPos - selfPos).Magnitude
+		targetPos = compensateTarget(tchar, targetPos)
+		if PingComp and PingComp.Enabled then
+			dist = predictedDist(tchar)
+		end
 		if dist > (rangeLimit or AttackRange.Value) + 0 then store.kaBlock = 'out-of-range' return false end
 
 		if AirHit and AirHit.Enabled and AirHitsChance and AirHitsChance.Value < 100 then
@@ -9250,7 +9294,7 @@ run(function()
 				-- ServerTimeNow can step backwards on clock resyncs; without this the
 				-- schedule sits in the future and hits stall until real time catches up.
 				if kaLastSrv > srvNow + 0.25 then kaLastSrv = srvNow end
-				local target = kaPeriod - math.min(dt * 0.5, kaPeriod * 0.06)
+				local target = kaPeriod - math.min(dt * 0.5, kaPeriod * 0.06) + getJitterMargin()
 				if srvNow - kaLastSrv >= target then
 					-- Low FPS can leave several hit slots due in one frame. Pace each
 					-- extra send to its scheduled slot instead of bursting, so the
@@ -9847,6 +9891,12 @@ run(function()
 			return hitregLoad(self, tab)
 		end
 	end
+
+	PingComp = Killaura:CreateToggle({
+		Name = 'Ping Compensation',
+		Default = true,
+		Tooltip = 'Leads the target position by your ping so hits on moving and airborne players register on high ping, and pads hit spacing when your ping is unstable'
+	})
 
 	UseKits = Killaura:CreateToggle({
 		Name = 'Use Kits',
