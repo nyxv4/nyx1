@@ -7467,6 +7467,21 @@ run(function()
 	local Boxes, BoxData, Particles, ParticleShown = {}, {}, {}, {}
 	local ParkedPosition = Vector3.new(9e9, 9e9, 9e9)
 	local attacked = {}
+	local kaDbgPath = 'nyx_killaura_debug.txt'
+	local kaDbgBuf = {}
+	local function kaDbg(msg)
+		kaDbgBuf[#kaDbgBuf + 1] = string.format('%.2f %s', tick(), msg)
+	end
+	local function kaDbgFlush()
+		if #kaDbgBuf == 0 then return end
+		local payload = table.concat(kaDbgBuf, '\n') .. '\n'
+		table.clear(kaDbgBuf)
+		pcall(function()
+			local prev = ''
+			pcall(function() prev = readfile(kaDbgPath) or '' end)
+			writefile(kaDbgPath, prev .. payload)
+		end)
+	end
 	local pingAvg, pingJitter = nil, 0
 	local lastAttackTime = 0
 	local lastTargetTime = 0
@@ -7673,15 +7688,22 @@ run(function()
 		if net then
 			local previous = store.kaSending
 			store.kaSending = true
-			local ok = pcall(net.SendToServer, net, payload)
+			local ok, err = pcall(net.SendToServer, net, payload)
 			store.kaSending = previous
 			if ok then return true end
+			kaDbg('net send error: ' .. tostring(err))
+		else
+			kaDbg('kaAttackNet unresolved')
 		end
 
-		if not AttackRemote then return false end
+		if not AttackRemote then
+			kaDbg('raw fallback: AttackRemote nil')
+			return false
+		end
 		-- Raw FireServer is dropped server-side (see comment above); reporting it as a
 		-- send would hide a dead net path. Try it anyway, but don't count it.
 		AttackRemote:FireServer(payload)
+		kaDbg('raw fallback sent (server drops these)')
 		return false
 	end
 
@@ -9337,11 +9359,33 @@ run(function()
 
 		-- Diagnostic only: throttle repeated attemptFire errors without changing attack logic.
 		local lastAttemptFireError = 0
+		local dbgLastBlock, dbgLastFlush = nil, tick()
+		pcall(function() writefile(kaDbgPath, '') end)
+		kaDbg('fire loop started')
 
 		killauraFireLoop = task.spawn(function()
 			while Killaura and Killaura.Enabled do
 				local dt = runService.Heartbeat:Wait()
 				if type(dt) ~= 'number' then dt = 1 / 60 end
+
+				if store.kaBlock ~= dbgLastBlock then
+					dbgLastBlock = store.kaBlock
+					kaDbg('block=' .. tostring(store.kaBlock))
+				end
+				if tick() - dbgLastFlush >= 3 then
+					dbgLastFlush = tick()
+					local tname = 'none'
+					if store.KillauraTarget then
+						local ok, nm = pcall(function() return store.KillauraTarget.Player.Name end)
+						tname = ok and tostring(nm) or 'entity'
+					end
+					kaDbg(string.format('hb sent=%s target=%s hand=%s sword=%s net=%s attacking=%s',
+						tostring(store.kaSent), tname,
+						tostring(store.hand and store.hand.toolType),
+						tostring(store.tools and store.tools.sword and store.tools.sword.itemType),
+						tostring(store.kaAttackNet ~= nil), tostring(Attacking)))
+					kaDbgFlush()
+				end
 
 				-- Aim half a frame early so a frame boundary cannot cost a whole send. Uses the real
 				-- frame delta so high-refresh clients do not send further ahead than they need to.
@@ -9358,9 +9402,12 @@ run(function()
 					local fires = 0
 					repeat
 						local ok, res = pcall(attemptFire, nil, nil, dt)
-						if not ok and (tick() - lastAttemptFireError) >= 2 then
-							lastAttemptFireError = tick()
-							warn('[Killaura] attemptFire error: ' .. tostring(res))
+						if not ok then
+							kaDbg('attemptFire error: ' .. tostring(res))
+							if (tick() - lastAttemptFireError) >= 2 then
+								lastAttemptFireError = tick()
+								warn('[Killaura] attemptFire error: ' .. tostring(res))
+							end
 						end
 						if res ~= true then break end
 						fires = fires + 1
@@ -9423,6 +9470,8 @@ run(function()
 					end
 				end
 			end
+			kaDbg('fire loop exited')
+			kaDbgFlush()
 		end)
 	end
 
@@ -9430,6 +9479,8 @@ run(function()
 		if killauraFireLoop then
 			pcall(task.cancel, killauraFireLoop)
 			killauraFireLoop = nil
+			kaDbg('fire loop stopped')
+			kaDbgFlush()
 		end
 		_graceTarget = nil
 		_graceUntil = 0
@@ -9578,7 +9629,7 @@ run(function()
 							getgenv().Attacking = false
 							store.KillauraTarget = nil
 							_graceUntil = 0
-							table.clear(attacked)
+							attacked = {}
 							updateAuraVisuals(attacked)
 							task.wait(0.3)
 							continue
@@ -9592,7 +9643,7 @@ run(function()
 							getgenv().Attacking = false
 							store.KillauraTarget = nil
 						end
-						table.clear(attacked)
+						attacked = {}
 						updateAuraVisuals(attacked)
 						task.wait(0.05)
 						continue
@@ -9618,7 +9669,7 @@ run(function()
 							store.KillauraTarget = nil
 							_graceTarget = nil
 							_graceUntil = 0
-							table.clear(attacked)
+							attacked = {}
 							updateAuraVisuals(attacked)
 							task.wait(0.1)
 							continue
@@ -9636,7 +9687,7 @@ run(function()
 							return localfacing:Dot(flat.Unit) >= minDot
 						end
 
-						table.clear(attacked)
+						local newAttacked = {}
 						local swingOnly = {}
 						local hasValidSwingTargets = false
 						local hasValidAttackTargets = false
@@ -9651,7 +9702,7 @@ run(function()
 								if inAttackRange then
 									hasValidAttackTargets = true
 									chosen = chosen or v
-									table.insert(attacked, {Entity = v, Hittable = true, Check = BoxAttackColor})
+									table.insert(newAttacked, {Entity = v, Hittable = true, Check = BoxAttackColor})
 								else
 									table.insert(swingOnly, {Entity = v, Hittable = false, Check = BoxSwingColor})
 								end
@@ -9659,9 +9710,11 @@ run(function()
 						end
 
 						for _, entry in swingOnly do
-							if #attacked >= maxTargets then break end
-							table.insert(attacked, entry)
+							if #newAttacked >= maxTargets then break end
+							table.insert(newAttacked, entry)
 						end
+
+						attacked = newAttacked
 
 						if AttackRange.Value > SwingRange.Value then
 							for _, v in attackPlrs do
@@ -9745,7 +9798,7 @@ run(function()
 				stopUseKitsLoop()
 				store.KillauraTarget = nil
 				store.kaFiredTarget = nil
-				table.clear(attacked)
+				attacked = {}
 				table.clear(BoxData)
 				for _, box in Boxes do box.Adornee = nil box.Size = Vector3.zero end
 				for _, part in Particles do part.Parent = nil end
