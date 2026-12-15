@@ -7419,38 +7419,2930 @@ run(function()
 end)
 
 local Attacking
--- Killaura-port dependencies (hoisted: the CatKillAura port calls these at file scope)
-local function findItemMeta(toolName)
-	local itemMeta = bedwars.ItemMeta
-	if not itemMeta or type(itemMeta) ~= 'table' or not toolName then return nil end
-	local direct = itemMeta[toolName]
-	if direct then return direct end
-	local lower = toolName:lower()
-	local underscored = lower:gsub('[%s%-]+', '_')
-	for key, meta in pairs(itemMeta) do
-		if type(key) == 'string' and (key:lower() == lower or key:lower() == underscored or key:lower():gsub('[%s%-]+', '_') == underscored) then
-			return meta
+run(function()
+	local Killaura
+	local Targets
+	local Sort
+	local SwingRange
+	local AttackRange
+	local AngleSlider
+	local Swing
+	local Animation
+	local AnimationMode
+	local AnimationSpeed
+	local AnimationTween
+	local Limit
+	local LegitAura
+	local AttackCheck
+	local kitChecks
+	local SwingTime
+	local SwingTimeSlider
+	local AirHit
+	local AirHitsChance
+	local FastHits
+	local LegitSwitch
+	local Arrows
+	local Gloops
+	local GloopCooldown
+	local Fireballs
+	local FireballCooldown
+	local FireRate
+	local ArrowCharge = 100 -- Default 100% charge (full power)
+	local UseKits
+	local AttackRemote
+	local HitregMode
+	local DynamicDelaySlider
+	local PingComp
+	local MaxTargets
+	local Face
+	local BoxSwingColor
+	local BoxAttackColor
+	local BoxAttackTween
+	local BoxAttackSpeed
+	local BoxAttackSpeedEnd
+	local ParticleTexture
+	local ParticleColor1
+	local ParticleColor2
+	local ParticleSize
+	local Boxes, BoxData, Particles, ParticleShown = {}, {}, {}, {}
+	local ParkedPosition = Vector3.new(9e9, 9e9, 9e9)
+	local attacked = {}
+	local kaDbgPath = 'nyx_killaura_debug.txt'
+	local kaDbgBuf = {}
+	local function kaDbg(msg)
+		kaDbgBuf[#kaDbgBuf + 1] = string.format('%.2f %s', tick(), msg)
+	end
+	local function kaDbgFlush()
+		if #kaDbgBuf == 0 then return end
+		local payload = table.concat(kaDbgBuf, '\n') .. '\n'
+		table.clear(kaDbgBuf)
+		pcall(function()
+			local prev = ''
+			pcall(function() prev = readfile(kaDbgPath) or '' end)
+			writefile(kaDbgPath, prev .. payload)
+		end)
+	end
+	local pingAvg, pingJitter = nil, 0
+	local lastAttackTime = 0
+	local lastTargetTime = 0
+	local lastAnimTime = 0 -- Track when last animation was played to prevent doubling
+	local lastSwingAnim = 0 -- Gate for the real sword swing so it runs at the sword's own speed
+	local anims, AnimDelay, AnimTween, armC0 = vape.Libraries.auraanims, tick()
+	local FROZEN_THRESHOLD = 10
+	local HIT_PERIOD = 0.296 -- fallback only; the real period comes from SwordTiming.resolvePeriod
+	local SERVER_FLOOR = 0.292
+	local SERVER_REACH = 14.399
+	local NORMAL_SWORD_SWING_SPEED = 0.35 -- Standard in-game sword swing speed, NEVER changes
+	local AURA_SWING_INTERVAL = 0.35 -- cosmetic only: matches the native sword swing; hits keep their own cadence
+	local kaPeriod = HIT_PERIOD
+	local animPeriod = NORMAL_SWORD_SWING_SPEED -- Animation is ALWAYS decoupled from hit timing
+	local kaLastSrv = 0 -- scheduled server time of the last accepted hit
+	local _kaPingScale, _kaPingAt = 1, 0
+	local function kaPingScale()
+		local now = tick()
+		if now - _kaPingAt >= 0.5 then
+			_kaPingAt = now
+			local p = netPing()
+			_kaPingScale = 1 + math.clamp((p - 0.12) * 0.4, 0, 0.12)
+		end
+		return _kaPingScale
+	end
+	local lastProjectileTime = 0 -- Track when last projectile was fired
+	local glueRemote = {InvokeServer = function() end}
+	local projectileRemote = {InvokeServer = function() end}
+	local gloopTracker = {}
+	local fireballTracker = {}
+
+	-- DYNAMIC SWORD TIMING & HITSPACING SYSTEM
+	local SwordTiming = {
+		SafeSpacing  = 0.295, -- Consistent delay
+		HighSpacing  = 0.2855, -- spacing used by the Legit/High calculation
+		HitFloor     = 0.292, -- the server's minimum allowed time between hits. Going below this will cause ghost hits.
+		GapFloor     = 0.2945, -- minimum gap between con hits
+		ArrivalFloor = 0.274, -- how early it can arrive b4 ghosting 
+		CooldownCorrection = (0.017999999225139618 / 10) + 0.013412,
+	}
+
+	local WeaponSpacing = {
+		[0.21] = 0.229,
+		[0.25] = 0.249,
+		[0.35] = 0.345,
+		[0.4]  = 0.341,
+		[0.6]  = 0.63,
+	}
+
+	-- HighMode: 'Consistent' | 'High' | 'Legit'
+	-- DynamicDelay: slider value (1-100) only used when HighMode == 'Legit'
+	function SwordTiming.Calculate(Speed, HighMode, DynamicDelay, Budget, Hits)
+		HighMode = ({['Stealth Mode'] = 'Consistent', ['High Hitreg Mode'] = 'Consistent', ['Advanced Mode'] = 'High', ['Consistent Stealth Mode'] = 'High', ['Consistent Mode'] = 'High', ['Dynamic'] = 'Legit', ['Legit Only'] = 'Legit', ['Legit Hitreg Mode'] = 'Legit'})[HighMode] or HighMode
+		local Stock = Speed == 0.3
+		local Normal = (HighMode == 'High' or HighMode == 'Legit') and SwordTiming.HighSpacing or SwordTiming.SafeSpacing
+		local Spacing = Stock and Normal or WeaponSpacing[Speed] or Speed + 0.03
+
+		if HighMode == 'Legit' and DynamicDelay then
+			Spacing = math.max(Spacing * (DynamicDelay / 100), Budget or 0)
+		end
+
+		if Hits and Hits ~= 35 then Spacing = math.max(Spacing, 10 / math.max(Hits - 1, 1)) end
+		Spacing = math.max(Spacing, Budget or 0)
+		local Scale = Spacing / (Stock and Normal or SwordTiming.SafeSpacing)
+		local Gap = (Scale < 1 and SwordTiming.GapFloor or SwordTiming.HitFloor) * Scale
+		if Stock and (HighMode == 'High' or HighMode == 'Legit') then
+			Gap = math.max(Gap, SwordTiming.GapFloor, Budget or 0)
+		end
+		return Spacing, Scale, Gap, math.max(Speed - SwordTiming.CooldownCorrection, 0), Stock
+	end
+
+	-- 240Hz Quantized Clock
+	local preciseRemainder = 0
+	local preciseTimestamp = tick()
+
+	task.spawn(function()
+		glueRemote = replicatedStorage:WaitForChild('rbxts_include'):WaitForChild('node_modules'):WaitForChild('@rbxts'):WaitForChild('net'):WaitForChild('out'):WaitForChild('_NetManaged'):WaitForChild('ProjectileFire')
+	end)
+
+	task.spawn(function()
+		task.wait()
+		local _remotes = getgenv().remotes or remotes
+		projectileRemote = bedwars.Client:Get(_remotes.FireProjectile).instance
+		pcall(function()
+			AttackRemote = bedwars.Client:Get(_remotes.AttackEntity).instance
+		end)
+	end)
+
+	local function getKnitControllers()
+		return (bedwars.KnitClient and bedwars.KnitClient.Controllers) or (bedwars.Knit and bedwars.Knit.Controllers)
+	end
+
+	local function quantize240(value)
+		return math.ceil(value / (1 / 240)) * (1 / 240)
+	end
+
+	local function updatePreciseClock()
+		local now = tick()
+		if now - preciseTimestamp >= 0.25 then
+			preciseRemainder = 0
+			preciseTimestamp = now
+		end
+		local elapsed = now - preciseTimestamp
+		local steps = math.floor(elapsed / (1 / 240))
+		preciseRemainder = math.max(preciseRemainder, steps * (1 / 240))
+		return preciseRemainder
+	end
+
+	-- The server, not the client, caps how often a hit lands. Retrying faster than that cap costs
+	-- nothing and makes a late frame harmless, while a gap that lands just outside a window costs a
+	-- whole period. This is the High/Legit mapping the consistent build used.
+	function SwordTiming.resolvePeriod(meta)
+		local mode = (HitregMode and HitregMode.Value) or 'Consistent'
+		mode = ({['Stealth Mode'] = 'Consistent', ['High Hitreg Mode'] = 'Consistent', ['Advanced Mode'] = 'High', ['Consistent Stealth Mode'] = 'High', ['Consistent Mode'] = 'High', ['Dynamic'] = 'Legit', ['Legit Only'] = 'Legit', ['Legit Hitreg Mode'] = 'Legit'})[mode] or mode
+		local speed = (meta and meta.sword and meta.sword.attackSpeed) or 0.3
+		local delay
+		if mode == 'Legit' then
+			delay = (DynamicDelaySlider and DynamicDelaySlider.Value) or 100
+		elseif mode == 'High' then
+			delay = 49.55
+		else
+			delay = 50
+		end
+		return quantize240(SwordTiming.Calculate(speed, 'Legit', delay, 0, 35))
+	end
+
+	local function markAttackResult(success)
+		-- No-op: kept for compatibility
+	end
+
+	-- ONLY supported Use Kits are registered here
+	local supportedKits = {
+		['card'] = 'Fortuna',
+		['fortuna'] = 'Fortuna',
+		['dragon_slayer'] = 'Kaliyah',
+		['kaliyah'] = 'Kaliyah',
+		['ice_queen'] = 'Freiya',
+		['freiya'] = 'Freiya',
+		['void_hunter'] = 'Skoll',
+		['skoll'] = 'Skoll',
+		['regent'] = 'Void Regent',
+		['void_regent'] = 'Void Regent',
+		['hannah'] = 'Hannah',
+		['spirit_assassin'] = 'Evelynn',
+		['evelynn'] = 'Evelynn',
+		['evelyn'] = 'Evelynn',
+		['midnight'] = 'Nyx',
+		['nyx'] = 'Nyx'
+	}
+
+	local function getSupportedKitDisplayName(rawKit)
+		if not rawKit or rawKit == 'none' or rawKit == '' then return nil end
+		local lower = tostring(rawKit):lower()
+		for key, display in pairs(supportedKits) do
+			if lower:find(key) then
+				return display
+			end
+		end
+		return nil
+	end
+
+	local function notifyKit(kitDisplayName)
+		local title = 'Killaura Kit Detector'
+		local msg = 'Detected Ability of --> : ' .. tostring(kitDisplayName)
+		if warningNotification then
+			warningNotification(title, msg, 3)
+		elseif vape and vape.CreateNotification then
+			vape:CreateNotification(title, msg, 3)
 		end
 	end
-	return nil
-end
 
-local function isMeleeWeapon(toolName)
-	if not toolName then return false end
-	local lower = toolName:lower()
-	if lower:find('frosty_hammer') or lower:find('tinker') or lower:find('chainsaw') or lower:find('sword') or lower:find('blade') or lower:find('scythe') or lower:find('dagger') or lower:find('hammer') or lower:find('axe') then
+	local function FireAttackRemote(weapon, entityInstance, selfPos, targetPos)
+		local delta = (targetPos - selfPos).Magnitude
+		if delta < 0.01 then return false end
+
+		local dir = CFrame.lookAt(selfPos, targetPos).LookVector
+		local pos = selfPos + dir * math.max(delta - 14.399, 0)
+
+		local payload = {
+			weapon = weapon,
+			chargedAttack = {chargeRatio = 0},
+			entityInstance = entityInstance,
+			validate = {
+				raycast = {
+					cameraPosition = {value = pos},
+					cursorDirection = {value = dir}
+				},
+				targetPosition = {value = targetPos},
+				selfPosition = {value = pos}
+			}
+		}
+
+		-- the server drops SwordHit fired on the raw remote; it has to go through the net client like the game's own swing
+		if not store.kaAttackNet then
+			pcall(function()
+				local net = bedwars.Client:Get((getgenv().remotes or remotes).AttackEntity)
+				if net and type(net.SendToServer) == 'function' then
+					store.kaAttackNet = net
+				end
+			end)
+		end
+		local net = store.kaAttackNet
+		if net then
+			local previous = store.kaSending
+			store.kaSending = true
+			local ok, err = pcall(net.SendToServer, net, payload)
+			store.kaSending = previous
+			if ok then return true end
+			kaDbg('net send error: ' .. tostring(err))
+		else
+			kaDbg('kaAttackNet unresolved')
+		end
+
+		if not AttackRemote then
+			kaDbg('raw fallback: AttackRemote nil')
+			return false
+		end
+		-- Raw FireServer is dropped server-side (see comment above); reporting it as a
+		-- send would hide a dead net path. Try it anyway, but don't count it.
+		AttackRemote:FireServer(payload)
+		kaDbg('raw fallback sent (server drops these)')
+		return false
+	end
+
+	local function predictPos(char, leadScale)
+		local root = char and char.PrimaryPart
+		if not root then return nil end
+		local pos = root.Position
+		if not (PingComp and PingComp.Enabled) then return pos end
+		local vel = root.AssemblyLinearVelocity
+		local lead = math.clamp(netPing() + 0.05, 0, 0.3) * (leadScale or 1)
+		local dy = 0
+		local hum = char:FindFirstChildOfClass('Humanoid')
+		if (hum and hum.FloorMaterial == Enum.Material.Air) or math.abs(vel.Y) > 3 then
+			dy = math.clamp(vel.Y * lead - 0.5 * workspace.Gravity * lead * lead, -6, 6)
+		end
+		local offset = Vector3.new(vel.X * lead, dy, vel.Z * lead)
+		if offset.Magnitude > 7 then
+			offset = offset.Unit * 7
+		end
+		return pos + offset
+	end
+
+	local function compensateTarget(tchar, targetPos)
+		return predictPos(tchar, 1) or targetPos
+	end
+
+	local function predictedDist(tchar)
+		local t = predictPos(tchar, 1)
+		local s = predictPos(lplr.Character, 0.5)
+		return (t and s) and (t - s).Magnitude or math.huge
+	end
+
+	local function getJitterMargin()
+		if not (PingComp and PingComp.Enabled) then return 0 end
+		local p = netPing()
+		pingAvg = pingAvg or p
+		pingJitter = pingJitter * 0.9 + math.abs(p - pingAvg) * 0.1
+		pingAvg = pingAvg * 0.9 + p * 0.1
+		return math.clamp(pingJitter, 0, 0.03)
+	end
+
+	local function isOnTinker()
+		local ok, mounted = pcall(function()
+			local controllers = getKnitControllers()
+			return controllers and controllers.TinkerKitController and controllers.TinkerKitController.mounted
+		end)
+		return ok and mounted == true
+	end
+
+	local _lastTinkerSwing = 0
+	local function playTinkerSwing()
+		local now = workspace:GetServerTimeNow()
+		if now - _lastTinkerSwing < 0.35 then return end
+		_lastTinkerSwing = now
+		pcall(function()
+			local controllers = getKnitControllers()
+			local controller = controllers and controllers.TinkerKitController
+			if not controller then return end
+			local model = controller.userMap[lplr]
+			if not model then return end
+			local mac = controllers.MountAnimationController
+			if not mac then return end
+			local animId = bedwars.AnimationType and bedwars.AnimationType.TINKER_ATTACK
+			mac:playAnimationInMount(model, animId, 1.85)
+		end)
+	end
+
+	local _adCacheSword = nil
+	local _adCacheMeta = nil
+	local _adCacheTime = 0
+
+	local function findItemMeta(toolName)
+		local itemMeta = bedwars.ItemMeta
+		if not itemMeta or type(itemMeta) ~= 'table' or not toolName then return nil end
+		local direct = itemMeta[toolName]
+		if direct then return direct end
+		local lower = toolName:lower()
+		local underscored = lower:gsub('[%s%-]+', '_')
+		for key, meta in pairs(itemMeta) do
+			if type(key) == 'string' and (key:lower() == lower or key:lower() == underscored or key:lower():gsub('[%s%-]+', '_') == underscored) then
+				return meta
+			end
+		end
+		return nil
+	end
+
+	local function isMeleeWeapon(toolName)
+		if not toolName then return false end
+		local lower = toolName:lower()
+		if lower:find('frosty_hammer') or lower:find('tinker') or lower:find('chainsaw') or lower:find('sword') or lower:find('blade') or lower:find('scythe') or lower:find('dagger') or lower:find('hammer') or lower:find('axe') then
+			return true
+		end
+		local meta = findItemMeta(toolName)
+		return meta and (meta.sword ~= nil or meta.tinkerChainsaw ~= nil or meta.tinkerMech ~= nil)
+	end
+
+	local function findEquippedMeleeTool()
+		local char = lplr.Character
+		local function scan(parent)
+			if not parent then return nil end
+			for _, c in parent:GetChildren() do
+				if c:IsA('Tool') and isMeleeWeapon(c.Name) then
+					return {tool = c, amount = 1}
+				end
+			end
+			return nil
+		end
+		return scan(char) or scan(lplr:FindFirstChildOfClass('Backpack'))
+	end
+
+	-- True when the held item is definitely not a melee weapon (blocks, bows,
+	-- utility items). Keeps sword swing visuals off while building/aiming.
+	local function handIsNonMelee()
+		local live = liveHandTool()
+		if live then return not isMeleeWeapon(live.Name) end
+		return store.hand ~= nil and store.hand.toolType == 'block'
+	end
+
+	-- True while a block/placeable is in hand. Building is deliberate, so the
+	-- aura stands down instead of fighting the player's own block placement.
+	local function handIsBlock()
+		local live = liveHandTool()
+		if live then
+			local meta = findItemMeta(live.Name)
+			if meta then return meta.block == true end
+		end
+		return store.hand ~= nil and store.hand.toolType == 'block'
+	end
+
+	local function computeAttackData()
+		store.kaDataBlock = nil
+		if not entitylib.isAlive then store.kaDataBlock = 'dead' return false end
+
+		local casting = lplr:GetAttribute('IsCasting')
+		if casting ~= nil and casting ~= false and casting ~= 0 and casting ~= '' then
+			if casting == true then store.kaDataBlock = 'casting' return false end
+			if type(casting) == 'number' and casting > workspace:GetServerTimeNow() then store.kaDataBlock = 'casting' return false end
+		end
+
+		if bedwars.SwordController and bedwars.SwordController.disableSwingState then store.kaDataBlock = 'swing-disabled' return false end
+
+		local stunned = lplr.Character and lplr.Character:GetAttribute('StunnedUntilTime')
+		if stunned and stunned > workspace:GetServerTimeNow() then store.kaDataBlock = 'stunned' return false end
+
+		if AttackCheck and AttackCheck.Enabled then
+			if kitChecks then
+				for _, check in pairs(kitChecks) do
+					local ok, res = pcall(check)
+					if ok and res then store.kaDataBlock = 'kitcheck' return false end
+				end
+			end
+		end
+
+		if tick() - (store.silasAbilityTime or 0) < 2.2 then store.kaDataBlock = 'silas-cd' return false end
+		if tick() - (store.terraStompTime or 0) < 0.7 then store.kaDataBlock = 'terra-stomp' return false end
+		if tick() - (store.terraKickTime or 0) < 0.5 then store.kaDataBlock = 'terra-kick' return false end
+
+		local sword = store.hand
+		if not sword or not sword.tool or not isMeleeWeapon(sword.tool.Name) then
+			sword = (Limit and Limit.Enabled) and nil or store.tools.sword
+		end
+		if (not sword or not sword.tool) and not (Limit and Limit.Enabled) then
+			sword = findEquippedMeleeTool()
+		end
+		if not sword or not sword.tool then store.kaDataBlock = 'no-sword-tool' return false end
+
+		local itemMeta = bedwars.ItemMeta
+		local meta = itemMeta and (itemMeta[sword.tool.Name] or findItemMeta(sword.tool.Name))
+		if not meta then
+			meta = {sword = {attackSpeed = 0.35, damage = 10, attackRange = 14.4}}
+		end
+
+		if Limit and Limit.Enabled then
+			if not isMeleeWeapon(sword.tool.Name) or (bedwars.DaoController and bedwars.DaoController.chargingMaid) then
+				store.kaDataBlock = 'limit-block'
+				return false
+			end
+		end
+
+		if LegitAura and LegitAura.Enabled then
+			local lastSwing = bedwars.SwordController and bedwars.SwordController.lastSwing
+			if not lastSwing or (tick() - lastSwing) > 0.25 then store.kaDataBlock = 'legit-swing-wait' return false end
+		end
+
+		return sword, meta
+	end
+
+	local function getAttackData()
+		local now = os.clock()
+		if now - _adCacheTime < 0.02 and _adCacheSword then
+			return _adCacheSword, _adCacheMeta
+		end
+		_adCacheTime = now
+		local sword, meta = computeAttackData()
+		_adCacheSword = sword
+		_adCacheMeta = meta
+		return sword, meta
+	end
+
+	local function resetSwordCooldown()
+		if bedwars.SwordController then
+			bedwars.SwordController.lastAttack = 0
+			bedwars.SwordController.lastSwing = 0
+			if bedwars.SwordController.lastChargedAttackTimeMap then
+				for weaponName in pairs(bedwars.SwordController.lastChargedAttackTimeMap) do
+					bedwars.SwordController.lastChargedAttackTimeMap[weaponName] = 0
+				end
+			end
+		end
+	end
+
+	-- The game's swing is two animations: the character's third-person list and the viewmodel's
+	-- first-person list. Play those exact lists at the sword's own speed, and use playSwordEffect
+	-- only for its sound/effects (playAnimation = false).
+	local swingCycle = 0
+	local SWING_ASSET_FALLBACK = {
+		SWORD_SWING = 'rbxassetid://4947108314',
+		FP_SWING_SWORD = 'rbxassetid://8089691925',
+	}
+
+	-- Item meta stores swing animations either as asset ids or as AnimationType values. Resolve both,
+	-- then play the track the way the game does (Action priority on the model's own Animator).
+	local function swingAssetId(value)
+		if value == nil then return nil end
+		if type(value) == 'string' and value:find('^rbxassetid://') then return value end
+		local util = bedwars.GameAnimationUtil
+		if util and util.getAssetId then
+			local ok, id = pcall(util.getAssetId, util, value)
+			if ok and type(id) == 'string' and id ~= '' then return id end
+		end
+		local types = bedwars.AnimationType
+		local name = type(value) == 'number' and type(types) == 'table' and types[value] or value
+		if type(name) == 'string' then
+			return SWING_ASSET_FALLBACK[name]
+		end
+		return nil
+	end
+
+	-- One track per animator+asset, reused. Building a new Animation + LoadAnimation on every
+	-- swing ran inside the hit path and left an Animation instance behind each call.
+	local swingTrackCache = setmetatable({}, {__mode = 'k'})
+	local function playSwingTrack(model, assetId)
+		if not assetId or typeof(model) ~= 'Instance' then return nil end
+		local humanoid = model:FindFirstChildOfClass('Humanoid')
+		local animator = humanoid and humanoid:FindFirstChildOfClass('Animator')
+		if not animator then return end
+		local cache = swingTrackCache[animator]
+		if not cache then
+			cache = {}
+			swingTrackCache[animator] = cache
+		end
+		local cached = cache[assetId]
+		if cached and pcall(cached.Play, cached) then
+			return cached
+		end
+		cache[assetId] = nil
+		local animation = Instance.new('Animation')
+		animation.AnimationId = assetId
+		local ok, track = pcall(animator.LoadAnimation, animator, animation)
+		animation:Destroy()
+		if not (ok and track) then return end
+		track.Priority = Enum.AnimationPriority.Action
+		cache[assetId] = track
+		track:Play()
+		return track
+	end
+
+	local function isRawAnimId(value)
+		return type(value) == 'string' and value:find('^rbxassetid://') ~= nil
+	end
+
+	local lastThirdTrack
+	local auraSwingUntil = 0
+	local function playAuraSwing(meta, sword)
+		local data = meta and meta.sword
+		if not data then return end
+		local types = bedwars.AnimationType or {}
+		local third = data.swingAnimations
+		if type(third) ~= 'table' or #third == 0 then
+			if types.SWORD_SWING ~= nil then
+				third = {types.SWORD_SWING}
+			else
+				third = {SWING_ASSET_FALLBACK.SWORD_SWING}
+			end
+		end
+		local first = data.firstPersonSwingAnimations
+		if type(first) ~= 'table' or #first == 0 then
+			if types.FP_SWING_SWORD ~= nil then
+				first = {types.FP_SWING_SWORD}
+			else
+				first = {SWING_ASSET_FALLBACK.FP_SWING_SWORD}
+			end
+		end
+
+		local function pick(list)
+			if type(list) ~= 'table' or #list == 0 then return nil end
+			if data.randomizeSwingAnimations then
+				return list[math.random(1, #list)]
+			end
+			return list[math.min(swingCycle, #list - 1) + 1]
+		end
+		local thirdAnim, firstAnim = pick(third), pick(first)
+		if type(third) == 'table' and #third > 0 then
+			swingCycle = (swingCycle + 1) % #third
+		end
+
+		local okThird, thirdId = pcall(swingAssetId, thirdAnim)
+		if okThird and thirdId then
+			if lastThirdTrack then
+				pcall(lastThirdTrack.Stop, lastThirdTrack, 0)
+			end
+			lastThirdTrack = playSwingTrack(lplr.Character, thirdId)
+			local trackLen = lastThirdTrack and lastThirdTrack.Length or 0
+			auraSwingUntil = tick() + math.max(AURA_SWING_INTERVAL, trackLen * 0.9)
+		end
+
+		local viewmodel = bedwars.ViewmodelController
+		if viewmodel and viewmodel.playAnimation and not isRawAnimId(firstAnim) then
+			pcall(function() viewmodel:playAnimation(firstAnim) end)
+		else
+			local okFirst, firstId = pcall(swingAssetId, firstAnim)
+			if okFirst and firstId then
+				local camera = workspace.CurrentCamera
+				pcall(playSwingTrack, camera and camera:FindFirstChild('Viewmodel'), firstId)
+			end
+		end
+
+		local controller = bedwars.SwordController
+		if controller then
+			pcall(function()
+				local skin = sword and sword.itemSkin
+				controller:playSwordEffect(meta, false, {itemSkin = skin, playAnimation = false})
+			end)
+			controller.lastSwing = tick()
+		end
+
+		-- Clients only render a swing when the game announces one over the sync namespace.
+		pcall(function()
+			local syncEvents = bedwars.ClientSyncEvents or (bedwars.Client and bedwars.Client:GetNamespace('Default'))
+			local event = syncEvents and syncEvents:Get('SwordSwing')
+			if event then event:Fire({player = lplr}) end
+		end)
+	end
+
+	-- REAL-TIME USE KITS ENGINE
+	local lastNotifiedKit = nil
+	local skollMarked = false
+	local skollMarkedTarget = nil
+	local skollMarkedTime = 0
+	local regentBusy = false
+	local useKitLoop = nil
+	local lastFortunaTime = 0
+	local lastHannahTime = 0
+	local lastEvelynnTime = 0
+	local lastNyxTime = 0
+
+	task.spawn(function()
+		local ClientSyncEvents = bedwars.ClientSyncEvents or (bedwars.Client and bedwars.Client:GetNamespace('Default'))
+		if ClientSyncEvents then
+			pcall(function()
+				ClientSyncEvents:Get('VoidHunter_TargetMarked'):Connect(function(data)
+					skollMarked = true
+					skollMarkedTime = tick()
+					if data and data.target then
+						skollMarkedTarget = data.target
+					end
+				end)
+				ClientSyncEvents:Get('VoidHunter_TargetMarkedRemoved'):Connect(function()
+					skollMarked = false
+					skollMarkedTarget = nil
+				end)
+			end)
+		end
+	end)
+
+	local function getCurrentKit()
+		return store.equippedKit or lplr:GetAttribute('BedwarsKit') or 'none'
+	end
+
+	local function findVoidAxeSlot()
+		for slot, entry in store.inventory.hotbar or {} do
+			local item = entry and entry.item
+			local tool = item and item.tool
+			if (item and item.itemType == 'void_axe') or (tool and tool.Name == 'void_axe') then
+				return slot - 1
+			end
+		end
+		return nil
+	end
+
+	local function isInCombatWithTarget(target, maxDist)
+		if not target or not target.RootPart or not entitylib.isAlive then return false end
+		local myRoot = entitylib.character and entitylib.character.RootPart
+		if not myRoot then return false end
+		local dist = (target.RootPart.Position - myRoot.Position).Magnitude
+		if dist > (maxDist or AttackRange.Value) then return false end
+
+		if Attacking then return true end
+		if LegitAura and LegitAura.Enabled then
+			local lastSwing = bedwars.SwordController and bedwars.SwordController.lastSwing
+			if lastSwing and (tick() - lastSwing) <= 0.35 then
+				return true
+			end
+		end
+		return (tick() - lastAttackTime) < 1.0 or (tick() - lastTargetTime) < 0.4
+	end
+
+	local function executeKitAbilities()
+		if not UseKits or not UseKits.Enabled or not entitylib.isAlive then return end
+		local rawKit = getCurrentKit()
+		local supportedName = getSupportedKitDisplayName(rawKit)
+		if not supportedName then return end
+
+		local kit = tostring(rawKit):lower()
+		local myRoot = entitylib.character and entitylib.character.RootPart
+		if not myRoot then return end
+		local myPos = myRoot.Position
+		local target = store.KillauraTarget
+		local controllers = getKnitControllers()
+
+		-- 1. Fortuna (Card Throw)
+		if kit:find('card') or kit:find('fortuna') then
+			if target and target.Character and isInCombatWithTarget(target, 60) then
+				if tick() - lastFortunaTime > 0.4 then
+					lastFortunaTime = tick()
+					if controllers and controllers.FortunaController then
+						controllers.FortunaController.target = target.Character
+					end
+					pcall(function()
+						if bedwars.AbilityController and bedwars.AbilityController:canUseAbility('CARD_THROW') then
+							bedwars.AbilityController:useAbility('CARD_THROW')
+						end
+						local rem = replicatedStorage:FindFirstChild('events-@easy-games/game-core:shared/game-core-networking@getEvents.Events')
+						if rem and rem:FindFirstChild('useAbility') then
+							rem.useAbility:FireServer('CARD_THROW')
+						end
+						local _remotes = getgenv().remotes or remotes
+						if _remotes and _remotes.AttemptCardThrow then
+							bedwars.Client:Get(_remotes.AttemptCardThrow).instance:FireServer({ targetEntityInstance = target.Character })
+						end
+					end)
+				end
+			end
+
+		-- 2. Kaliyah (dragon_slayer)
+		elseif kit:find('dragon_slayer') or kit:find('kaliyah') then
+			if bedwars.AbilityController and bedwars.AbilityController:canUseAbility('dragon_slayer_punch', {disableBlockedAbilityAlert = true}) then
+				local requiredStacks = 3
+				if bedwars.DragonSlayerController and bedwars.DragonSlayerController.dragonEmblems then
+					for emblemTarget, v in pairs(bedwars.DragonSlayerController.dragonEmblems) do
+						if v.stackCount >= requiredStacks and emblemTarget.PrimaryPart and (emblemTarget.PrimaryPart.Position - myPos).Magnitude <= 18 then
+							bedwars.AbilityController:useAbility('dragon_slayer_punch')
+							break
+						end
+					end
+				end
+			end
+
+		-- 3. Freiya (ice_queen)
+		elseif kit:find('ice_queen') or kit:find('freiya') then
+			if bedwars.AbilityController and bedwars.AbilityController:canUseAbility('ice_queen', {disableBlockedAbilityAlert = true}) then
+				for _, v in pairs(entitylib.List) do
+					if v.Targetable and v.Character and (v.Character:GetAttribute('IceQueenStacks') or 0) >= 3 and v.RootPart and (v.RootPart.Position - myPos).Magnitude <= 40 then
+						bedwars.AbilityController:useAbility('ice_queen')
+						break
+					end
+				end
+			end
+
+		-- 4. Skoll (void_hunter)
+		elseif kit:find('void_hunter') or kit:find('skoll') then
+			if not skollMarked then
+				if target and target.RootPart and isInCombatWithTarget(target, 22) then
+					local targetPos = target.RootPart.Position
+					local dir = (targetPos - myPos).Unit
+					pcall(function()
+						if bedwars.AbilityController then
+							bedwars.AbilityController:useAbility('void_hunter_mark')
+						elseif controllers and controllers.SelectItemController then
+							controllers.SelectItemController:useMarkAbility(dir)
+						end
+					end)
+				end
+			else
+				local shouldDetonate = false
+				if skollMarkedTarget and skollMarkedTarget.Parent and skollMarkedTarget:FindFirstChild('HumanoidRootPart') then
+					local tPos = skollMarkedTarget.HumanoidRootPart.Position
+					if (tPos - myPos).Magnitude >= 35 then
+						shouldDetonate = true
+					end
+				elseif (tick() - skollMarkedTime) > 5 then
+					shouldDetonate = true
+				end
+
+				if shouldDetonate and bedwars.AbilityController then
+					pcall(function() bedwars.AbilityController:useAbility('void_hunter_detonate') end)
+				end
+			end
+
+		-- 5. Void Regent (void_axe)
+		elseif kit:find('void_regent') or kit:find('regent') then
+			if not regentBusy and bedwars.VoidAxeController and bedwars.AbilityController and bedwars.AbilityController:canUseAbility('void_axe_jump', {disableBlockedAbilityAlert = true}) then
+				if target and target.RootPart and isInCombatWithTarget(target, 16) then
+					local axeSlot = findVoidAxeSlot()
+					if axeSlot ~= nil then
+						regentBusy = true
+						local oldSlot = store.inventory.hotbarSlot
+						bedwars.Store:dispatch({type = 'InventorySelectHotbarSlot', slot = axeSlot})
+						task.wait(0.02)
+						if entitylib.isAlive then
+							bedwars.VoidAxeController:useVoidAxe()
+						end
+						task.delay(0.2, function()
+							if oldSlot ~= nil and entitylib.isAlive then
+								bedwars.Store:dispatch({type = 'InventorySelectHotbarSlot', slot = oldSlot})
+							end
+							regentBusy = false
+						end)
+					end
+				end
+			end
+
+		-- 6. Hannah (Blood For Blood Execution)
+		elseif kit:find('hannah') then
+			if target and target.Character and (tick() - lastHannahTime) > 0.2 then
+				if (target.RootPart.Position - myPos).Magnitude <= 16 then
+					local icon = target.Character:FindFirstChild('Hannah Execution Icon')
+					local hasTag = collectionService:HasTag(target.Character, 'HannahExecuteInteraction')
+					if icon or hasTag then
+						lastHannahTime = tick()
+						pcall(function()
+							local _remotes = getgenv().remotes or remotes
+							if _remotes and _remotes.HannahPromptTrigger then
+								bedwars.Client:Get(_remotes.HannahPromptTrigger):CallServer({
+									user = lplr,
+									victimEntity = target.Character
+								})
+							end
+						end)
+					end
+				end
+			end
+
+		-- 7. Evelynn (Spirit Assassin / Orb Auto-Consume via SpiritAssassinController)
+		elseif kit:find('spirit_assassin') or kit:find('evelynn') or kit:find('evelyn') then
+			if (tick() - lastEvelynnTime) > 0.15 then
+				pcall(function()
+					local evelynnController = bedwars.SpiritAssassinController or (controllers and controllers.SpiritAssassinController)
+					for _, obj in ipairs(collectionService:GetTagged('EvelynnSoul')) do
+						local part = obj:IsA('Model') and obj.PrimaryPart or (obj:IsA('BasePart') and obj)
+						if part and (part.Position - myPos).Magnitude <= 40 then
+							lastEvelynnTime = tick()
+							if evelynnController and evelynnController.useSpirit then
+								evelynnController:useSpirit(lplr, obj)
+							else
+								local _remotes = getgenv().remotes or remotes
+								if _remotes and _remotes.SpiritAssassinUseSpirit then
+									bedwars.Client:Get(_remotes.SpiritAssassinUseSpirit):CallServer({ spiritInstance = obj })
+								end
+							end
+							break
+						end
+					end
+				end)
+			end
+
+		-- 8. Nyx (Midnight Ability)
+		elseif kit:find('midnight') or kit:find('nyx') then
+			if target and isInCombatWithTarget(target, 20) and (tick() - lastNyxTime) > 0.5 then
+				lastNyxTime = tick()
+				pcall(function()
+					if bedwars.AbilityController then
+						if bedwars.AbilityController:canUseAbility('midnight', {disableBlockedAbilityAlert = true}) then
+							bedwars.AbilityController:useAbility('midnight')
+						elseif bedwars.AbilityController:canUseAbility('nyx_ability', {disableBlockedAbilityAlert = true}) then
+							bedwars.AbilityController:useAbility('nyx_ability')
+						else
+							local rem = replicatedStorage:FindFirstChild('events-@easy-games/game-core:shared/game-core-networking@getEvents.Events')
+							if rem and rem:FindFirstChild('useAbility') then
+								rem.useAbility:FireServer('midnight')
+							end
+						end
+					end
+				end)
+			end
+		end
+	end
+
+	local function startUseKitsLoop()
+		if useKitLoop then return end
+		local initOk, activeKit = pcall(getCurrentKit)
+		local supportedName = initOk and getSupportedKitDisplayName(activeKit) or nil
+		if supportedName then
+			lastNotifiedKit = supportedName
+			pcall(notifyKit, supportedName)
+		else
+			lastNotifiedKit = nil
+		end
+
+		useKitLoop = task.spawn(function()
+			local lastKitError = 0
+			while UseKits and UseKits.Enabled do
+				local ok, err = pcall(function()
+					local currentKit = getCurrentKit()
+					local currentSupported = getSupportedKitDisplayName(currentKit)
+					if currentSupported and currentSupported ~= lastNotifiedKit then
+						lastNotifiedKit = currentSupported
+						notifyKit(currentSupported)
+					elseif not currentSupported then
+						lastNotifiedKit = nil
+					end
+					executeKitAbilities()
+				end)
+				if not ok and (tick() - lastKitError) >= 5 then
+					lastKitError = tick()
+					warn('[Killaura] kit loop error: ' .. tostring(err))
+				end
+				task.wait(0.08)
+			end
+			useKitLoop = nil
+		end)
+	end
+
+	local function stopUseKitsLoop()
+		if useKitLoop then
+			pcall(task.cancel, useKitLoop)
+			useKitLoop = nil
+		end
+		lastNotifiedKit = nil
+	end
+
+	-- FAST HITS & PROJECTILES
+	local FireRates: {[string]: number} = {}
+	local LastShot = 0.095
+	local FastHitPending = false
+
+	local function getAmmo(check)
+		for _, item in store.inventory.inventory.items do
+			if check.ammoItemTypes and table.find(check.ammoItemTypes, item.itemType) then
+				return item.itemType
+			end
+		end
+	end
+
+	local _projectilesCache = {}
+	local _projectilesCacheTime = 0
+	local function getProjectiles()
+		if not Arrows or not Arrows.Enabled then return {} end
+		local now = tick()
+		if now - _projectilesCacheTime < 0.5 and #_projectilesCache > 0 then
+			return _projectilesCache
+		end
+		_projectilesCacheTime = now
+		table.clear(_projectilesCache)
+		for _, item in store.inventory.inventory.items do
+			local meta = bedwars.ItemMeta[item.itemType]
+			if not meta then continue end
+			local proj = meta.projectileSource
+			if not proj or not proj.projectileType then continue end
+			local ammo = getAmmo(proj)
+			if not ammo then continue end
+			local projType = proj.projectileType(ammo)
+			local pmeta = projType and bedwars.ProjectileMeta[projType]
+			if pmeta and pmeta.arrow and pmeta.launchVelocity then
+				table.insert(_projectilesCache, {item, ammo, projType, proj})
+			end
+		end
+		return _projectilesCache
+	end
+
+	local fhBusy = false
+
+	local function canShoot(proj)
+		return tick() > (FireRates[proj[1].itemType] or 0) and tick() > LastShot and not FastHitPending and not fhBusy
+	end
+
+	local sharedFastHitsRayParams = RaycastParams.new()
+	sharedFastHitsRayParams.FilterType = Enum.RaycastFilterType.Exclude
+
+	local function fhInAngle(v)
+		if not AngleSlider or AngleSlider.Value >= 360 then return true end
+		if not v or not v.RootPart then return false end
+		local root = entitylib.character and entitylib.character.RootPart
+		if not root then return false end
+		local look = root.CFrame.LookVector
+		local flatLook = look * Vector3.new(1, 0, 1)
+		if flatLook.Magnitude < 0.001 then return true end
+		local flat = (v.RootPart.Position - root.Position) * Vector3.new(1, 0, 1)
+		if flat.Magnitude <= 1 then return true end
+		return math.acos(math.clamp(flatLook.Unit:Dot(flat.Unit), -1, 1)) <= math.rad(AngleSlider.Value) / 2
+	end
+
+	local function fhAwaitHand(tool, timeout)
+		local name = tool.Name
+		local deadline = tick() + timeout
+		while tick() < deadline do
+			local hand = store.hand and store.hand.tool
+			if hand and (hand == tool or hand.Name == name) then return true end
+			task.wait()
+		end
+		return false
+	end
+
+	local function fhSwapTimeout()
+		return math.clamp(netPing() * 2 + 0.05, 0.1, 0.6)
+	end
+
+	-- The server only accepts the shot if its own hand already holds the tool, so wait for the
+	-- equip round trip instead of firing after a fixed sleep.
+	local fhHubTool = nil
+	local fhLegitShot = false
+	local function fhEquipAwait(tool)
+		if not tool or not tool.Parent then return false end
+		local check = lplr.Character and lplr.Character:FindFirstChild('HandInvItem')
+		local handNow = store.hand and store.hand.tool
+		if check and check.Value == tool and handNow and (handNow == tool or handNow.Name == tool.Name) then return true end
+		local switchedNow = false
+		pcall(function() switchedNow = switchItem(tool, 0) == true end)
+		if not switchedNow then return false end
+		fhHubTool = tool
+		local timeout = fhSwapTimeout()
+		if fhAwaitHand(tool, timeout) then return true end
+		pcall(function() bedwars.Client:Get(remotes.EquipItem):CallServerAsync({hand = tool}) end)
+		return fhAwaitHand(tool, math.min(timeout, 0.2))
+	end
+
+	local fhRestoreToken = 0
+	local fhShotSeq = 0
+	local function fhRestoreSword()
+		if fhLegitShot then return end
+		local sw = store.tools.sword
+		if not sw or not sw.tool or not sw.tool.Parent then return end
+		local check = lplr.Character and lplr.Character:FindFirstChild('HandInvItem')
+		if not check then return end
+		-- If the player picked something else while the shot was in flight, that is their hand now.
+		if fhHubTool and check.Value and check.Value ~= fhHubTool and check.Value.Parent then
+			fhHubTool = nil
+			return
+		end
+		fhHubTool = nil
+		fhRestoreToken = fhRestoreToken + 1
+		local token = fhRestoreToken
+		check.Value = sw.tool
+		task.spawn(function()
+			pcall(function() bedwars.Client:Get(remotes.EquipItem):CallServerAsync({hand = sw.tool}) end)
+			for _ = 1, 3 do
+				task.wait(0)
+				if token ~= fhRestoreToken then return end
+				if not sw.tool.Parent then return end
+				if not Killaura or not Killaura.Enabled then return end
+				if isProjectileTool(liveHandTool()) then return end
+				if check.Value ~= sw.tool or (store.hand and store.hand.tool ~= sw.tool) then
+					check.Value = sw.tool
+					pcall(function() bedwars.Client:Get(remotes.EquipItem):CallServerAsync({hand = sw.tool}) end)
+				else
+					return
+				end
+			end
+		end)
+	end
+
+	local _fhVelHistory = {}
+	local _fhVelClock = 0
+	local _fhPing = 0.1
+	local _fhPingClock = 0
+	local _fhIdChars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789'
+
+	local function fhGenId()
+		local out = table.create(8)
+		for i = 1, 8 do
+			local n = math.random(1, #_fhIdChars)
+			out[i] = _fhIdChars:sub(n, n)
+		end
+		return table.concat(out)
+	end
+
+	local function getFHPing()
+		if tick() - _fhPingClock < 1 then return _fhPing end
+		_fhPingClock = tick()
+		_fhPing = math.clamp(netPing(), 0.02, 1)
+		return _fhPing
+	end
+
+	local function smoothedVelocity(ent, targetPart)
+		local rawVel = targetPart.AssemblyLinearVelocity or Vector3.zero
+		local key = tostring(ent)
+		local now = tick()
+		local entry = _fhVelHistory[key]
+		if not entry then
+			_fhVelHistory[key] = {vel = rawVel, at = now}
+			if now - _fhVelClock > 2 then
+				_fhVelClock = now
+				for k, v in pairs(_fhVelHistory) do
+					if now - v.at > 5 then _fhVelHistory[k] = nil end
+				end
+			end
+			return rawVel, rawVel
+		end
+		entry.vel = entry.vel:Lerp(rawVel, 0.35)
+		entry.at = now
+		return entry.vel, rawVel
+	end
+
+	local _owlCache, _owlClock = nil, 0
+	local function owlZeroGravity(ent)
+		if not (ent.Player and ent.Player:GetAttribute('IsOwlTarget')) then return false end
+		local now = tick()
+		if not _owlCache or now - _owlClock > 0.5 then
+			_owlClock = now
+			_owlCache = collectionService:GetTagged('Owl')
+		end
+		local uid = ent.Player.UserId
+		for _, owl in ipairs(_owlCache) do
+			if owl:GetAttribute('Target') == uid and owl:GetAttribute('Status') == 2 then
+				return true
+			end
+		end
+		return false
+	end
+
+	local function targetGravity(ent)
+		local playerGravity = workspace.Gravity
+		local balloons = ent.Character and ent.Character:GetAttribute('InflatedBalloons')
+		if balloons and balloons > 0 then
+			playerGravity = workspace.Gravity * (1 - (balloons >= 4 and 1.2 or balloons >= 3 and 1 or 0.975))
+		end
+		if ent.Character and ent.Character.PrimaryPart and ent.Character.PrimaryPart:FindFirstChild('rbxassetid://8200754399') then
+			playerGravity = 6
+		end
+		if owlZeroGravity(ent) then
+			playerGravity = 0
+		end
+		return playerGravity
+	end
+
+	local function targetHop(ent)
+		local char = ent.Character
+		local hum = char and char:FindFirstChildOfClass('Humanoid')
+		if not hum then return nil end
+		local st = hum:GetState()
+		if st == Enum.HumanoidStateType.Jumping or st == Enum.HumanoidStateType.Freefall then
+			return 42.6
+		end
+		return nil
+	end
+
+	local function shootProjectile(item, ammo, projectile, itemMeta, selfPos, ent, ignoreSwitch)
+		local meta = bedwars.ProjectileMeta[projectile]
+		if not meta then return false end
+
+		local switched = false
+		if not ignoreSwitch then
+			fhBusy = true
+			store._fhBusySince = workspace:GetServerTimeNow()
+			if not fhEquipAwait(item.tool) then
+				fhRestoreSword()
+				fhBusy = false
+				return false
+			end
+			switched = true
+			local root = entitylib.character and entitylib.character.RootPart
+			if not root then
+				fhRestoreSword()
+				fhBusy = false
+				return false
+			end
+			selfPos = root.Position
+		end
+
+		local gravity = tonumber(meta.gravitationalAcceleration) or 196.2
+		if gravity < 1 then gravity = 0 end
+		local targetPart = ent.RootPart
+		local playerGravity = targetGravity(ent)
+
+		local maxCharge = tonumber(itemMeta.maxStrengthChargeSec) or 0
+		local chargePct = ArrowCharge / 100
+		local drawTime = maxCharge * chargePct
+		local multiAt = tonumber(itemMeta.multiShotChargeTime)
+		if multiAt and chargePct >= 1 then
+			drawTime = math.max(drawTime, multiAt)
+		end
+		local minScalar = tonumber(itemMeta.minStrengthScalar) or 1
+		local chargeRatio = maxCharge > 0 and math.clamp(drawTime / maxCharge, 0, 1) or 1
+		local projSpeed = meta.launchVelocity * (minScalar + (1 - minScalar) * chargeRatio)
+
+		local ping = getFHPing()
+		local smoothVel, rawVel = smoothedVelocity(ent, targetPart)
+		smoothVel = Vector3.new(smoothVel.X, rawVel.Y, smoothVel.Z)
+		local hip = ent.HipHeight or 2
+		local aimPart = targetPart
+		local aimOffset = hip * 0.15
+		do
+			local itype = tostring(item.itemType)
+			local head = ent.Character and ent.Character:FindFirstChild('Head')
+			local speed = tonumber(meta.launchVelocity) or 0
+			local grav = tonumber(meta.gravitationalAcceleration) or 196.2
+			local dist = (targetPart.Position - selfPos).Magnitude
+
+			if itype:find('headhunter') then
+				local hspeed = Vector3.new(smoothVel.X, 0, smoothVel.Z).Magnitude
+				if head and dist < 90 and hspeed < 28 and math.abs(smoothVel.Y) < 30 then
+					aimPart = head
+					aimOffset = -0.35
+				else
+					aimOffset = hip * 0.15
+				end
+			elseif itype:find('bomb') or itype:find('grenade') or itype:find('santa') or itype:find('impulse') then
+				aimOffset = -hip * 0.5
+			elseif itype:find('rocket') or itype:find('launcher') or itype:find('firework') then
+				aimOffset = 0
+			elseif meta.arrow then
+				if grav <= 40 and speed >= 200 and dist < 60 and head then
+					aimPart = head
+					aimOffset = 0
+				else
+					aimOffset = hip * 0.15
+				end
+			elseif itype:find('snowball') or itype:find('chakram') or itype:find('spell') then
+				aimOffset = hip * 0.3
+			end
+		end
+		local leadPos = aimPart.Position + Vector3.new(0, aimOffset, 0)
+		local netLead = math.clamp(ping, 0.02, 0.12)
+		local vy = smoothVel.Y
+		local dropY = vy * netLead
+		if vy < -12 or vy > 12 then
+			dropY = dropY - 0.5 * playerGravity * netLead * netLead
+		end
+		leadPos = leadPos + Vector3.new(smoothVel.X * netLead, dropY, smoothVel.Z * netLead)
+
+		sharedFastHitsRayParams.FilterDescendantsInstances = {lplr.Character, gameCamera, ent.Character}
+
+		local originPos
+		do
+			local handle = item.tool and item.tool:FindFirstChild('Handle')
+			local bo = handle and handle:FindFirstChild('BulletOrigin')
+			if bo and bo:IsA('Attachment') then
+				originPos = bo.WorldPosition
+			else
+				local char = entitylib.character and entitylib.character.Character
+				local hand = char and (char:FindFirstChild('RightHand') or char:FindFirstChild('Right Arm'))
+				if hand then
+					originPos = hand.Position
+				else
+					local pp = entitylib.character and entitylib.character.RootPart
+					originPos = pp and (pp.Position + Vector3.new(0, 1.5, 0)) or gameCamera.CFrame.Position
+				end
+			end
+		end
+
+		local calc, flightTime = prediction.SolveTrajectory(
+			originPos, projSpeed, gravity, leadPos, smoothVel,
+			playerGravity, ent.HipHeight or 2,
+			targetHop(ent), sharedFastHitsRayParams
+		)
+
+		local lifetime = tonumber(meta.predictionLifetimeSec) or tonumber(meta.lifetimeSec) or (projSpeed > 0 and math.min(3, 120 / projSpeed) or 3)
+		if not calc or (flightTime and flightTime > lifetime) then
+			if switched then
+				fhRestoreSword()
+				fhBusy = false
+			end
+			return false
+		end
+
+		local shootPos = originPos
+		if meta.arrow then
+			shootPos = (CFrame.new(originPos, calc) * CFrame.new(Vector3.new(-(bedwars.BowConstantsTable.RelX or 0), -(bedwars.BowConstantsTable.RelY or 0), -(bedwars.BowConstantsTable.RelZ or 0)))).Position
+		end
+		do
+			local myRoot = entitylib.character and entitylib.character.RootPart
+			if myRoot then
+				local away = (calc - shootPos)
+				if away.Magnitude > 0.01 then
+					shootPos = shootPos + away.Unit * 2
+				end
+				local flat = (shootPos - myRoot.Position) * Vector3.new(1, 0, 1)
+				if flat.Magnitude < 0.5 then
+					shootPos = shootPos + Vector3.new(0, 0.5, 0)
+				end
+			end
+		end
+		local dir = CFrame.lookAt(shootPos, calc).LookVector
+		local id = fhGenId()
+		local shotMeta = {
+			shotId = fhGenId(),
+			drawDurationSec = drawTime,
+			drawDurationSeconds = drawTime
+		}
+
+		targetinfo.Targets[ent] = tick() + 1
+		FireRates[item.itemType] = tick() + (tonumber(itemMeta.fireDelaySec) or 0.095)
+		LastShot = tick() + (FireRate and FireRate.Value or 0.05)
+
+		bedwars.ProjectileController:createLocalProjectile(
+			meta, ammo, projectile, shootPos, id, dir * projSpeed,
+			{drawDurationSec = drawTime, drawDurationSeconds = drawTime}
+		)
+
+		FastHitPending = true
+		fhShotSeq = fhShotSeq + 1
+		local shotSeq = fhShotSeq
+		task.spawn(function()
+			-- The bow stays in hand until the server has taken the shot, then the sword comes back.
+			local ok, res = pcall(projectileRemote.InvokeServer, projectileRemote,
+				item.tool, ammo, projectile, shootPos, selfPos,
+				dir * projSpeed, id, shotMeta,
+				workspace:GetServerTimeNow() - 0.05
+			)
+			FastHitPending = false
+			if shotSeq == fhShotSeq then
+				if switched then
+					pcall(fhRestoreSword)
+					local deadline = tick() + math.min(getFHPing() * 0.6, 0.2)
+					while tick() < deadline do
+						local hand = store.hand and store.hand.tool
+						if hand and not isProjectileTool(hand) then break end
+						task.wait()
+					end
+				end
+				fhBusy = false
+			end
+			if ok and res then
+				pcall(function() res.Parent = replicatedStorage end)
+				local sound = itemMeta.launchSound
+				sound = sound and sound[math.random(1, #sound)] or nil
+				if sound and bedwars.SoundManager then
+					pcall(function() bedwars.SoundManager:playSound(sound) end)
+				end
+				lastProjectileTime = workspace:GetServerTimeNow()
+			end
+		end)
+		-- Never leave the auras gated if the remote never answers.
+		task.delay(0.45, function()
+			if shotSeq == fhShotSeq and fhBusy then
+				if switched then pcall(fhRestoreSword) end
+				fhBusy = false
+			end
+		end)
+
 		return true
 	end
-	local meta = findItemMeta(toolName)
-	return meta and (meta.sword ~= nil or meta.tinkerChainsaw ~= nil or meta.tinkerMech ~= nil)
-end
 
-local function handIsNonMelee()
-	local live = liveHandTool()
-	if live then return not isMeleeWeapon(live.Name) end
-	return store.hand ~= nil and store.hand.toolType == 'block'
-end
+	local function getGloopItem()
+		for _, item in store.inventory.inventory.items do
+			if item.itemType == 'glue_projectile' then
+				return item
+			end
+		end
+		return nil
+	end
 
+	local function getFireballItem()
+		for _, item in store.inventory.inventory.items do
+			if item.itemType == 'fireball' then
+				return item
+			end
+		end
+		return nil
+	end
+
+	local function isGlooped(ent)
+		local char = ent and ent.Character
+		if not char then return false end
+		local val = char:GetAttribute('GlueSlow')
+		return val ~= nil and val ~= 0
+	end
+
+
+
+	local function shootGloop(item, ent)
+		-- Strict check: throw Gloops ONLY on real players (not NPCs)
+		if not ent or not ent.RootPart or not ent.Player then return false end
+		local key = tostring(ent)
+		local now = tick()
+		local tracked = gloopTracker[key]
+
+		if tracked and tracked.target == ent then
+			if tracked.gloopedUntil and now < tracked.gloopedUntil then return false end
+			if tracked.lastShot and (now - tracked.lastShot) < (GloopCooldown and GloopCooldown.Value or 6) then return false end
+		end
+
+		if isGlooped(ent) then
+			gloopTracker[key] = {target = ent, lastShot = now, gloopedUntil = now + 8}
+			return false
+		end
+
+		local myRoot = entitylib.character and entitylib.character.RootPart
+		if not myRoot then return false end
+		if (ent.RootPart.Position - myRoot.Position).Magnitude > 45 then return false end
+
+		local selfPos = entitylib.character.RootPart.Position
+		local targetPart = ent.RootPart
+
+		local gmeta = bedwars.ProjectileMeta.glue_trap
+		local gSpeed = tonumber(gmeta and gmeta.launchVelocity) or 100
+		local gGrav = tonumber(gmeta and gmeta.gravitationalAcceleration) or 85
+		if gGrav < 1 then gGrav = 0 end
+
+		local gitem = bedwars.ItemMeta[item.itemType]
+		local gMax = tonumber(gitem and gitem.maxStrengthChargeSec) or 0
+		local gMin = tonumber(gitem and gitem.minStrengthScalar) or 1
+		local gPct = ArrowCharge / 100
+		local gRatio = gMax > 0 and math.clamp(gPct, 0, 1) or 1
+		gSpeed = gSpeed * (gMin + (1 - gMin) * gRatio)
+
+		local ping = getFHPing()
+		local smoothVel, rawVel = smoothedVelocity(ent, targetPart)
+		smoothVel = Vector3.new(smoothVel.X, rawVel.Y, smoothVel.Z)
+		local playerGravity = targetGravity(ent)
+
+		local aimPos = targetPart.Position - Vector3.new(0, (ent.HipHeight or 2) * 0.6, 0)
+		local netLead = math.clamp(ping, 0.02, 0.12)
+		local dropY = smoothVel.Y * netLead
+		if smoothVel.Y < -12 or smoothVel.Y > 12 then
+			dropY = dropY - 0.5 * playerGravity * netLead * netLead
+		end
+		aimPos = aimPos + Vector3.new(smoothVel.X * netLead, dropY, smoothVel.Z * netLead)
+
+		sharedFastHitsRayParams.FilterDescendantsInstances = {lplr.Character, gameCamera, ent.Character}
+
+		local originPos = selfPos + Vector3.new(0, 1.5, 0)
+		local calc, gFlight = prediction.SolveTrajectory(
+			originPos, gSpeed, gGrav, aimPos, smoothVel,
+			playerGravity, ent.HipHeight or 2,
+			targetHop(ent), sharedFastHitsRayParams
+		)
+		local gLife = tonumber(gmeta and gmeta.predictionLifetimeSec) or 2
+		if not calc or (gFlight and gFlight > gLife) then return false end
+
+		local dir = CFrame.lookAt(originPos, calc).LookVector
+
+		fhBusy = true
+		store._fhBusySince = workspace:GetServerTimeNow()
+		if not fhEquipAwait(item.tool) then
+			fhRestoreSword()
+			fhBusy = false
+			return false
+		end
+
+		pcall(function()
+			glueRemote:InvokeServer(
+				replicatedStorage.Inventories[lplr.Name].glue_projectile,
+				'glue_projectile',
+				'glue_trap',
+				originPos,
+				selfPos,
+				dir * gSpeed,
+				httpService:GenerateGUID(true):sub(1, 8):upper(),
+				{shotId = httpService:GenerateGUID(true):sub(1, 8):upper(), drawDurationSec = 0.05},
+				workspace:GetServerTimeNow() - 0.0475
+			)
+			lastProjectileTime = workspace:GetServerTimeNow()
+		end)
+
+		gloopTracker[key] = {target = ent, lastShot = now}
+		task.wait(0.05)
+		fhRestoreSword()
+		fhBusy = false
+		return true
+	end
+
+	local function shootFireball(item, ent)
+		-- Strict check: throw Fireballs ONLY on real players (not NPCs)
+		if not ent or not ent.RootPart or not ent.Player then return false end
+		local key = tostring(ent)
+		local now = tick()
+		local tracked = fireballTracker[key]
+
+		if tracked and tracked.lastShot and (now - tracked.lastShot) < (FireballCooldown and FireballCooldown.Value or 8) then
+			return false
+		end
+
+		local myRoot = entitylib.character and entitylib.character.RootPart
+		if not myRoot then return false end
+		if (ent.RootPart.Position - myRoot.Position).Magnitude > 60 then return false end
+
+		local selfPos = entitylib.character.RootPart.Position
+		local targetPart = ent.RootPart
+
+		local fmeta = bedwars.ProjectileMeta.fireball or {launchVelocity = 80, gravitationalAcceleration = 0}
+		local fSpeed = tonumber(fmeta.launchVelocity) or 80
+		local fGrav = tonumber(fmeta.gravitationalAcceleration) or 0
+
+		local ping = getFHPing()
+		local smoothVel, rawVel = smoothedVelocity(ent, targetPart)
+		smoothVel = Vector3.new(smoothVel.X, rawVel.Y, smoothVel.Z)
+
+		local aimPos = targetPart.Position
+		local netLead = math.clamp(ping, 0.02, 0.12)
+		aimPos = aimPos + Vector3.new(smoothVel.X * netLead, smoothVel.Y * netLead, smoothVel.Z * netLead)
+
+		sharedFastHitsRayParams.FilterDescendantsInstances = {lplr.Character, gameCamera, ent.Character}
+
+		local originPos = selfPos + Vector3.new(0, 1.5, 0)
+		local calc = prediction.SolveTrajectory(
+			originPos, fSpeed, fGrav, aimPos, smoothVel,
+			workspace.Gravity, ent.HipHeight or 2,
+			targetHop(ent), sharedFastHitsRayParams
+		)
+		if not calc then calc = aimPos end
+
+		local dir = CFrame.lookAt(originPos, calc).LookVector
+
+		fhBusy = true
+		store._fhBusySince = workspace:GetServerTimeNow()
+		if not fhEquipAwait(item.tool) then
+			fhRestoreSword()
+			fhBusy = false
+			return false
+		end
+
+		pcall(function()
+			projectileRemote:InvokeServer(
+				item.tool,
+				'fireball',
+				'fireball',
+				originPos,
+				selfPos,
+				dir * fSpeed,
+				httpService:GenerateGUID(true):sub(1, 8):upper(),
+				{shotId = httpService:GenerateGUID(true):sub(1, 8):upper(), drawDurationSec = 0.05},
+				workspace:GetServerTimeNow() - 0.0475
+			)
+			lastProjectileTime = workspace:GetServerTimeNow()
+		end)
+
+		fireballTracker[key] = {target = ent, lastShot = now}
+		task.wait(0.05)
+		fhRestoreSword()
+		fhBusy = false
+		return true
+	end
+
+	local fhStage = 1
+	local fhUsageIndex = 1
+	local function doFastHitsNEW(ent)
+		if not ent or not ent.RootPart or not entitylib.isAlive then return end
+		local selfPos = entitylib.character.RootPart.Position
+
+		local anyOn = (Gloops and Gloops.Enabled) or (Fireballs and Fireballs.Enabled) or (Arrows and Arrows.Enabled)
+		if not anyOn then return end
+
+		for _ = 1, 3 do
+			if fhStage == 1 then
+				fhStage = 2
+				if Gloops and Gloops.Enabled then
+					local gloopItem = getGloopItem()
+					if gloopItem and shootGloop(gloopItem, ent) then return end
+				end
+			elseif fhStage == 2 then
+				fhStage = 3
+				if Fireballs and Fireballs.Enabled then
+					local fireballItem = getFireballItem()
+					if fireballItem and shootFireball(fireballItem, ent) then return end
+				end
+			else
+				fhStage = 1
+				if Arrows and Arrows.Enabled then
+					local projectiles = getProjectiles()
+					if projectiles and #projectiles > 0 then
+						for _i = 1, #projectiles do
+							fhUsageIndex = fhUsageIndex % #projectiles + 1
+							local p = projectiles[fhUsageIndex]
+							if canShoot(p) then
+								local item, ammo, projectile, itemMeta = unpack(p)
+								if shootProjectile(item, ammo, projectile, itemMeta, selfPos, ent, false) then return end
+								break
+							end
+						end
+					end
+				end
+			end
+		end
+	end
+
+	local function doFastHitsLegitSwitch(ent)
+		if not ent or not ent.RootPart or not entitylib.isAlive then return end
+
+		local selfPos = entitylib.character.RootPart.Position
+
+		if Gloops and Gloops.Enabled then
+			local gloopItem = getGloopItem()
+			if gloopItem and shootGloop(gloopItem, ent) then return end
+		end
+
+		if Fireballs and Fireballs.Enabled then
+			local fireballItem = getFireballItem()
+			if fireballItem and shootFireball(fireballItem, ent) then return end
+		end
+
+		local projectiles = getProjectiles()
+		if not projectiles or #projectiles == 0 then return end
+
+		local readyProj
+		for _, proj in projectiles do
+			if canShoot(proj) then
+				readyProj = proj
+				break
+			end
+		end
+		if not readyProj then return end
+
+		local item, ammo, projectile, itemMeta = unpack(readyProj)
+		local bowSlot, swordSlot
+		local originalSlot = store.inventory.hotbarSlot
+		local hotbar = store.inventory.hotbar
+		for i = 1, #hotbar do
+			local hv = hotbar[i]
+			if hv and hv.item and hv.item.itemType then
+				if hv.item.itemType == item.itemType and not bowSlot then
+					bowSlot = i - 1
+				end
+				if isMeleeWeapon(hv.item.itemType) and not swordSlot then
+					swordSlot = i - 1
+				end
+			end
+		end
+		if not bowSlot then return end
+
+		fhBusy = true
+		store._fhBusySince = workspace:GetServerTimeNow()
+		local handReady = false
+		fhLegitShot = true
+		local shotOk, shotErr = pcall(function()
+			if hotbarSwitch(bowSlot) then
+				handReady = fhAwaitHand(item.tool, fhSwapTimeout())
+			end
+			-- Firing before the server sees the bow swap gets the shot rejected.
+			if handReady then
+				shootProjectile(item, ammo, projectile, itemMeta, selfPos, ent, true)
+				task.wait(0.075)
+			end
+		end)
+		fhLegitShot = false
+
+		-- Restore the exact slot selected before the projectile switch.
+		if originalSlot ~= nil then
+			local restoreOk, restoreErr = pcall(hotbarSwitch, originalSlot)
+			if not restoreOk then
+				warn('[aerov4] FastHits hotbar restore failed: ' .. tostring(restoreErr))
+			end
+		end
+		fhBusy = false
+		if not shotOk then
+			warn('[aerov4] FastHits projectile switch failed: ' .. tostring(shotErr))
+		end
+	end
+
+	local function fastHitsAuraTarget()
+		if Killaura and Killaura.Enabled then
+			return store.KillauraTarget, true
+		end
+		return nil, false
+	end
+
+	local function doFastHits()
+		if not FastHits or not FastHits.Enabled then return end
+		if not entitylib.isAlive then return end
+
+		local selfRoot = entitylib.character and entitylib.character.RootPart
+		if not selfRoot then return end
+
+		local ent, isKa = fastHitsAuraTarget()
+		if not ent or not ent.RootPart then return end
+		if isKa then
+			if not fhInAngle(ent) then return end
+			if (ent.RootPart.Position - selfRoot.Position).Magnitude > SwingRange.Value then return end
+		end
+
+		if not FastHitPending then
+			if LegitSwitch and LegitSwitch.Enabled then
+				doFastHitsLegitSwitch(ent)
+			else
+				doFastHitsNEW(ent)
+			end
+		end
+	end
+
+	local function startAutoShootLoop()
+		if autoShootLoop then return end
+		if not FireRates then FireRates = {} end
+		fhUsageIndex = 1
+		fhStage = 1
+		table.clear(FireRates)
+		LastShot = 0
+		FastHitPending = false
+
+		autoShootLoop = task.spawn(function()
+			while FastHits and FastHits.Enabled and (Killaura and Killaura.Enabled) do
+				pcall(doFastHits)
+				task.wait(0.05)
+			end
+			fhBusy = false
+			autoShootLoop = nil
+		end)
+	end
+
+	local function stopAutoShootLoop()
+		if autoShootLoop then
+			pcall(task.cancel, autoShootLoop)
+			autoShootLoop = nil
+		end
+		if FireRates then table.clear(FireRates) end
+		table.clear(_fhVelHistory)
+		table.clear(gloopTracker)
+		table.clear(fireballTracker)
+		fhUsageIndex = 1
+		fhStage = 1
+		fhBusy = false
+		LastShot = 0
+		FastHitPending = false
+	end
+
+	local killauraFireLoop
+	local _graceTarget = nil
+	local _graceUntil = 0
+
+	local function withinAngle(v)
+		if not AngleSlider or AngleSlider.Value >= 360 then return true end
+		if not v or not v.RootPart then return false end
+		local root = entitylib.character and entitylib.character.RootPart
+		if not root then return true end
+		local flatLV = root.CFrame.LookVector * Vector3.new(1, 0, 1)
+		local facing = flatLV.Magnitude > 0.001 and flatLV.Unit or root.CFrame.RightVector
+		local flat = (v.RootPart.Position - root.Position) * Vector3.new(1, 0, 1)
+		if flat.Magnitude <= 1 then return true end
+		return facing:Dot(flat.Unit) >= math.cos(math.rad(AngleSlider.Value) * 0.5)
+	end
+
+	local function inReach(v)
+		local root = entitylib.character and entitylib.character.RootPart
+		if not root or not v or not v.RootPart then return false end
+		if (v.RootPart.Position - root.Position).Magnitude <= AttackRange.Value then return true end
+		if PingComp and PingComp.Enabled then
+			return predictedDist(v.Character) <= AttackRange.Value
+		end
+		return false
+	end
+
+	local function aliveTarget(v)
+		if not v or not v.RootPart then return false end
+		local char = v.Character
+		if not char or not char.Parent then return false end
+		if v.Health ~= nil and v.Health <= 0 then return false end
+		return true
+	end
+
+	local function resolveTarget()
+		local v = store.KillauraTarget
+		if aliveTarget(v) and withinAngle(v) and inReach(v) then
+			_graceTarget = v
+			_graceUntil = tick() + 0.4
+			return v
+		end
+		if _graceTarget and tick() < _graceUntil then
+			local g = _graceTarget
+			if aliveTarget(g) and inReach(g) then
+				return g
+			end
+		end
+		-- Walls are raycast only for the angled candidates we actually consider, in sort order,
+		-- instead of once per entity inside AllPosition. Same result, far fewer rays per attempt.
+		local walls = Targets.Walls.Enabled
+		local list = entitylib.AllPosition({
+			Range = AttackRange.Value + ((PingComp and PingComp.Enabled) and math.clamp(netPing() * 3, 0, 1.5) or 0),
+			Part = 'RootPart',
+			Players = Targets.Players.Enabled,
+			NPCs = Targets.NPCs.Enabled,
+			Limit = 8,
+			Sort = sortmethods[Sort.Value] or sortmethods['Distance']
+		})
+		local root = entitylib.character and entitylib.character.RootPart
+		local resolved = nil
+		for _, ent in list do
+			if withinAngle(ent) then
+				if walls and root and entitylib.Wallcheck(root.Position, ent.RootPart.Position, nil, ent) then continue end
+				resolved = ent
+				break
+			end
+		end
+		return resolved
+	end
+
+	local function attemptFire(forcedTarget, rangeLimit, frameDelta, attackData)
+		store.kaBlock = 'start'
+		-- A sword hit while a bow/other projectile is in hand cancels the shot; the player
+		-- picked that item on purpose, so the aura stands down until they switch back.
+		if handIsProjectile() and tick() - (store.lastToolUpdate or 0) > 0.5 then store.kaBlock = 'projectile-hand' return false end
+		if handIsBlock() then store.kaBlock = 'block-hand' return false end
+		if fhBusy and (workspace:GetServerTimeNow() - (store._fhBusySince or 0)) < 0.10 then store.kaBlock = 'fh-busy' return false end
+
+		-- A sword hit sent right behind a bolt would cancel it; the bow stays raised until the
+		-- swap finishes, so a short fixed guard is enough. Ping is identical on both packets.
+		if lastProjectileTime > 0 and (workspace:GetServerTimeNow() - lastProjectileTime) < 0.075 then
+			store.kaBlock = 'proj-cooldown'
+			return false
+		end
+
+		local v = forcedTarget or resolveTarget()
+		if not v then store.kaBlock = 'no-target' return false end
+
+		local sword, meta = attackData and attackData[1], attackData and attackData[2]
+		if not sword or not meta then
+			sword, meta = getAttackData()
+			if not sword then store.kaBlock = 'no-sword' return false end
+			if not meta then store.kaBlock = 'no-meta' return false end
+		end
+
+		local weaponInst = sword.tool
+
+		local char = lplr.Character
+		if not char then store.kaBlock = 'no-char' return false end
+		local tchar = v.Character
+		if not tchar or not tchar.Parent then store.kaBlock = 'no-tchar' return false end
+		local selfRoot = entitylib.character and entitylib.character.RootPart
+		local selfPos = selfRoot and selfRoot.Position
+		local targetPos = v.RootPart and v.RootPart.Position
+		if not selfPos or not targetPos then store.kaBlock = 'no-pos' return false end
+		local dist = (targetPos - selfPos).Magnitude
+		targetPos = compensateTarget(tchar, targetPos)
+		if PingComp and PingComp.Enabled then
+			dist = predictedDist(tchar)
+		end
+		if dist > (rangeLimit or AttackRange.Value) + 0 then store.kaBlock = 'out-of-range' return false end
+
+		if AirHit and AirHit.Enabled and AirHitsChance and AirHitsChance.Value < 100 then
+			local hum = tchar:FindFirstChildOfClass('Humanoid')
+			if hum then
+				local inAir = hum.FloorMaterial == Enum.Material.Air
+				if not inAir then
+					local st = hum:GetState()
+					inAir = st == Enum.HumanoidStateType.Jumping or st == Enum.HumanoidStateType.Freefall
+				end
+				if not inAir then
+					local root = v.RootPart
+					local vy = root and root.AssemblyLinearVelocity.Y or 0
+					inAir = math.abs(vy) > 3
+				end
+				if inAir then
+					if math.random(1, 100) > AirHitsChance.Value then store.kaBlock = 'airhit-roll' return false end
+				end
+			end
+		end
+
+		if sword.tool.Name:find('summoner_claw') then
+			pcall(function() KaidaController:request(tchar) end)
+			store.kaBlock = 'summoner-claw'
+			return false
+		end
+
+		if not FireAttackRemote(weaponInst, tchar, selfPos, targetPos) then
+			store.kaBlock = 'fire-fail'
+			markAttackResult(false)
+			return false
+		end
+		local srvNow = workspace:GetServerTimeNow()
+
+		-- Cosmetic swing runs slower than the hits on purpose; sends are untouched.
+		local swingInterval = store.auraSwingInterval or AURA_SWING_INTERVAL
+		if not store.noAuraSwing and not handIsNonMelee() and tick() - lastSwingAnim >= swingInterval and tick() >= auraSwingUntil then
+			playAuraSwing(meta, sword)
+			lastSwingAnim = tick()
+			lastAnimTime = lastSwingAnim
+		end
+
+		lastAttackTime = tick()
+		store.attackReach = (dist * 100) // 1 / 100
+		store.attackReachUpdate = tick() + 1
+
+		-- Mark attack as successful for dynamic delay system
+		markAttackResult(true)
+		store.kaFiredTarget = v
+
+		store.kaSent = (store.kaSent or 0) + 1
+		store._kaLastSendAt = tick()
+		store.kaTrackChar = tchar
+		local trackHum = tchar:FindFirstChildOfClass('Humanoid')
+		store.kaTrackHP = trackHum and trackHum.Health or nil
+		store.kaSentWindow = store.kaSentWindow or {n = 0, t = srvNow}
+		if srvNow - store.kaSentWindow.t >= 5 then
+			store.kaSentWindow = {n = 0, t = srvNow}
+		end
+		store.kaSentWindow.n = store.kaSentWindow.n + 1
+
+		if kaLastSrv > 0 then
+			kaLastSrv = kaLastSrv + kaPeriod
+			-- Let the schedule catch up after jitter, but resync before it can
+			-- burst-fire several periods' worth of hits in consecutive frames.
+			if srvNow - kaLastSrv > math.max(kaPeriod * 1.5, 0.08) then kaLastSrv = srvNow end
+		else
+			kaLastSrv = srvNow
+		end
+
+		if bedwars.SwordController then
+			bedwars.SwordController.lastAttack = srvNow
+		end
+		return true
+	end
+
+	local function updateAuraVisuals(list)
+		for i, v in Boxes do
+			if BoxData[v] == nil and list[i] then
+				v.Size = Vector3.zero
+				local tween = tweenService:Create(v, TweenInfo.new(BoxAttackSpeed.Value, Enum.EasingStyle[BoxAttackTween.Value]), {
+					Size = Vector3.new(4, 6, 4)
+				})
+				tween:Play()
+			elseif BoxData[v] and not list[i] then
+				local tween = tweenService:Create(v, TweenInfo.new(BoxAttackSpeedEnd.Value, Enum.EasingStyle[BoxAttackTween.Value]), {
+					Size = Vector3.zero
+				})
+				tween:Play()
+			end
+			BoxData[v] = list[i] or nil
+
+			if list[i] then
+				v.Adornee = list[i].Entity.RootPart
+				v.Color3 = Color3.fromHSV(list[i].Check.Hue, list[i].Check.Sat, list[i].Check.Value)
+				v.Transparency = 1 - list[i].Check.Opacity
+			else
+				v.Adornee = nil
+			end
+		end
+
+		for i, v in Particles do
+			if list[i] and list[i].Entity.RootPart then
+				v.Position = list[i].Entity.RootPart.Position
+				if not ParticleShown[v] then
+					v.Parent = gameCamera
+					ParticleShown[v] = true
+				end
+			elseif ParticleShown[v] ~= false then
+				v.Position = ParkedPosition
+				v.Parent = nil
+				ParticleShown[v] = false
+			end
+		end
+	end
+
+	local function startKillauraFireLoop()
+		if killauraFireLoop then return end
+
+		kaPeriod = HIT_PERIOD
+		animPeriod = NORMAL_SWORD_SWING_SPEED
+		kaLastSrv = workspace:GetServerTimeNow() - kaPeriod
+
+		-- Diagnostic only: throttle repeated attemptFire errors without changing attack logic.
+		local lastAttemptFireError = 0
+		local dbgLastBlock, dbgLastFlush = nil, tick()
+		pcall(function() writefile(kaDbgPath, '') end)
+		kaDbg('fire loop started')
+
+		killauraFireLoop = task.spawn(function()
+			while Killaura and Killaura.Enabled do
+				local dt = runService.Heartbeat:Wait()
+				if type(dt) ~= 'number' then dt = 1 / 60 end
+
+				if store.kaBlock ~= dbgLastBlock then
+					dbgLastBlock = store.kaBlock
+					kaDbg('block=' .. tostring(store.kaBlock))
+				end
+				if tick() - dbgLastFlush >= 3 then
+					dbgLastFlush = tick()
+					local tname = 'none'
+					if store.KillauraTarget then
+						local ok, nm = pcall(function() return store.KillauraTarget.Player.Name end)
+						tname = ok and tostring(nm) or 'entity'
+					end
+					kaDbg(string.format('hb sent=%s target=%s hand=%s sword=%s net=%s attacking=%s',
+						tostring(store.kaSent), tname,
+						tostring(store.hand and store.hand.toolType),
+						tostring(store.tools and store.tools.sword and store.tools.sword.itemType),
+						tostring(store.kaAttackNet ~= nil), tostring(Attacking)))
+					kaDbgFlush()
+				end
+
+				-- Aim half a frame early so a frame boundary cannot cost a whole send. Uses the real
+				-- frame delta so high-refresh clients do not send further ahead than they need to.
+				local srvNow = workspace:GetServerTimeNow()
+				-- ServerTimeNow can step backwards on clock resyncs; without this the
+				-- schedule sits in the future and hits stall until real time catches up.
+				if kaLastSrv > srvNow + 0.25 then kaLastSrv = srvNow end
+				local target = kaPeriod - math.min(dt * 0.5, kaPeriod * 0.06) + getJitterMargin()
+				if srvNow - kaLastSrv >= target then
+					-- Low FPS can leave several hit slots due in one frame. Pace each
+					-- extra send to its scheduled slot instead of bursting, so the
+					-- server still sees properly spaced hits.
+					local t0, s0 = os.clock(), srvNow
+					local fires = 0
+					repeat
+						local ok, res = pcall(attemptFire, nil, nil, dt)
+						if not ok then
+							kaDbg('attemptFire error: ' .. tostring(res))
+							if (tick() - lastAttemptFireError) >= 2 then
+								lastAttemptFireError = tick()
+								warn('[Killaura] attemptFire error: ' .. tostring(res))
+							end
+						end
+						if res ~= true then break end
+						fires = fires + 1
+						if fires == 1 then
+							for _, t in attacked do
+								if t.Hittable and t.Entity ~= store.kaFiredTarget and aliveTarget(t.Entity) and withinAngle(t.Entity) then
+									pcall(attemptFire, t.Entity, nil, dt)
+								end
+							end
+						end
+						if fires >= 4 then break end
+						local waitFor = (kaLastSrv + target) - (s0 + (os.clock() - t0))
+						if waitFor > 0.3 then break end
+						if waitFor > 0 then
+							-- Yield instead of spinning: a non-yielding loop freezes the whole client.
+							task.wait(waitFor)
+						end
+						if workspace:GetServerTimeNow() - kaLastSrv < target then break end
+					until false
+				end
+
+				-- Bookkeeping after the clock check so it can never delay a ready hit.
+				local updateOk, updateErr = pcall(function()
+					local sword, meta = getAttackData()
+					if sword and meta then
+						kaPeriod = SwordTiming.resolvePeriod(meta) * kaPingScale()
+					else
+						kaPeriod = HIT_PERIOD * kaPingScale()
+					end
+					animPeriod = NORMAL_SWORD_SWING_SPEED
+					updatePreciseClock()
+					local tc = store.kaTrackChar
+					if tc and tc.Parent then
+						local hum = tc:FindFirstChildOfClass('Humanoid')
+						local hp = hum and hum.Health
+						if hp and store.kaTrackHP and hp < store.kaTrackHP - 0.5 then
+							store.kaHits = (store.kaHits or 0) + 1
+						end
+						if hp then store.kaTrackHP = hp end
+					else
+						store.kaTrackChar = nil
+						store.kaTrackHP = nil
+					end
+				end)
+				if not updateOk and (tick() - lastAttemptFireError) >= 2 then
+					lastAttemptFireError = tick()
+					warn('[Killaura] timing update error: ' .. tostring(updateErr))
+				end
+				-- throttled status report: either why it's blocked, or send/confirm counts
+				local nowT = tick()
+				if nowT - (store._kaDiagT or 0) >= 5 then
+					store._kaDiagT = nowT
+					if nowT - (store._kaLastSendAt or 0) > 5 then
+						warn(('[Killaura] blocked: %s data=%s period=%.3f range=%s targets(P=%s,N=%s)'):format(
+							tostring(store.kaBlock), tostring(store.kaDataBlock), kaPeriod, tostring(AttackRange and AttackRange.Value),
+							tostring(Targets and Targets.Players and Targets.Players.Enabled),
+							tostring(Targets and Targets.NPCs and Targets.NPCs.Enabled)))
+					else
+						warn(('[Killaura] sending: %d sent, %d hit-confirmed'):format(store.kaSent or 0, store.kaHits or 0))
+					end
+				end
+			end
+			kaDbg('fire loop exited')
+			kaDbgFlush()
+		end)
+	end
+
+	local function stopKillauraFireLoop()
+		if killauraFireLoop then
+			pcall(task.cancel, killauraFireLoop)
+			killauraFireLoop = nil
+			kaDbg('fire loop stopped')
+			kaDbgFlush()
+		end
+		_graceTarget = nil
+		_graceUntil = 0
+		kaLastSrv = 0
+		animPeriod = NORMAL_SWORD_SWING_SPEED
+	end
+
+	local function getKillauraWrist()
+		local camera = gameCamera or workspace.CurrentCamera
+		local viewmodel = camera and camera:FindFirstChild('Viewmodel')
+		local rightHand = viewmodel and viewmodel:FindFirstChild('RightHand')
+		return rightHand and rightHand:FindFirstChild('RightWrist')
+	end
+
+	Killaura = vape.Categories.Blatant:CreateModule({
+		Name = 'Killaura',
+		Function = function(callback)
+			if callback then
+				lastAttackTime = 0
+				lastTargetTime = 0
+				lastAnimTime = 0
+				lastSwingAnim = 0
+				store.kaHits = 0
+				store.kaSent = 0
+				store.kaBlock = nil
+				store.kaDataBlock = nil
+				resetSwordCooldown()
+				preciseRemainder = 0
+				preciseTimestamp = tick()
+
+				if inputService.TouchEnabled and not preserveSwordIcon then
+					pcall(function()
+						lplr.PlayerGui.MobileUI['2'].Visible = Limit and Limit.Enabled
+					end)
+				end
+
+				if FastHits and FastHits.Enabled then
+					startAutoShootLoop()
+				end
+
+				if UseKits and UseKits.Enabled then
+					startUseKitsLoop()
+				end
+
+				startKillauraFireLoop()
+
+				if Animation and Animation.Enabled and not (identifyexecutor and table.find({'Argon', 'Delta'}, ({identifyexecutor()})[1])) then
+					task.spawn(function()
+						local started = false
+						repeat
+							local wrist = getKillauraWrist()
+							local mode = AnimationMode and AnimationMode.Value
+							local sequence = mode and anims[mode]
+							if not wrist or type(sequence) ~= 'table' or #sequence == 0 then
+								if AnimTween then pcall(AnimTween.Destroy, AnimTween) AnimTween = nil end
+								if wrist and armC0 then wrist.C0 = armC0 end
+								started = false
+								task.wait(0.1)
+								continue
+							end
+							if Attacking and not (LegitAura and LegitAura.Enabled) then
+								if not armC0 then armC0 = wrist.C0 end
+								local first = not started
+								started = true
+								if mode == 'Random' then
+									anims.Random = {{CFrame = CFrame.Angles(math.rad(math.random(1, 360)), math.rad(math.random(1, 360)), math.rad(math.random(1, 360))), Time = 0.12}}
+									sequence = anims.Random
+								end
+								for _, v in sequence do
+									if AnimTween then pcall(AnimTween.Destroy, AnimTween) AnimTween = nil end
+									local speed = math.max(tonumber(AnimationSpeed and AnimationSpeed.Value) or 1, 0.1)
+									AnimTween = tweenService:Create(wrist, TweenInfo.new(first and (AnimationTween and AnimationTween.Enabled and 0.001 or 0.1) or (v.Time / speed), Enum.EasingStyle.Linear), {
+										C0 = armC0 * v.CFrame
+									})
+									local activeTween = AnimTween
+									activeTween:Play()
+									local waitOk = pcall(function()
+										activeTween.Completed:Wait()
+									end)
+									if not waitOk or AnimTween ~= activeTween or not wrist.Parent then
+										break
+									end
+									first = false
+									if (not Killaura.Enabled) or (not Attacking) then break end
+								end
+							elseif started then
+								started = false
+								if AnimTween then pcall(AnimTween.Destroy, AnimTween) AnimTween = nil end
+								if armC0 then
+									AnimTween = tweenService:Create(wrist, TweenInfo.new(AnimationTween and AnimationTween.Enabled and 0.001 or 0.3, Enum.EasingStyle.Exponential), {
+										C0 = armC0
+									})
+									AnimTween:Play()
+								end
+							end
+							if not started then task.wait(1 / 3.5) end
+						until (not Killaura.Enabled) or (not Animation.Enabled)
+						local wrist = getKillauraWrist()
+						if AnimTween then pcall(AnimTween.Destroy, AnimTween) AnimTween = nil end
+						if wrist and armC0 then wrist.C0 = armC0 end
+					end)
+				end
+
+				local _gatherCache = nil
+				local _gatherCacheTime = 0
+				local function gatherTargets()
+					if _gatherCache and (tick() - _gatherCacheTime) < 0.1 then
+						return _gatherCache[1], _gatherCache[2]
+					end
+
+					local walls = Targets.Walls.Enabled or nil
+					local players = Targets.Players.Enabled
+					local npcs = Targets.NPCs.Enabled
+					local sort = sortmethods[Sort.Value]
+
+					local function buildList(range)
+						return entitylib.AllPosition({Range = range, Wallcheck = walls, Part = 'RootPart', Players = players, NPCs = npcs, Limit = (MaxTargets and MaxTargets.Value) or 5, Sort = sort})
+					end
+
+					local attackPlrs = buildList(AttackRange.Value)
+					local swingPlrs = AttackRange.Value == SwingRange.Value and attackPlrs or buildList(SwingRange.Value)
+					_gatherCache = {swingPlrs, attackPlrs}
+					_gatherCacheTime = tick()
+					return swingPlrs, attackPlrs
+				end
+
+				local _cachedSwordType = nil
+				local _cachedIsClaw = false
+
+				repeat
+					-- Update 240Hz precise clock for consistent timing
+					updatePreciseClock()
+
+					if AttackCheck and AttackCheck.Enabled then
+						local triggered = false
+						local stunTime = lplr.Character and lplr.Character:GetAttribute('StunnedUntilTime')
+						if stunTime and stunTime > workspace:GetServerTimeNow() then triggered = true end
+						if not triggered and kitChecks then
+							for _, check in pairs(kitChecks) do
+								local ok, res = pcall(check)
+								if ok and res then triggered = true break end
+							end
+						end
+						if triggered then
+							Attacking = false
+							getgenv().Attacking = false
+							store.KillauraTarget = nil
+							_graceUntil = 0
+							attacked = {}
+							updateAuraVisuals(attacked)
+							task.wait(0.3)
+							continue
+						end
+					end
+
+					local sword = getAttackData()
+					if not sword then
+						if Attacking then
+							Attacking = false
+							getgenv().Attacking = false
+							store.KillauraTarget = nil
+						end
+						attacked = {}
+						updateAuraVisuals(attacked)
+						task.wait(0.05)
+						continue
+					end
+
+					if vapeTargetInfo and vapeTargetInfo.Targets then
+						vapeTargetInfo.Targets.Killaura = nil
+					end
+
+					if sword then
+						local swordName = sword.tool.Name
+						if swordName ~= _cachedSwordType and not fhBusy then
+							_cachedSwordType = swordName
+							_cachedIsClaw = swordName:find('summoner_claw') ~= nil
+							resetSwordCooldown()
+						end
+						local isClaw = _cachedIsClaw
+
+						local selfRoot = entitylib.character and entitylib.character.RootPart
+						if not selfRoot or not selfRoot.Parent then
+							Attacking = false
+							getgenv().Attacking = false
+							store.KillauraTarget = nil
+							_graceTarget = nil
+							_graceUntil = 0
+							attacked = {}
+							updateAuraVisuals(attacked)
+							task.wait(0.1)
+							continue
+						end
+						local selfpos = selfRoot.Position
+						local flatLV = selfRoot.CFrame.LookVector * Vector3.new(1, 0, 1)
+						local localfacing = flatLV.Magnitude > 0.001 and flatLV.Unit or selfRoot.CFrame.RightVector
+						local minDot = math.cos(math.rad(AngleSlider.Value) * 0.5)
+						local swingPlrs, attackPlrs = gatherTargets()
+
+						local function passesAngle(v)
+							if AngleSlider.Value >= 360 then return true end
+							local flat = (v.RootPart.Position - selfpos) * Vector3.new(1, 0, 1)
+							if flat.Magnitude <= 1.0 then return true end
+							return localfacing:Dot(flat.Unit) >= minDot
+						end
+
+						local newAttacked = {}
+						local swingOnly = {}
+						local hasValidSwingTargets = false
+						local hasValidAttackTargets = false
+						local chosen = nil
+						local maxTargets = (MaxTargets and MaxTargets.Value) or 1
+
+						for _, v in swingPlrs do
+							if passesAngle(v) then
+								hasValidSwingTargets = true
+								local inAttackRange = (v.RootPart.Position - selfpos).Magnitude <= AttackRange.Value
+								targetinfo.Targets[v] = tick() + 1
+								if inAttackRange then
+									hasValidAttackTargets = true
+									chosen = chosen or v
+									table.insert(newAttacked, {Entity = v, Hittable = true, Check = BoxAttackColor})
+								else
+									table.insert(swingOnly, {Entity = v, Hittable = false, Check = BoxSwingColor})
+								end
+							end
+						end
+
+						for _, entry in swingOnly do
+							if #newAttacked >= maxTargets then break end
+							table.insert(newAttacked, entry)
+						end
+
+						attacked = newAttacked
+
+						if AttackRange.Value > SwingRange.Value then
+							for _, v in attackPlrs do
+								if passesAngle(v) then
+									hasValidAttackTargets = true
+									chosen = chosen or v
+								end
+							end
+						end
+
+						if hasValidSwingTargets or hasValidAttackTargets then
+							lastTargetTime = tick()
+						end
+
+						if not hasValidSwingTargets and not hasValidAttackTargets and Attacking then
+							Attacking = false
+							getgenv().Attacking = false
+							store.KillauraTarget = nil
+						end
+
+						local liveProj = isProjectileTool(liveHandTool())
+						local shouldSwing = hasValidSwingTargets or hasValidAttackTargets
+						local isLegitAura = LegitAura and LegitAura.Enabled
+
+						if shouldSwing or isLegitAura then
+							if not liveProj and not fhBusy and not regentBusy and store.hand and store.hand.toolType ~= 'block' and store.hand.tool ~= sword.tool and (tick() - (store._kaSwitch or 0)) > 0.25 then
+								store._kaSwitch = tick()
+								switchItem(sword.tool, 0)
+							end
+
+							if chosen then
+								if not Attacking then
+									Attacking = true
+									getgenv().Attacking = true
+								end
+								store.KillauraTarget = chosen
+								targetinfo.Targets[chosen] = tick() + 1
+
+								if vapeTargetInfo and vapeTargetInfo.Targets then
+									vapeTargetInfo.Targets.Killaura = {
+										Humanoid = {Health = chosen.Health, MaxHealth = chosen.MaxHealth},
+										Player = chosen.Player
+									}
+								end
+							end
+
+							if not isClaw and not liveProj and (tick() - lastAnimTime) >= animPeriod then
+								local allowSwingAnim = not (LegitAura and LegitAura.Enabled)
+								if allowSwingAnim then
+									-- Fixed animation period to prevent stuttering/doubling
+									local swingSpeed = (SwingTime and SwingTime.Enabled)
+										and math.max(SwingTimeSlider.Value, 0.11)
+										or animPeriod
+									lastAnimTime = tick()
+									AnimDelay = tick() + swingSpeed
+									if isOnTinker() then
+										playTinkerSwing()
+									end
+									if vape.ThreadFix and setthreadidentity then
+										pcall(setthreadidentity, 8)
+									end
+								end
+							end
+						end
+					end
+
+					updateAuraVisuals(attacked)
+					if Face and Face.Enabled and attacked[1] and attacked[1].Entity.RootPart then
+						local faceRoot = entitylib.character and entitylib.character.RootPart
+						if faceRoot then
+							local vec = attacked[1].Entity.RootPart.Position * Vector3.new(1, 0, 1)
+							faceRoot.CFrame = CFrame.lookAt(faceRoot.Position, Vector3.new(vec.X, faceRoot.Position.Y + 0.001, vec.Z))
+						end
+					end
+
+					task.wait(0.02)
+				until not Killaura.Enabled
+			else
+				stopAutoShootLoop()
+				stopKillauraFireLoop()
+				stopUseKitsLoop()
+				store.KillauraTarget = nil
+				store.kaFiredTarget = nil
+				attacked = {}
+				table.clear(BoxData)
+				for _, box in Boxes do box.Adornee = nil box.Size = Vector3.zero end
+				for _, part in Particles do part.Parent = nil end
+				if inputService.TouchEnabled then
+					pcall(function() lplr.PlayerGui.MobileUI['2'].Visible = true end)
+				end
+				Attacking = false
+				getgenv().Attacking = false
+				if vapeTargetInfo and vapeTargetInfo.Targets then
+					vapeTargetInfo.Targets.Killaura = nil
+				end
+				if AnimTween then pcall(AnimTween.Destroy, AnimTween) AnimTween = nil end
+				local wrist = getKillauraWrist()
+				if wrist and armC0 then
+					pcall(function()
+						local restoreTween = tweenService:Create(wrist, TweenInfo.new(AnimationTween and AnimationTween.Enabled and 0.001 or 0.3, Enum.EasingStyle.Exponential), {
+							C0 = armC0
+						})
+						restoreTween:Play()
+					end)
+				end
+				armC0 = nil
+			end
+		end,
+	})
+
+	pcall(function()
+		local PSI = Killaura:CreateToggle({
+			Name = 'Preserve Sword Icon',
+			Function = function(callback)
+				preserveSwordIcon = callback
+			end,
+			Default = true
+		})
+		PSI.Object.Visible = inputService.TouchEnabled
+	end)
+
+	Targets = Killaura:CreateTargets({
+		Players = true,
+		NPCs = true
+	})
+
+	SwingRange = Killaura:CreateSlider({
+		Name = 'Swing range',
+		Min = 1,
+		Max = 40,
+		Default = 22,
+		Suffix = function(val) return val == 1 and 'stud' or 'studs' end
+	})
+	AttackRange = Killaura:CreateSlider({
+		Name = 'Attack range',
+			Min = 1,
+			Max = 22,
+			Default = 22,
+			Suffix = function(val) return val == 1 and 'stud' or 'studs' end
+	})
+	AngleSlider = Killaura:CreateSlider({
+		Name = 'Max angle',
+		Min = 1,
+		Max = 360,
+		Default = 360
+	})
+	Sort = Killaura:CreateDropdown({
+		Name = 'Target Mode',
+		List = {'Cursor', 'Angle'}
+	})
+	SwingTime = Killaura:CreateToggle({
+		Name = 'Custom Swing Time',
+		Function = function(callback)
+			if SwingTimeSlider then
+				SwingTimeSlider.Object.Visible = callback
+			end
+		end,
+		Tooltip = 'change ur swing time'
+	})
+	SwingTimeSlider = Killaura:CreateSlider({
+		Name = 'Custom Swing Speed',
+		Min = 0,
+		Max = 1,
+		Default = 0,
+		Decimal = 100,
+		Visible = false
+	})
+	Animation = Killaura:CreateToggle({
+		Name = 'Custom Animation',
+		Function = function(callback)
+			if AnimationMode then AnimationMode.Object.Visible = callback end
+			if AnimationTween then AnimationTween.Object.Visible = callback end
+			if AnimationSpeed then AnimationSpeed.Object.Visible = callback end
+			if Killaura.Enabled then
+				Killaura:Toggle()
+				Killaura:Toggle()
+			end
+		end
+	})
+	local animnames = {}
+	for i in anims do table.insert(animnames, i) end
+	AnimationMode = Killaura:CreateDropdown({
+		Name = 'Animation Mode',
+		List = animnames,
+		Darker = true,
+		Visible = false
+	})
+	AnimationSpeed = Killaura:CreateSlider({
+		Name = 'Animation Speed',
+		Min = 0.1,
+		Max = 2,
+		Default = 1,
+			Decimal = 10,
+		Darker = true,
+		Visible = false
+	})
+	AnimationTween = Killaura:CreateToggle({Name = 'No Tween', Darker = true, Visible = false})
+
+	Limit = Killaura:CreateToggle({
+		Name = 'Limit to items',
+		Function = function(callback)
+			if inputService.TouchEnabled and Killaura.Enabled then
+				pcall(function() lplr.PlayerGui.MobileUI['2'].Visible = callback end)
+			end
+		end,
+		Tooltip = 'checks if you got sword held out'
+	})
+	LegitAura = Killaura:CreateToggle({
+		Name = 'Swing only',
+		Tooltip = 'only swings when yu swing manually'
+	})
+	AirHit = Killaura:CreateToggle({
+		Name = 'Air Hits',
+		Default = true,
+		Tooltip = 'hit people in the air',
+		Function = function(callback)
+			if AirHitsChance then
+				AirHitsChance.Object.Visible = callback
+			end
+		end
+	})
+	AirHitsChance = Killaura:CreateSlider({
+		Name = 'Air Hits Chance',
+		Min = 0,
+		Max = 100,
+		Default = 100,
+		Suffix = '%',
+		Decimal = 5,
+		Darker = true,
+		Visible = false
+	})
+
+	local _watchersActive = true
+	Killaura:Clean(function()
+		_watchersActive = false
+	end)
+
+	task.spawn(function()
+		local wasAvailable = false
+		local availSince = 0
+		while _watchersActive and vape.Loaded do
+			task.wait(0.05)
+			if bedwars.AbilityController then
+				local ok, nowAvailable = pcall(bedwars.AbilityController.canUseAbility, bedwars.AbilityController, 'rebellion_shield')
+				if ok then
+					nowAvailable = nowAvailable == true
+					if nowAvailable and not wasAvailable then
+						availSince = tick()
+					end
+					if wasAvailable and not nowAvailable and availSince > 0 and (tick() - availSince) > 1 then
+						store.silasAbilityTime = tick()
+					end
+					wasAvailable = nowAvailable
+				end
+			end
+		end
+	end)
+
+	task.spawn(function()
+		local wasStomp, wasKick = false, false
+		local stompSince, kickSince = 0, 0
+		while _watchersActive and vape.Loaded do
+			task.wait(0.05)
+			if bedwars.AbilityController then
+				local ok1, nowStomp = pcall(bedwars.AbilityController.canUseAbility, bedwars.AbilityController, 'BLOCK_STOMP')
+				local ok2, nowKick = pcall(bedwars.AbilityController.canUseAbility, bedwars.AbilityController, 'BLOCK_KICK')
+				if ok1 then
+					nowStomp = nowStomp == true
+					if nowStomp and not wasStomp then stompSince = tick() end
+					if wasStomp and not nowStomp and stompSince > 0 and (tick() - stompSince) > 1 then
+						store.terraStompTime = tick()
+					end
+					wasStomp = nowStomp
+				end
+				if ok2 then
+					nowKick = nowKick == true
+					if nowKick and not wasKick then kickSince = tick() end
+					if wasKick and not nowKick and kickSince > 0 and (tick() - kickSince) > 1 then
+						store.terraKickTime = tick()
+					end
+					wasKick = nowKick
+				end
+			end
+		end
+	end)
+
+	kitChecks = {
+		['Sigrid'] = function() return entitylib.isAlive and lplr.Character and lplr.Character:FindFirstChild('elk') ~= nil end,
+	}
+
+	AttackCheck = Killaura:CreateToggle({
+		Name = 'Attack Check',
+		Tooltip = 'checks if attacking ina legit way',
+		Default = false
+	})
+
+	HitregMode = Killaura:CreateDropdown({
+		Name = 'Hitreg Mode',
+		List = {'Stealth Mode', 'Advanced Mode', 'Dynamic'},
+		Default = 'Stealth Mode',
+		Function = function(val)
+			if DynamicDelaySlider and DynamicDelaySlider.Object then
+				DynamicDelaySlider.Object.Visible = (val == 'Dynamic')
+			end
+		end
+	})
+
+	DynamicDelaySlider = Killaura:CreateSlider({
+		Name = 'Dynamic Delay',
+			Min = 1,
+			Max = 100,
+			Default = 100,
+			Suffix = '%',
+		Darker = true,
+		Visible = false,
+		Tooltip = 'Controls hit spacing dynamically (1-100%) when Dynamic Hitreg Mode is selected'
+	})
+
+	do
+		local hitregMigrate = {Consistent = 'Stealth Mode', High = 'Advanced Mode', Legit = 'Dynamic', ['High Hitreg Mode'] = 'Stealth Mode', ['Consistent Mode'] = 'Advanced Mode', ['Consistent Stealth Mode'] = 'Advanced Mode', ['Legit Hitreg Mode'] = 'Dynamic', ['Legit Only'] = 'Dynamic'}
+		local hitregLoad = HitregMode.Load
+		function HitregMode:Load(tab)
+			if type(tab) == 'table' and hitregMigrate[tab.Value] then
+				tab = {Value = hitregMigrate[tab.Value]}
+			end
+			return hitregLoad(self, tab)
+		end
+	end
+
+	PingComp = Killaura:CreateToggle({
+		Name = 'Ping Compensation',
+		Default = true,
+		Tooltip = 'Leads the target position by your ping so hits on moving and airborne players register on high ping, and pads hit spacing when your ping is unstable'
+	})
+
+	UseKits = Killaura:CreateToggle({
+		Name = 'Use Kits',
+		Default = true,
+		Tooltip = 'Automatically detects kit and uses abilities in combat',
+		Function = function(callback)
+			if callback then
+				if Killaura.Enabled then
+					startUseKitsLoop()
+				end
+			else
+				stopUseKitsLoop()
+			end
+		end
+	})
+
+	FastHits = Killaura:CreateToggle({
+		Name = 'Fast Hits',
+		Default = false,
+		Tooltip = 'Use projectiles mid pvp (works with Killaura and GrandKillaura)',
+		Function = function(call)
+			if FireRate then FireRate.Object.Visible = call end
+			if LegitSwitch then LegitSwitch.Object.Visible = call end
+			if Arrows then Arrows.Object.Visible = call end
+			if Gloops then Gloops.Object.Visible = call end
+			if GloopCooldown then GloopCooldown.Object.Visible = call and (Gloops and Gloops.Enabled) end
+			if Fireballs then Fireballs.Object.Visible = call end
+			if FireballCooldown then FireballCooldown.Object.Visible = call and (Fireballs and Fireballs.Enabled) end
+			if call then
+				if (Killaura and Killaura.Enabled) or (vape.Modules and vape.Modules['GrandKillaura'] and vape.Modules['GrandKillaura'].Enabled) then
+					startAutoShootLoop()
+				end
+			else
+				stopAutoShootLoop()
+			end
+		end
+})
+	FireRate = Killaura:CreateSlider({
+		Name = 'Fire rate',
+		Suffix = 'seconds',
+		Min = 0,
+		Max = 2,
+		Decimal = 100,
+		Darker = true,
+		Visible = false,
+		Default = 0.05,
+		Tooltip = 'Cooldown between FastHits shots'
+	})
+	LegitSwitch = Killaura:CreateToggle({
+		Name = 'Legit Switch',
+		Default = false,
+		Darker = true,
+		Visible = false,
+		Tooltip = 'switches to projectiles to lok legit'
+	})
+	Arrows = Killaura:CreateToggle({
+		Name = 'Arrows',
+		Default = true,
+		Darker = true,
+			Visible = false,
+		Tooltip = 'use projectile items that uses arrows'
+	})
+	Gloops = Killaura:CreateToggle({
+		Name = 'Gloops',
+		Default = false,
+		Darker = true,
+			Visible = false,
+		Tooltip = 'auto gloops real players in combat',
+		Function = function(callback)
+			if GloopCooldown then
+				GloopCooldown.Object.Visible = callback
+			end
+		end
+	})
+	GloopCooldown = Killaura:CreateSlider({
+		Name = 'Gloop Cooldown',
+		Min = 1,
+		Max = 15,
+		Default = 10,
+		Suffix = 's',
+		Darker = true,
+		Visible = false
+	})
+	Fireballs = Killaura:CreateToggle({
+		Name = 'Fireballs',
+		Default = false,
+		Darker = true,
+		Visible = false,
+		Tooltip = 'auto throws fireballs at targets in combat',
+		Function = function(callback)
+			if FireballCooldown then
+				FireballCooldown.Object.Visible = callback
+			end
+		end
+	})
+	FireballCooldown = Killaura:CreateSlider({
+		Name = 'Fireball Cooldown',
+		Min = 1,
+			Max = 20,
+		Default = 8,
+		Suffix = 's',
+		Darker = true,
+		Visible = false
+	})
+
+	MaxTargets = Killaura:CreateSlider({
+		Name = 'Max targets',
+		Min = 1,
+		Max = 5,
+		Default = 5,
+		Tooltip = 'max amount of targets to hit at once'
+	})
+
+	Killaura:CreateToggle({
+		Name = 'Show target',
+		Function = function(callback)
+			if vape.ThreadFix and setthreadidentity then pcall(setthreadidentity, 8) end
+			BoxSwingColor.Object.Visible = callback
+			BoxAttackColor.Object.Visible = callback
+			BoxAttackTween.Object.Visible = callback
+			BoxAttackSpeed.Object.Visible = callback
+			BoxAttackSpeedEnd.Object.Visible = callback
+			if callback then
+				for i = 1, 10 do
+					local box = Instance.new('BoxHandleAdornment')
+					box.Adornee = nil
+					box.AlwaysOnTop = true
+					box.Size = Vector3.zero
+					box.CFrame = CFrame.new(0, -0.5, 0)
+					box.ZIndex = 0
+					box.Parent = vape.gui
+					Boxes[i] = box
+				end
+			else
+				for _, v in Boxes do
+					v:Destroy()
+				end
+				table.clear(Boxes)
+				table.clear(BoxData)
+			end
+		end,
+		Tooltip = 'shows a box around each aura target (target color = in swing range, attack color = in hit range)'
+	})
+	local easingStyles = {'Bounce'}
+	for _, v in Enum.EasingStyle:GetEnumItems() do
+		if not table.find(easingStyles, v.Name) then
+			table.insert(easingStyles, v.Name)
+		end
+	end
+	BoxAttackTween = Killaura:CreateDropdown({
+		Name = 'Box Animation',
+		List = easingStyles,
+		Darker = true,
+		Visible = false
+	})
+	BoxAttackSpeed = Killaura:CreateSlider({
+		Name = 'Start Animation Speed',
+		Min = 0,
+		Max = 10,
+		Default = 0.9,
+		Decimal = 30,
+		Darker = true,
+		Visible = false
+	})
+	BoxAttackSpeedEnd = Killaura:CreateSlider({
+		Name = 'End Animation Speed',
+		Min = 0,
+		Max = 10,
+		Default = 1.4,
+		Decimal = 30,
+		Darker = true,
+		Visible = false
+	})
+	BoxSwingColor = Killaura:CreateColorSlider({
+		Name = 'Target Color',
+		Darker = true,
+		DefaultHue = 0.6,
+		DefaultOpacity = 0.5,
+		Visible = false
+	})
+	BoxAttackColor = Killaura:CreateColorSlider({
+		Name = 'Attack Color',
+		Darker = true,
+		DefaultOpacity = 0.5,
+		Visible = false
+	})
+	Killaura:CreateToggle({
+		Name = 'Target particles',
+		Function = function(callback)
+			if vape.ThreadFix and setthreadidentity then pcall(setthreadidentity, 8) end
+			ParticleTexture.Object.Visible = callback
+			ParticleColor1.Object.Visible = callback
+			ParticleColor2.Object.Visible = callback
+			ParticleSize.Object.Visible = callback
+			if callback then
+				for i = 1, 10 do
+					local part = Instance.new('Part')
+					part.Size = Vector3.new(2, 4, 2)
+					part.Anchored = true
+					part.CanCollide = false
+					part.Transparency = 1
+					part.CanQuery = false
+					part.Position = ParkedPosition
+					part.Parent = Killaura.Enabled and gameCamera or nil
+					local emitter = Instance.new('ParticleEmitter')
+					emitter.Brightness = 1.5
+					emitter.Size = NumberSequence.new(ParticleSize.Value)
+					emitter.Shape = Enum.ParticleEmitterShape.Sphere
+					emitter.Texture = ParticleTexture.Value
+					emitter.Transparency = NumberSequence.new(0)
+					emitter.Lifetime = NumberRange.new(0.4)
+					emitter.Speed = NumberRange.new(16)
+					emitter.Rate = 128
+					emitter.Drag = 16
+					emitter.ShapePartial = 1
+					emitter.Color = ColorSequence.new({
+						ColorSequenceKeypoint.new(0, Color3.fromHSV(ParticleColor1.Hue, ParticleColor1.Sat, ParticleColor1.Value)),
+						ColorSequenceKeypoint.new(1, Color3.fromHSV(ParticleColor2.Hue, ParticleColor2.Sat, ParticleColor2.Value))
+					})
+					emitter.Parent = part
+					Particles[i] = part
+				end
+			else
+				for _, v in Particles do
+					v:Destroy()
+				end
+				table.clear(Particles)
+				table.clear(ParticleShown)
+			end
+		end,
+		Tooltip = 'spawns particles on each aura target'
+	})
+	ParticleTexture = Killaura:CreateTextBox({
+		Name = 'Texture',
+		Function = function()
+			for _, v in Particles do
+				v.ParticleEmitter.Texture = ParticleTexture.Value
+			end
+		end,
+		Default = 'rbxassetid://14736249347',
+		Darker = true,
+		Visible = false
+	})
+	ParticleColor1 = Killaura:CreateColorSlider({
+		Name = 'Color Begin',
+		Function = function(hue, sat, val)
+			for _, v in Particles do
+				v.ParticleEmitter.Color = ColorSequence.new({
+					ColorSequenceKeypoint.new(0, Color3.fromHSV(hue, sat, val)),
+					ColorSequenceKeypoint.new(1, Color3.fromHSV(ParticleColor2.Hue, ParticleColor2.Sat, ParticleColor2.Value))
+				})
+			end
+		end,
+		Darker = true,
+		Visible = false
+	})
+	ParticleColor2 = Killaura:CreateColorSlider({
+		Name = 'Color End',
+		Function = function(hue, sat, val)
+			for _, v in Particles do
+				v.ParticleEmitter.Color = ColorSequence.new({
+					ColorSequenceKeypoint.new(0, Color3.fromHSV(ParticleColor1.Hue, ParticleColor1.Sat, ParticleColor1.Value)),
+					ColorSequenceKeypoint.new(1, Color3.fromHSV(hue, sat, val))
+				})
+			end
+		end,
+		Darker = true,
+		Visible = false
+	})
+	ParticleSize = Killaura:CreateSlider({
+		Name = 'Size',
+		Min = 0,
+		Max = 1,
+		Decimal = 100,
+		Function = function(val)
+			for _, v in Particles do
+				v.ParticleEmitter.Size = NumberSequence.new(val)
+			end
+		end,
+		Default = 0.2,
+		Darker = true,
+		Visible = false
+	})
+	Face = Killaura:CreateToggle({Name = 'Face target'})
+
+	task.defer(function()
+		if AirHit and AirHit.Enabled and AirHitsChance and AirHitsChance.Object then
+			AirHitsChance.Object.Visible = true
+		end
+		if FastHits and FastHits.Enabled then
+			if FireRate then FireRate.Object.Visible = true end
+			if LegitSwitch then LegitSwitch.Object.Visible = true end
+			if Arrows then Arrows.Object.Visible = true end
+			if Gloops then Gloops.Object.Visible = true end
+			if GloopCooldown then GloopCooldown.Object.Visible = (Gloops and Gloops.Enabled) end
+			if Fireballs then Fireballs.Object.Visible = true end
+			if FireballCooldown then FireballCooldown.Object.Visible = (Fireballs and Fireballs.Enabled) end
+		end
+	end)
+
+end)
 -- CatVape compatibility shims for the verbatim Killaura port (libraries/helpers the hub does not ship)
 run(function()
 	if shared.NYXSetIdentity then pcall(shared.NYXSetIdentity, 8) end
@@ -7791,1503 +10683,6 @@ run(function()
 
 		return getProjectiles, isAfk
 	end)()
-	local sortlist = (function()
-		local list = {}
-		for _, name in ipairs({'Cursor', 'Distance', 'Damage', 'Angle', 'Health', 'Threat', 'Forest'}) do
-			if sortmethods[name] then table.insert(list, name) end
-		end
-		return list
-	end)()
-	local sortmethods = setmetatable({
-		Damage = function(a, b)
-			return (a.Entity.Health or math.huge) < (b.Entity.Health or math.huge)
-		end
-	}, {__index = sortmethods})
-	local function loadTrace(err)
-		return tostring(err) .. '\n' .. tostring(debug.traceback(nil, 2))
-	end
-	local loadOk, loadErr = xpcall(function()
-	raiseIdentity()
-	local LocalPlayer = lplr
-	local Entity = entitylib
-	local Camera = gameCamera
-	local TweenService = tweenService
-	local RunService = runService
-	local UserInputService = inputService
-	local PredictionLib = prediction
-	local TargetInfo = targetinfo
-	local getTinkerMount = bedwars.getTinkerMount
-	local watchProjectile = bedwars.watchProjectile
-	local SwordTiming = vape.Libraries.swordtiming
-	local Killaura
-	local Targets
-	local Sort
-	local FastHits
-	local AlsoUse
-	local SwingRange
-	local AttackRange
-	local SwingTime
-	local AttackSpeed
-	local HighHitreg
-	local Hitreg
-	local BurstHits
-	local BurstDelay
-	local AngleSlider
-	local AirHits
-	local MaxTargets
-	local Mouse
-	local AFKCheck
-	local Attackable
-	local Swing
-	local ContinueSwing
-	local GUI
-	local BoxSwingColor
-	local BoxAttackColor
-	local BoxAttackTween
-	local BoxAttackSpeed
-	local BoxAttackSpeedEnd
-	local ParticleTexture
-	local ParticleColor1
-	local ParticleColor2
-	local ParticleSize
-	local Face
-	local Animation
-	local AnimationMode
-	local AnimationSpeed
-	local AnimationTween
-	local Limit
-	local LegitAura
-	local Whitelist
-	local Legit
-	local FireRate
-	local Particles, Boxes = {}, {}
-	local HitRandom: Random = Random.new()
-	local ContinueUntil: number = 0
-	local SwingGap: number = 0.35
-	local LastEffect, LastAttack, OldSwing, SwingHook = 0, 0, nil, nil
-	local EffectSwing: number = 0
-	local Session = nil
-	local GhostDelay, GhostHold, GhostStep = 0, 0, 0
-	local GhostCount, GhostWindow = 0, 0
-	local GhostPending: {number} = {}
-	local HitPending = {}
-	local HitDeadline, TransitMin, ConfirmMin = 0, nil, nil
-	local TransitSamples: {number} = {}
-	local TransitRecent: {number} = {}
-	local HitregTiming = {
-		Window = 8,
-		FloorWindow = 32,
-		ExcessCap = 0.25,
-		Spread = 0,
-		Noise = 0.03,
-		Margin = 0,
-		AlignFrames = false,
-		MatchTransit = true,
-		Peak = 0,
-		PeakUntil = 0,
-		MarginHold = 2,
-		MinimumMargin = 0,
-		ColdMargin = 0,
-		BootSamples = 0,
-		FrameBootSamples = 2,
-		LatencyScale = 1,
-		RecoveryCap = 0,
-		RecoveryStep = 0.015
-	}
-	local function GetHitLifetime(): number
-		return math.max(2, LocalPlayer:GetNetworkPing() * 2 + 0.3, (ConfirmMin or 0) + HitregTiming.Spread + 0.5)
-	end
-	
-	local Animations, AnimDelay, AnimTween, ArmC0 = vape.Libraries.auraanims, tick()
-	local ArmWrist: Motor6D?
-	local ArcCheck: RaycastParams = RaycastParams.new()
-	ArcCheck.FilterType = Enum.RaycastFilterType.Exclude
-	local AttackRemote = {FireServer = function() end}
-	local SwordSwingMiss = {FireServer = function() end}
-	local ProjectileRemote = bedwars.Handler:Get("ProjectileFire")
-	local FastHitPending, LastShot = nil, 0
-	local ArrivalFloor: number = SwordTiming.ArrivalFloor
-	local HitBudget, HitFloor, GapFloor = 0.2, SwordTiming.HitFloor, SwordTiming.GapFloor
-	local CleanFloor: number = SwordTiming.HighSpacing
-	local TargetLag: number = 0.12
-	local SelfLag: number = 0.09
-	local SelfLagLow: number = 0.07
-	local SelfLagHigh: number = 0.11
-	local ClaimLag: number = 0.05
-	local ServerReach: number = 10
-	local RangeMargin: number = 0.4
-	local ClaimMargin: number = 1
-	local LagCap: number = 8
-	local TrailLength: number = 0.3
-	local TrailTimes: {number} = {}
-	local TrailPositions: {Vector3} = {}
-	local SelfReference = {Low = Vector3.zero, High = Vector3.zero, Claim = Vector3.zero}
-	local BurstShots, BurstWait = 0, 0
-	local FuryScale: number = 1 - ((bedwars.BlackMarketeerBalance and bedwars.BlackMarketeerBalance.FURY_POTION_ATTACK_SPEED_MULTIPLIER or 0.5) - 1)
-	local SwordEffect = getmetatable(bedwars.SwordController).__index.playSwordEffect
-	local ScanInterval: number = 1 / 75
-	local FlatScale: Vector3 = Vector3.new(1, 0, 1)
-	local ParkedPosition: Vector3 = Vector3.new(9e9, 9e9, 9e9)
-	local ParticleShown: {[Part]: boolean} = setmetatable({}, {__mode = "k"})
-	local BoxShown = setmetatable({}, {__mode = "k"})
-	
-	local CombatCache = {
-		Tick = 0,
-		Frame = setmetatable({}, {__mode = "k"}),
-		Result = setmetatable({}, {__mode = "k"}),
-		Static = setmetatable({}, {__mode = "k"}),
-		Tracked = setmetatable({}, {__mode = "k"})
-	}
-	local function IsCombatTarget(Ent): boolean
-		if CombatCache.Frame[Ent] == CombatCache.Tick then
-			return CombatCache.Result[Ent]
-		end
-		local Character: Instance? = Ent.Character
-		local RootPart: BasePart? = Ent.RootPart
-		local Result: boolean = false
-		local Parent: Instance? = Character and Character.Parent
-		if Parent and RootPart then
-			local RootParent: Instance? = RootPart.Parent
-			if (RootParent == Character or RootParent ~= nil and RootPart:IsDescendantOf(Character))
-				and Ent.Health > 0 and Ent.Targetable and Entity.isVulnerable(Ent) then
-				local Now: number = os.clock()
-				local Checked = CombatCache.Static[Character]
-				if not Checked then
-					Checked = {}
-					CombatCache.Static[Character] = Checked
-				end
-				if Checked.Root ~= RootPart or Now > Checked.Until then
-					Checked.Root, Checked.Until = RootPart, Now + 1
-					Checked.Ok = Character:IsA("Model") and not Character:HasTag("ItemDrop") and not RootPart:HasTag("ItemDrop")
-				end
-				if Checked.Ok then
-					if Parent == workspace then
-						Result = true
-					else
-						local Drops: Instance? = workspace:FindFirstChild("ItemDrops")
-						Result = not (Drops and Character:IsDescendantOf(Drops))
-					end
-				end
-			end
-		end
-		CombatCache.Frame[Ent], CombatCache.Result[Ent] = CombatCache.Tick, Result
-		return Result
-	end
-	
-	local function TrackTrail(Position: Vector3, Now: number)
-		local Count: number = #TrailTimes
-		if Count > 0 and Now - TrailTimes[Count] > 0.25 then
-			table.clear(TrailTimes)
-			table.clear(TrailPositions)
-		end
-		table.insert(TrailTimes, Now)
-		table.insert(TrailPositions, Position)
-		while #TrailTimes > 2 and Now - TrailTimes[2] >= TrailLength do
-			table.remove(TrailTimes, 1)
-			table.remove(TrailPositions, 1)
-		end
-	end
-	
-	local function GetTrailPosition(Moment: number, Fallback: Vector3): Vector3
-		local Count: number = #TrailTimes
-		if Count == 0 then
-			return Fallback
-		end
-		if Moment <= TrailTimes[1] then
-			return TrailPositions[1]
-		end
-		for i: number = Count, 2, -1 do
-			if TrailTimes[i - 1] <= Moment then
-				local Span: number = TrailTimes[i] - TrailTimes[i - 1]
-				local Alpha: number = Span > 0 and (Moment - TrailTimes[i - 1]) / Span or 1
-				return TrailPositions[i - 1]:Lerp(TrailPositions[i], math.clamp(Alpha, 0, 1))
-			end
-		end
-		return TrailPositions[Count]
-	end
-	
-	local function UpdateSelfReference(Now: number, Fallback: Vector3)
-		SelfReference.Low = GetTrailPosition(Now - SelfLagLow, Fallback)
-		SelfReference.High = GetTrailPosition(Now - SelfLagHigh, Fallback)
-		SelfReference.Claim = GetTrailPosition(Now - SelfLag, Fallback)
-	end
-	
-	local function GetLagOffset(Velocity: Vector3, Lag: number): Vector3
-		local Offset: Vector3 = Velocity * Lag
-		return Offset.Magnitude > LagCap and Offset.Unit * LagCap or Offset
-	end
-	
-	local function GetTargetState(Seen: Vector3, Velocity: Vector3): (Vector3, number)
-		local Reference: Vector3 = Seen - GetLagOffset(Velocity, TargetLag)
-		local Distance: number = math.max(
-			(Seen - SelfReference.Low).Magnitude,
-			(Seen - SelfReference.High).Magnitude,
-			(Reference - SelfReference.Low).Magnitude,
-			(Reference - SelfReference.High).Magnitude
-		)
-		return Seen - GetLagOffset(Velocity, ClaimLag), Distance
-	end
-	
-	local function GetSelfClaim(Claim: Vector3, Reach: number): (Vector3, Vector3)
-		local Delta: Vector3 = Claim - SelfReference.Claim
-		local Direction: Vector3 = Delta.Magnitude > 0.001 and Delta.Unit or Vector3.new(0, -1, 0)
-		return Claim - Direction * math.min(Delta.Magnitude, Reach - ClaimMargin), Direction
-	end
-	
-	local function GetRangeLimit(Reach: number): number
-		return math.min(AttackRange.Value, Reach + ServerReach - RangeMargin)
-	end
-	
-	task.spawn(function()
-		AttackRemote = bedwars.Handler:Get("SwordHit")
-		SwordSwingMiss = bedwars.Handler:Get("SwordSwingMiss")
-		HitBudget = 60 / AttackRemote:GetRateLimit()
-	end)
-	
-	local FireRates: {[string]: number} = {}
-
-	local function PlaySwordSwing(SwordMeta: any, Sword: any)
-		bedwars.swingEffect(SwordMeta, {itemSkin = Sword.itemSkin})
-	end
-	
-	local function GetShots(): {{any}}
-		local Shots: {{any}} = getProjectiles(Whitelist.ListEnabled, AlsoUse:Has("Sophia"), AlsoUse:Has("Whim"), AlsoUse:Has("Nazar"), AlsoUse:Has("Umeko"), AlsoUse:Has("Fireball"), AlsoUse:Has("Gloop"))
-		local Lasso = AlsoUse:Has("Lasso") and getItem("lasso") or nil
-		local Source = Lasso and bedwars.ItemMeta.lasso.projectileSource or nil
-		if not Source then
-			return Shots
-		end
-	
-		for _, v: {any} in Shots do
-			if v[1].itemType == "lasso" then
-				return Shots
-			end
-		end
-		table.insert(Shots, {Lasso, "lasso", Source.projectileType("lasso"), Source})
-		return Shots
-	end
-	
-	local function UpdateVisuals(Attacked: {any}, BoxData: {[BoxHandleAdornment]: any})
-		for i: number, v: BoxHandleAdornment in Boxes do
-			if BoxData[v] == nil and Attacked[i] then
-				if vape.ThreadFix then
-					setthreadidentity(8)
-				end
-				v.Size = Vector3.zero
-				if vape.ThreadFix then
-					setthreadidentity(8)
-				end
-				local Tween = TweenService:Create(v, TweenInfo.new(BoxAttackSpeed.Value, Enum.EasingStyle[BoxAttackTween.Value]), {
-					Size = Vector3.new(4, 6, 4)
-				})
-				if vape.ThreadFix then
-					setthreadidentity(8)
-				end
-				Tween:Play()
-			elseif BoxData[v] and not Attacked[i] then
-				if vape.ThreadFix then
-					setthreadidentity(8)
-				end
-				local Tween = TweenService:Create(v, TweenInfo.new(BoxAttackSpeedEnd.Value, Enum.EasingStyle[BoxAttackTween.Value]), {
-					Size = Vector3.zero
-				})
-				if vape.ThreadFix then
-					setthreadidentity(8)
-				end
-				Tween:Play()
-			end
-			BoxData[v] = Attacked[i] or nil
-	
-			if Attacked[i] then
-				local Check = Attacked[i].Check
-				local Adornee: BasePart = Attacked[i].Entity.RootPart
-				local Shown = BoxShown[v]
-				if not Shown then
-					Shown = {}
-					BoxShown[v] = Shown
-				end
-				if Shown.Adornee ~= Adornee then
-					if vape.ThreadFix then
-						setthreadidentity(8)
-					end
-					v.Adornee = Adornee
-					Shown.Adornee = Adornee
-				end
-				if Shown.Hue ~= Check.Hue or Shown.Sat ~= Check.Sat or Shown.Value ~= Check.Value then
-					if vape.ThreadFix then
-						setthreadidentity(8)
-					end
-					v.Color3 = Color3.fromHSV(Check.Hue, Check.Sat, Check.Value)
-					Shown.Hue, Shown.Sat, Shown.Value = Check.Hue, Check.Sat, Check.Value
-				end
-				if Shown.Opacity ~= Check.Opacity then
-					if vape.ThreadFix then
-						setthreadidentity(8)
-					end
-					v.Transparency = 1 - Check.Opacity
-					Shown.Opacity = Check.Opacity
-				end
-			end
-		end
-	
-		for i: number, v: Part in Particles do
-			if Attacked[i] then
-				if vape.ThreadFix then
-					setthreadidentity(8)
-				end
-				v.Position = Attacked[i].Entity.RootPart.Position
-				if not ParticleShown[v] then
-					if vape.ThreadFix then
-						setthreadidentity(8)
-					end
-					v.Parent = Camera
-					ParticleShown[v] = true
-				end
-			elseif ParticleShown[v] ~= false then
-				if vape.ThreadFix then
-					setthreadidentity(8)
-				end
-				v.Position = ParkedPosition
-				if vape.ThreadFix then
-					setthreadidentity(8)
-				end
-				v.Parent = nil
-				ParticleShown[v] = false
-			end
-		end
-	end
-	
-	raiseIdentity()
-	Killaura = vape.Categories.Blatant:CreateModule({
-		Name = "CatKillAura",
-		Function = function(Callback: boolean)
-			if Callback then
-				local oldAura = vape.Modules.KillauraOLD
-				if oldAura and oldAura.Enabled then
-					oldAura:Toggle()
-				end
-
-				local PreviousSwing = bedwars.SwordController.playSwordEffect
-				local Current = {}
-				local Hook
-				Session = Current
-				GhostDelay, GhostHold, GhostStep, GhostCount, GhostWindow = 0, 0, 0, 0, 0
-				table.clear(GhostPending)
-				table.clear(TransitSamples)
-				table.clear(TransitRecent)
-				HitregTiming.Spread = 0
-				HitregTiming.Peak = 0
-				HitregTiming.PeakUntil = 0
-				OldSwing = PreviousSwing
-				Hook = function(self, SwordMeta, Charged, Config)
-					if not Killaura.Enabled or SwingHook ~= Hook then
-						return PreviousSwing(self, SwordMeta, Charged, Config)
-					end
-					if Config and Config.playAnimation == false then
-						return PreviousSwing(self, SwordMeta, Charged, Config)
-					end
-					if LegitAura.Enabled then
-						local Clicked: number = bedwars.SwordController.lastSwing
-						if (tick() - LastAttack) < 0.4 and Clicked == EffectSwing then
-							return
-						end
-						EffectSwing = Clicked
-						return PreviousSwing(self, SwordMeta, Charged, Config)
-					end
-					if ((tick() - LastAttack) < 0.4 or (tick() - AnimDelay) < 0.4) and (tick() - LastEffect) < SwingGap then
-						return
-					end
-					LastEffect = tick()
-					SwingGap = math.max(SwingTime:GetRandomValue(), 0.35)
-					return PreviousSwing(self, SwordMeta, Charged, Config)
-				end
-				SwingHook = Hook
-				bedwars.SwordController.playSwordEffect = SwingHook
-	
-				Killaura:Clean(vapeEvents.EntityDamageEvent.Event:Connect(function(DamageTable)
-					if DamageTable.fromEntity == LocalPlayer.Character and DamageTable.damageType == 0 and DamageTable.entityInstance then
-						local Stamp = DamageTable.entityInstance:GetAttribute("LastDamageTakenTime")
-						if type(Stamp) == "number" and Stamp == Stamp then
-							local Selected: number?
-							local Received: number = os.clock()
-							if HitregTiming.MatchTransit then
-								local Lifetime: number = GetHitLifetime()
-								local Center: number = TransitMin and (TransitMin + HitregTiming.Spread * 0.5) or 0
-								local Best: number = math.huge
-								for Index: number, Entry: any in HitPending do
-									local Elapsed: number = Received - Entry.timer
-									if Entry.target == DamageTable.entityInstance and Elapsed >= 0 and Elapsed < Lifetime then
-										local Difference: number = TransitMin and math.abs((Stamp - Entry.timer) - Center) or Index - 1
-										if Difference < Best then
-											Selected, Best = Index, Difference
-										end
-									end
-								end
-							else
-								for Index: number = #HitPending, 1, -1 do
-									local Entry = HitPending[Index]
-									if Entry.target == DamageTable.entityInstance and Stamp >= Entry.clock and (Stamp - Entry.clock) < 1 then
-										Selected = Index
-										break
-									end
-								end
-							end
-							if Selected then
-								local Entry = HitPending[Selected]
-								local Transit: number = Stamp - (HitregTiming.MatchTransit and Entry.timer or Entry.clock)
-								local Confirmation: number = HitregTiming.MatchTransit and (Received - Entry.timer) or (tick() - Entry.sent)
-								table.insert(TransitSamples, Transit)
-								if #TransitSamples > HitregTiming.Window then
-									table.remove(TransitSamples, 1)
-								end
-								table.insert(TransitRecent, Transit)
-								if #TransitRecent > HitregTiming.FloorWindow then
-									table.remove(TransitRecent, 1)
-								end
-								local TransitFloor: number = Transit
-								for _, Recent: number in TransitRecent do
-									TransitFloor = math.min(TransitFloor, Recent)
-								end
-								local Minimum, Maximum = Transit, Transit
-								for _, Delay: number in TransitSamples do
-									Minimum = math.min(Minimum, Delay)
-									Maximum = math.max(Maximum, Delay)
-								end
-								HitregTiming.Spread = Maximum - Minimum
-								if HitregTiming.MarginHold > 0 and HitregTiming.Spread > HitregTiming.Noise then
-									HitregTiming.Peak = math.max(tick() < HitregTiming.PeakUntil and HitregTiming.Peak or 0, HitregTiming.Spread)
-									HitregTiming.PeakUntil = tick() + HitregTiming.MarginHold
-								end
-								TransitMin = math.min(TransitMin and (TransitMin + 0.001) or Transit, Transit)
-								ConfirmMin = math.min(ConfirmMin and (ConfirmMin + 0.001) or Confirmation, Confirmation)
-								HitDeadline = math.max(HitDeadline, Entry.sent + Entry.gap + math.clamp(Transit - TransitFloor, 0, HitregTiming.ExcessCap))
-								for _ = 1, Selected do
-									table.remove(HitPending, 1)
-								end
-							end
-						end
-					end
-					if DamageTable.fromEntity == LocalPlayer.Character and DamageTable.damageType == 0 and GhostPending[1] then
-						table.remove(GhostPending, 1)
-					end
-				end))
-	
-				if Animation.Enabled then
-					local FakeKnit = {
-						Controllers = {
-							ViewmodelController = {
-								isVisible = function()
-									return bedwars.ViewmodelController:isVisible()
-								end,
-								playAnimation = function(...)
-									if LegitAura.Enabled or not store.attacking or not (ArmWrist and ArmWrist.Parent) then
-										bedwars.ViewmodelController:playAnimation(select(2, ...))
-									end
-								end
-							}
-						}
-					}
-					debug.setupvalue(SwordEffect, 7, FakeKnit)
-					debug.setupvalue(bedwars.ScytheController.playLocalAnimation, 3, FakeKnit)
-	
-					task.spawn(function()
-						local Started: boolean = false
-						repeat
-							local Viewmodel: Instance? = Camera:FindFirstChild("Viewmodel")
-							local Hand: Instance? = Viewmodel and Viewmodel:FindFirstChild("RightHand")
-							local Wrist: Motor6D? = Hand and Hand:FindFirstChild("RightWrist")
-							if not Wrist then
-								ArmWrist, ArmC0 = nil, nil
-								Started = false
-								task.wait()
-								continue
-							end
-							if ArmWrist ~= Wrist then
-								ArmWrist, ArmC0 = Wrist, Wrist.C0
-								Started = false
-							end
-							if store.attacking then
-								local First: boolean = not Started
-								Started = true
-	
-								if AnimationMode.Value == "Random" then
-									Animations.Random = {{CFrame = CFrame.Angles(math.rad(math.random(1, 360)), math.rad(math.random(1, 360)), math.rad(math.random(1, 360))), Time = 0.12}}
-								end
-	
-								for _, v: {CFrame: CFrame, Time: number} in Animations[AnimationMode.Value] do
-									AnimTween = TweenService:Create(ArmWrist, TweenInfo.new(First and (AnimationTween.Enabled and 0.001 or 0.1) or v.Time / AnimationSpeed.Value, Enum.EasingStyle.Linear), {
-										C0 = ArmC0 * v.CFrame
-									})
-									AnimTween:Play()
-									AnimTween.Completed:Wait()
-									First = false
-									if (not Killaura.Enabled) or (not store.attacking) or Session ~= Current or not ArmWrist.Parent then
-										break
-									end
-								end
-							elseif Started then
-								Started = false
-								AnimTween = TweenService:Create(ArmWrist, TweenInfo.new(AnimationTween.Enabled and 0.001 or 0.3, Enum.EasingStyle.Exponential), {
-									C0 = ArmC0
-								})
-								AnimTween:Play()
-							end
-	
-							if not Started then
-								task.wait()
-							end
-						until (not Killaura.Enabled) or (not Animation.Enabled) or Session ~= Current
-					end)
-				end
-	
-				local BoxData = {}
-				local FrameCount, FrameWindow, FrameTime = 0, tick(), HighHitreg.Enabled and RunService.Heartbeat:Wait() or 1 / 240
-				local FrameStep: number = FrameTime
-				if not Killaura.Enabled or Session ~= Current then
-					return
-				end
-				Killaura:Clean(RunService.Heartbeat:Connect(function(Delta: number)
-					FrameStep = Delta
-				end))
-	
-				local Entities, ScanClock, ScanSettings = {}, 0, {}
-				local function Rescan()
-					ScanClock = 0
-				end
-				Killaura:Clean(Entity.Events.EntityAdded:Connect(Rescan))
-				Killaura:Clean(Entity.Events.EntityRemoved:Connect(Rescan))
-	
-				local Attacked, SwingOnly, AttackedPool = {}, {}, {}
-				local SwingCooldown, LastHit, ProjectileIndex = 0, 0, 1
-				(function()
-					repeat
-						if vape.ThreadFix then
-							setthreadidentity(8)
-						end
-	
-						local Sword, SwordMeta = nil, nil
-						table.clear(Attacked)
-						FrameCount += 1
-						CombatCache.Tick += 1
-						if (tick() - FrameWindow) >= 0.25 then
-							FrameTime += (((tick() - FrameWindow) / FrameCount) - FrameTime) * 0.1
-							FrameCount, FrameWindow = 0, tick()
-						end
-	
-						local Blocked: boolean = Mouse.Enabled and not UserInputService:IsMouseButtonPressed(0)
-						if not Blocked and AFKCheck.Enabled and isAfk() then
-							Blocked = true
-						end
-						if not Blocked and GUI.Enabled and bedwars.AppController:isLayerOpen(bedwars.UILayers.MAIN) then
-							Blocked = true
-						end
-						if not Blocked and Attackable.Enabled then
-							Blocked = not Entity.isAlive
-								or (LocalPlayer.Character:GetAttribute("StunnedUntilTime") or 0) > workspace:GetServerTimeNow()
-								or LocalPlayer.Character:FindFirstChild("elk") ~= nil
-								or bedwars.StatusEffectUtil:isActive(LocalPlayer.Character, "frozen")
-						end
-	
-						if not Blocked then
-							Sword = Limit.Enabled and store.hand or store.tools.sword
-							if not Sword or not Sword.tool then
-								Sword = nil
-							elseif handIsProjectile() and tick() - (store.lastToolUpdate or 0) > 0.5 then
-								-- the player picked a bow/projectile on purpose; don't yank the sword back
-								Sword = nil
-							elseif Limit.Enabled and (store.hand.toolType ~= "sword" or bedwars.DaoController.chargingMaid) then
-								Sword = nil
-							elseif LegitAura.Enabled and (tick() - bedwars.SwordController.lastSwing) > 0.2 then
-								Sword = nil
-							else
-								SwordMeta = bedwars.ItemMeta[Sword.tool.Name]
-							end
-						end
-	
-						store.attacking = false
-						Attacking = false
-						getgenv().Attacking = false
-						store.KillauraTarget = nil
-						if Sword then
-							local Root: BasePart = LocalPlayer.Character and LocalPlayer.Character.PrimaryPart or Entity.character.RootPart
-							TrackTrail((store.rootpart or Root).Position, os.clock())
-							if not Entity.isAlive or (os.clock() - ScanClock) >= ScanInterval then
-								ScanSettings.Origin = Root.Position
-								ScanSettings.Range = SwingRange.Value
-								ScanSettings.Wallcheck = Targets.Walls.Enabled or nil
-								ScanSettings.Part = "RootPart"
-								ScanSettings.Players = Targets.Players.Enabled
-								ScanSettings.NPCs = Targets.NPCs.Enabled
-								ScanSettings.Priority = Targets.Priority.Value
-								ScanSettings.Sort = sortmethods[Sort.Value]
-								Entities = Entity.AllPosition(ScanSettings)
-								ScanClock = os.clock()
-							end
-	
-							if #Entities > 0 then
-								switchItem(Sword.tool, 0)
-								local SelfPosition: Vector3 = Root.Position
-								local SendPosition: Vector3 = store.rootpart and store.rootpart.Position or SelfPosition
-								UpdateSelfReference(os.clock(), SendPosition)
-								local LocalFacing: Vector3 = Root.CFrame.LookVector * FlatScale
-								local DisplayName: string = SwordMeta and SwordMeta.displayName or ""
-								local FuryMultiplier: number = bedwars.StatusEffectUtil:isActive(LocalPlayer.Character, "fury_potion") and FuryScale or 1
-								local SwordSpeed: number = SwordMeta and SwordMeta.sword and SwordMeta.sword.attackSpeed or 0.3
-								local Spacing, SpeedScale, GapMin, AttackCooldown, Stock = SwordTiming.Calculate(SwordSpeed, FuryMultiplier, HighHitreg.Enabled, HitBudget)
-								local Quantized: boolean = Stock and HighHitreg.Enabled and Hitreg.Value ~= "Burst" and HitregTiming.AlignFrames and FrameTime > 1 / 30
-								local Variation: number = math.max(HitregTiming.Spread, tick() < HitregTiming.PeakUntil and HitregTiming.Peak or 0)
-								local Margin: number = 0
-								if Stock and HighHitreg.Enabled and Hitreg.Value ~= "Burst" then
-									local Reserve: number = Quantized and FrameTime * 0.5 or 0
-									local Minimum: number = not Quantized and HitregTiming.MinimumMargin or 0
-									local BootSamples: number = Quantized and math.min(HitregTiming.BootSamples, HitregTiming.FrameBootSamples) or HitregTiming.BootSamples
-									local Warmup: number = #TransitSamples < BootSamples and (HitregTiming.ColdMargin + Reserve) or 0
-									local AlignedSpacing: number = math.ceil(Spacing / FrameTime) * FrameTime
-									local Latency: number = Quantized and ConfirmMin and ConfirmMin >= Spacing and AlignedSpacing < (HitFloor * SpeedScale + 0.05) and FrameTime or 0
-									local Scale: number = ConfirmMin and ConfirmMin >= (Spacing * 2) and HitregTiming.LatencyScale or 1
-									local Jitter: number = Variation > HitregTiming.Noise and math.clamp(Variation * Scale - math.max(Spacing - HitFloor * SpeedScale, 0) + Reserve, 0, HitregTiming.Margin) or 0
-									Margin = math.max(Minimum, Warmup, Latency, Jitter)
-								end
-								if Stock and HighHitreg.Enabled then
-									GapMin = math.max(GapMin + GhostDelay + Margin, AttackSpeed.Value)
-								end
-								local Band: number = (HighHitreg.Enabled and 10 / 34 or 10 / 33) * SpeedScale
-								local BandFloor: number = math.max(HighHitreg.Enabled and 10 / 35 or 10 / 34, CleanFloor) * SpeedScale
-								local Frames: number = math.floor(Band / FrameTime)
-								if Stock and (math.ceil(Spacing / FrameTime) * FrameTime) > Band and (Frames * FrameTime) >= BandFloor then
-									Spacing = math.max((Frames * FrameTime) - (FrameTime * 0.5), GapFloor * SpeedScale)
-								end
-								local Precise: boolean = Stock and HighHitreg.Enabled and Hitreg.Value ~= "Burst" and not Quantized and (math.ceil(Spacing / FrameTime) * FrameTime) > Band
-								local Reach: number = getReach(Sword.tool)
-								local RangeLimit: number = GetRangeLimit(Reach)
-	
-								table.clear(SwingOnly)
-								for _, v: any in Entities do
-									if not IsCombatTarget(v) then
-										continue
-									end
-	
-									local Delta: Vector3 = (v.RootPart.Position - SelfPosition)
-									local Flat: Vector3 = Delta * FlatScale
-									if AngleSlider.Value < 360 and Flat.Magnitude > 0.001 and math.acos(math.clamp(LocalFacing:Dot(Flat.Unit), -1, 1)) > (math.rad(AngleSlider.Value) / 2) then
-										continue
-									end
-	
-									local ActualRoot: BasePart? = v.Character.PrimaryPart
-									local _, ServerDistance = GetTargetState(ActualRoot and ActualRoot.Position or v.RootPart.Position, v.RootPart.AssemblyLinearVelocity)
-									local Hittable: boolean = ActualRoot ~= nil and ServerDistance <= RangeLimit
-									local Count: number = #Attacked + #SwingOnly + 1
-									local Target = AttackedPool[Count]
-									if not Target then
-										Target = {}
-										AttackedPool[Count] = Target
-									end
-									Target.Entity = v
-									Target.Delta = Delta
-									Target.Hittable = Hittable
-									Target.Check = Hittable and BoxAttackColor or BoxSwingColor
-									table.insert(Hittable and Attacked or SwingOnly, Target)
-									if #Attacked >= MaxTargets.Value then
-										break
-									end
-								end
-	
-								for _, Target: any in SwingOnly do
-									if #Attacked >= MaxTargets.Value then
-										break
-									end
-									table.insert(Attacked, Target)
-								end
-	
-								local ServerNow: number?, Ping: number? = nil, nil
-								for _, Target: any in Attacked do
-									local v: any = Target.Entity
-									local Delta: Vector3 = Target.Delta
-									TargetInfo.Targets[v] = tick() + 1
-									if TargetInfo.Focus and Target.Hittable then
-										TargetInfo.Focus[v] = tick() + 1
-									end
-	
-									local Swung: boolean = false
-									if not store.attacking then
-										store.attacking = true
-										Attacking = true
-										getgenv().Attacking = true
-										store.KillauraTarget = v
-										if not Swing.Enabled and AnimDelay < tick() and not LegitAura.Enabled and not handIsNonMelee() then
-											local SwingDelay: number = math.max(SwingTime:GetRandomValue(), 0.35)
-											AnimDelay = tick() + SwingDelay
-											Swung = true
-											local Mount: Model? = getTinkerMount()
-											if Mount then
-												AnimDelay = tick() + math.max(SwingDelay, 0.35)
-												bedwars.AudioManager:playAudio(bedwars.SoundList.DRILL_ATTACK_1)
-												bedwars.MountAnimationController:playAnimationInMount(Mount, bedwars.AnimationType.TINKER_ATTACK, 1.85)
-											else
-												PlaySwordSwing(SwordMeta, Sword)
-												if DisplayName:find(" Scythe") then
-													bedwars.ScytheController:playLocalAnimation()
-												end
-											end
-											SwingGap = SwingDelay
-											if vape.ThreadFix then
-												setthreadidentity(8)
-											end
-										end
-									end
-	
-									if not Target.Hittable then
-										if Swung then
-											SwordSwingMiss:Fire(nil, {
-												weapon = Sword.tool,
-												chargeRatio = 0
-											})
-										end
-										continue
-									end
-	
-									ServerNow = ServerNow or workspace:GetServerTimeNow()
-									local GameCooldown: number = math.max((bedwars.SwordController.lastAttack + AttackCooldown) - ServerNow, 0)
-									local HitDelay: number = Hitreg.Value == "Burst" and math.max(GhostDelay, AttackSpeed.Value, BurstWait) or math.max(HitBudget, Spacing + GhostDelay + Margin, AttackSpeed.Value, GameCooldown)
-									local Deadline: number = math.max(SwingCooldown + HitDelay, LastHit + GapMin, tick() + GameCooldown)
-									local Tracked: boolean = false
-									if Hitreg.Value ~= "Burst" then
-										Tracked = CombatCache.Tracked[v.Character] or type(v.Character:GetAttribute("LastDamageTakenTime")) == "number"
-										if Tracked then
-											CombatCache.Tracked[v.Character] = true
-										end
-									end
-									local LatencyGuard, Waiting = false, false
-									if Tracked and Stock and HighHitreg.Enabled then
-										Ping = Ping or LocalPlayer:GetNetworkPing()
-										LatencyGuard = Ping >= 0.12
-									end
-									if Tracked then
-										Deadline = math.max(Deadline, HitDeadline)
-									end
-									if LatencyGuard then
-										local Pending = HitPending[#HitPending]
-										if Pending and #HitPending < 3 and ConfirmMin and (ConfirmMin + FrameTime) < HitDelay and Pending.sent == LastHit then
-											Deadline = math.max(Deadline, LastHit + HitDelay + 0.04)
-											Waiting = true
-										end
-									end
-									local Remaining: number = Deadline - tick()
-									if Precise and not Waiting and Remaining > 0 and Remaining < math.min(FrameTime, FrameStep, 0.003) then
-										local Finish: number = os.clock() + Remaining
-										repeat until os.clock() >= Finish
-										ServerNow = nil
-									end
-									if tick() >= Deadline then
-										local CurrentRoot: BasePart? = LocalPlayer.Character and LocalPlayer.Character.PrimaryPart
-										if not Entity.isAlive or CurrentRoot ~= Root or not IsCombatTarget(v) then
-											continue
-										end
-										local ActualRoot: BasePart? = v.Character.PrimaryPart
-										if not ActualRoot then
-											continue
-										end
-										SendPosition = store.rootpart and store.rootpart.Position or CurrentRoot.Position
-										UpdateSelfReference(os.clock(), SendPosition)
-										Delta = v.RootPart.Position - CurrentRoot.Position
-										local TargetPosition, ServerDistance = GetTargetState(ActualRoot.Position, v.RootPart.AssemblyLinearVelocity)
-										local Flat: Vector3 = Delta * FlatScale
-										if ServerDistance > RangeLimit or AngleSlider.Value < 360 and Flat.Magnitude > 0.001 and math.acos(math.clamp((CurrentRoot.CFrame.LookVector * FlatScale):Dot(Flat.Unit), -1, 1)) > (math.rad(AngleSlider.Value) / 2) then
-											continue
-										end
-										local Airborne: boolean = (v.Humanoid and v.Humanoid.FloorMaterial == Enum.Material.Air) or math.abs(v.RootPart.AssemblyLinearVelocity.Y) > 0.01
-										local Hit: boolean = (not Airborne) or HitRandom:NextNumber(0, 100) <= AirHits:GetRandomValue()
-										local HitPosition, Direction = GetSelfClaim(TargetPosition, Reach)
-										bedwars.SwordController.lastAttack = workspace:GetServerTimeNow()
-										ServerNow = bedwars.SwordController.lastAttack
-										LastAttack = tick()
-										store.attackReach = (Delta.Magnitude * 100) // 1 / 100
-										store.attackReachUpdate = tick() + 1
-										SwingCooldown = math.max(SwingCooldown + HitDelay, tick() - (Stock and HighHitreg.Enabled and Hitreg.Value ~= "Burst" and math.min(FrameTime, HitDelay - HitFloor * SpeedScale) or 0))
-										LastHit = tick()
-										if Hitreg.Value == "Burst" then
-											BurstShots += 1
-											if BurstShots >= BurstHits.Value then
-												BurstShots = 0
-												BurstWait = math.max(BurstDelay.Value / 1000, (BurstHits.Value * HitBudget) - ((BurstHits.Value - 1) * math.max(GhostDelay, AttackSpeed.Value, 0.03)))
-											else
-												BurstWait = math.max(GhostDelay, AttackSpeed.Value, 0.03)
-											end
-										end
-										if Hit then
-											if Tracked then
-												local Lifetime: number = HitregTiming.MatchTransit and GetHitLifetime() or 1
-												local PendingLimit: number = HitregTiming.MatchTransit and math.max(8, math.ceil(Lifetime / Spacing) + 2) or 8
-												while HitPending[1] and ((HitregTiming.MatchTransit and (os.clock() - HitPending[1].timer) or (tick() - HitPending[1].sent)) > Lifetime or #HitPending >= PendingLimit) do
-													table.remove(HitPending, 1)
-												end
-												table.insert(HitPending, {target = v.Character, sent = LastHit, timer = os.clock(), clock = workspace:GetServerTimeNow(), gap = ArrivalFloor * SpeedScale})
-											end
-											if Tracked then
-												local Timeout: number = math.max(0.3 + (store.ping.total or 0), LocalPlayer:GetNetworkPing() * 2 + 0.3)
-												if HitregTiming.MatchTransit and not ConfirmMin then
-													Timeout = math.max(Timeout, GetHitLifetime())
-												end
-												if Stock and HighHitreg.Enabled and Hitreg.Value ~= "Burst" and HitregTiming.RecoveryCap > 0 then
-													Timeout = math.max(Timeout, FrameTime * 2 + 0.1, (ConfirmMin or 0) + HitregTiming.Spread + FrameTime + 0.1)
-												end
-												table.insert(GhostPending, tick() + Timeout)
-											end
-											AttackRemote:Fire(nil, {
-												weapon = Sword.tool,
-												chargedAttack = {chargeRatio = 0},
-												entityInstance = v.Character,
-												validate = {
-													raycast = {
-														cameraPosition = {value = HitPosition},
-														cursorDirection = {value = Direction}
-													},
-													targetPosition = {value = TargetPosition},
-													selfPosition = {value = HitPosition}
-												}
-											})
-											if FastHits.Enabled and not FastHitPending and tick() > LastShot then
-												local Projectiles = GetShots()
-												if #Projectiles > 0 then
-													ProjectileIndex += 1
-													if not Projectiles[ProjectileIndex] then
-														ProjectileIndex = 1
-													end
-	
-													local Item, Ammo, Projectile, ItemMeta = unpack(Projectiles[ProjectileIndex])
-													local ProjectileMeta = bedwars.ProjectileMeta[Projectile]
-													if tick() > (FireRates[Item.itemType] or 0) and ProjectileMeta and type(ProjectileMeta.launchVelocity) == "number" then
-														local ProjectileSpeed, Gravity = ProjectileMeta.launchVelocity, ProjectileMeta.gravitationalAcceleration or 196.2
-														local OldHotbar, OldTool = store.inventory.hotbarSlot, store.hand.tool
-														local Hotbar = getHotbar(Item.tool)
-														if Hotbar then
-															switchItem(Item.tool, 0.1)
-															if Legit.Enabled then
-																hotbarSwitch(Hotbar)
-															end
-														end
-	
-														local RootPosition: Vector3 = v.RootPart.Position
-														local ShootPosition: Vector3 = (CFrame.new(SendPosition, RootPosition) * CFrame.new(Vector3.new(-bedwars.BowConstantsTable.RelX, -bedwars.BowConstantsTable.RelY, -bedwars.BowConstantsTable.RelZ))).Position
-														local AimPosition, _, TravelTime = PredictionLib.SolveTrajectory(ShootPosition, ProjectileSpeed, Gravity, RootPosition, v.RootPart.AssemblyLinearVelocity, workspace.Gravity, v.HipHeight, v.Jumping and 42.6 or nil, nil, v.Humanoid.FloorMaterial == Enum.Material.Air or math.abs(v.RootPart.AssemblyLinearVelocity.Y) > 0.01, v.RootPart.Position, v.RootPart, nil, true)
-														local Clear: boolean = false
-														if AimPosition and TravelTime then
-															local IgnoreList: {Instance} = {Camera, LocalPlayer.Character}
-															for _, Ent: any in Entity.List do
-																if Ent.Character then
-																	table.insert(IgnoreList, Ent.Character)
-																end
-															end
-															ArcCheck.FilterDescendantsInstances = IgnoreList
-															Clear = PredictionLib.IsTrajectoryClear(ShootPosition, AimPosition - ShootPosition, Gravity, TravelTime, ArcCheck)
-														end
-														if AimPosition and Clear then
-															local ShotDirection, ShotId = CFrame.lookAt(ShootPosition, AimPosition).LookVector, bedwars.IdUtil.generateId(8)
-	
-															FastHitPending = true
-															watchProjectile(ShotId, ShootPosition, ShotDirection * ProjectileSpeed, Gravity, v, ProjectileMeta.lifetimeSec)
-															PredictionLib.trackShot(v.RootPart)
-															FireRates[Item.itemType] = tick() + (ItemMeta.fireDelaySec or 0.1)
-															LastShot = tick() + FireRate.Value
-															task.spawn(function()
-																local Response = ProjectileRemote:Fire("CallServer",
-																	Item.tool,
-																	Ammo,
-																	Projectile,
-																	ShootPosition,
-																	SendPosition,
-																	ShotDirection * ProjectileSpeed,
-																	ShotId,
-																	bedwars.getShotData(Item.itemType),
-																	workspace:GetServerTimeNow() - ((store.ping.total or 0) / 10)
-																)
-																FastHitPending = false
-																if type(Response) == "table" and Response.accepted then
-																	local LaunchSound = ItemMeta.launchSound
-																	LaunchSound = LaunchSound and LaunchSound[math.random(1, #LaunchSound)] or nil
-																	if LaunchSound then
-																		bedwars.AudioManager:playAudio(LaunchSound)
-																	end
-																end
-															end)
-														end
-														if OldTool then
-															switchItem(OldTool)
-														end
-														task.spawn(function()
-															if Legit.Enabled then
-																hotbarSwitch(OldHotbar)
-															end
-														end)
-													end
-												end
-											end
-										else
-											SwordSwingMiss:Fire(nil, {
-												weapon = Sword.tool,
-												chargeRatio = 0
-											})
-										end
-									end
-								end
-							end
-						else
-							ScanClock = 0
-						end
-	
-						do
-							local Ghosted: boolean = false
-							local Recovery: boolean = HighHitreg.Enabled and Hitreg.Value ~= "Burst" and SwordMeta and SwordMeta.sword and SwordMeta.sword.attackSpeed == 0.3 and HitregTiming.RecoveryCap > 0 or false
-							if #Attacked == 0 then
-								table.clear(GhostPending)
-							end
-							while GhostPending[1] and tick() > GhostPending[1] do
-								table.remove(GhostPending, 1)
-								Ghosted = true
-							end
-	
-							if Ghosted then
-								GhostCount = (tick() < GhostWindow and GhostCount or 0) + 1
-								GhostWindow = tick() + 5
-								if GhostCount > (Recovery and 0 or 1) and tick() > GhostStep then
-									GhostStep = tick() + 1
-									GhostHold = tick() + (Recovery and HitregTiming.MarginHold or HighHitreg.Enabled and 2 or 10)
-									GhostDelay = math.min(GhostDelay + (Recovery and HitregTiming.RecoveryStep or HighHitreg.Enabled and 0.001 or 0.003), Recovery and HitregTiming.RecoveryCap or HighHitreg.Enabled and (10 / 34 - CleanFloor) or 0.1)
-								end
-							elseif GhostDelay > 0 and tick() > GhostHold then
-								GhostHold = tick() + (Recovery and HitregTiming.MarginHold or HighHitreg.Enabled and 2 or 10)
-								GhostDelay = math.max(GhostDelay - (HighHitreg.Enabled and 0.001 or 0.003), 0)
-							end
-						end
-	
-						if #Attacked > 0 then
-							ContinueUntil = tick() + (ContinueSwing:GetRandomValue() / 1000)
-						elseif Sword and SwordMeta and tick() < ContinueUntil and AnimDelay < tick() and not Swing.Enabled and not LegitAura.Enabled and not handIsNonMelee() then
-							local SwingDelay: number = math.max(SwingTime:GetRandomValue(), 0.35)
-							AnimDelay = tick() + SwingDelay
-							local Mount: Model? = getTinkerMount()
-							if Mount then
-								AnimDelay = tick() + math.max(SwingDelay, 0.35)
-								bedwars.AudioManager:playAudio(bedwars.SoundList.DRILL_ATTACK_1)
-								bedwars.MountAnimationController:playAnimationInMount(Mount, bedwars.AnimationType.TINKER_ATTACK, 1.85)
-							else
-								PlaySwordSwing(SwordMeta, Sword)
-							end
-							SwingGap = SwingDelay
-							SwordSwingMiss:Fire(nil, {
-								weapon = Sword.tool,
-								chargeRatio = 0
-							})
-						end
-	
-						UpdateVisuals(Attacked, BoxData)
-	
-						if Face.Enabled and Attacked[1] then
-							local Facing: BasePart = LocalPlayer.Character and LocalPlayer.Character.PrimaryPart or Entity.character.RootPart
-							local FlatPosition: Vector3 = Attacked[1].Entity.RootPart.Position * FlatScale
-							Facing.CFrame = CFrame.lookAt(Facing.Position, Vector3.new(FlatPosition.X, Facing.Position.Y + 0.001, FlatPosition.Z))
-						end
-	
-						task.wait()
-					until not Killaura.Enabled or Session ~= Current
-				end)()
-			else
-				store.KillauraTarget = nil
-				table.clear(GhostPending)
-				table.clear(HitPending)
-				table.clear(TransitSamples)
-				table.clear(TransitRecent)
-				HitregTiming.Spread = 0
-				HitregTiming.Peak = 0
-				HitregTiming.PeakUntil = 0
-				HitDeadline, TransitMin, ConfirmMin = 0, nil, nil
-				table.clear(BoxShown)
-				for _, v: BoxHandleAdornment in Boxes do
-					if vape.ThreadFix then
-						setthreadidentity(8)
-					end
-					v.Adornee = nil
-					if vape.ThreadFix then
-						setthreadidentity(8)
-					end
-					v.Size = Vector3.zero
-				end
-				for _, v: Part in Particles do
-					if vape.ThreadFix then
-						setthreadidentity(8)
-					end
-					v.Parent = nil
-					ParticleShown[v] = false
-				end
-				debug.setupvalue(SwordEffect, 7, bedwars.Knit)
-				debug.setupvalue(bedwars.ScytheController.playLocalAnimation, 3, bedwars.Knit)
-				if bedwars.SwordController.playSwordEffect == SwingHook then
-					bedwars.SwordController.playSwordEffect = OldSwing
-				end
-				OldSwing = nil
-				SwingHook = nil
-				LastAttack = 0
-				store.attacking = false
-				Attacking = false
-				getgenv().Attacking = false
-				if ArmC0 and ArmWrist and ArmWrist.Parent then
-					AnimTween = TweenService:Create(ArmWrist, TweenInfo.new(AnimationTween.Enabled and 0.001 or 0.3, Enum.EasingStyle.Exponential), {
-						C0 = ArmC0
-					})
-					AnimTween:Play()
-				end
-			end
-		end,
-		Tooltip = 'Attacks players around you without aiming'
-	})
-	
-	Targets = Killaura:CreateTargets({
-		Players = true,
-		NPCs = true
-	})
-	local Methods: {string} = {"Damage", "Distance"}
-	for _, v: string in sortlist do
-		if not table.find(Methods, v) then
-			table.insert(Methods, v)
-		end
-	end
-	SwingRange = Killaura:CreateSlider({
-		Name = "Swing range",
-		Min = 1,
-		Max = 28,
-		Default = 28,
-		Suffix = function(Val: number)
-			return Val == 1 and "stud" or "studs"
-		end
-	})
-	AttackRange = Killaura:CreateSlider({
-		Name = "Attack range",
-		Min = 1,
-		Max = 22,
-		Default = 22,
-		Suffix = function(Val: number)
-			return Val == 1 and "stud" or "studs"
-		end,
-		Tooltip = 'How far away a target can be'
-	})
-	Killaura:CreateButton({
-		Name = "Sync to legit ranges",
-		Function = function()
-			local Reach: number = getReach(store.tools.sword and store.tools.sword.tool)
-			SwingRange:SetValue(Reach)
-			AttackRange:SetValue(Reach)
-		end,
-		Tooltip = 'Limits the range to what the game allows'
-	})
-	AngleSlider = Killaura:CreateSlider({
-		Name = "Max angle",
-		Min = 1,
-		Max = 360,
-		Default = 360
-	})
-	AirHits = Killaura:CreateTwoSlider({
-		Name = "Air hit chance",
-		Min = 0,
-		Max = 100,
-		DefaultMin = 100,
-		DefaultMax = 100,
-		Tooltip = 'Chance to attack a target that is in the air'
-	})
-	SwingTime = Killaura:CreateTwoSlider({
-		Name = "Swing time",
-		Min = 0.35,
-		Max = 2,
-		DefaultMin = 0.35,
-		DefaultMax = 0.35,
-		Decimal = 100,
-		Tooltip = 'Time between swing animations'
-	})
-	AttackSpeed = Killaura:CreateSlider({
-		Name = "Attack speed",
-		Min = 0,
-		Max = 1,
-		Decimal = 100,
-		Default = 0,
-		Suffix = function(Val: number)
-			return Val == 1 and "second" or "seconds"
-		end
-	})
-	HighHitreg = Killaura:CreateToggle({
-		Name = "High hitreg",
-		Default = true,
-		Function = function(Callback: boolean)
-			GhostDelay, GhostHold, GhostStep, GhostCount, GhostWindow = 0, 0, 0, 0, 0
-			table.clear(GhostPending)
-			table.clear(HitPending)
-			table.clear(TransitSamples)
-			table.clear(TransitRecent)
-			HitregTiming.Spread = 0
-			HitregTiming.Peak = 0
-			HitregTiming.PeakUntil = 0
-			HitDeadline, TransitMin, ConfirmMin = 0, nil, nil
-		end,
-		Tooltip = 'Times your hits more precisely'
-	})
-	local LoadHighHitreg, SaveHighHitreg = HighHitreg.Load, HighHitreg.Save
-	function HighHitreg:Load(Data)
-		if Data.Version ~= 1 then
-			Data = table.clone(Data)
-			Data.Enabled = true
-		end
-	
-		LoadHighHitreg(self, Data)
-	end
-	
-	function HighHitreg:Save(Data)
-		SaveHighHitreg(self, Data)
-		Data[self.Name].Version = 1
-	end
-	Hitreg = {Value = "Stable"}
-	MaxTargets = Killaura:CreateSlider({
-		Name = "Max targets",
-		Min = 1,
-		Max = 5,
-		Default = 5
-	})
-	Sort = Killaura:CreateDropdown({
-		Name = "Target Mode",
-		List = Methods
-	})
-	FastHits = Killaura:CreateGroup({
-		Name = "Fast Hits",
-		Default = false,
-		Tooltip = 'Mixes projectiles in with your hits for more damage',
-		Function = function(Callback)
-			if Whitelist then Whitelist.Object.Visible = Callback end
-			if AlsoUse then AlsoUse.Object.Visible = Callback end
-			if Legit then Legit.Object.Visible = Callback end
-			if FireRate then FireRate.Object.Visible = Callback end
-		end
-	})
-	Whitelist = FastHits:CreateTextList({
-		Name = "Projectiles",
-		Default = {"arrow", "snowball"},
-		Darker = true,
-		Visible = false,
-		Tooltip = 'Projectiles to use'
-	})
-	AlsoUse = FastHits:CreateMultiDropdown({
-		Name = "Also use",
-		List = {"Sophia", "Whim", "Nazar", "Umeko", "Lasso", "Fireball", "Gloop"},
-		Default = {},
-		Darker = true,
-		Visible = false,
-		Tooltip = 'Extra weapons to fire as well'
-	})
-	Legit = FastHits:CreateToggle({
-		Name = "Legit Switch",
-		Darker = true,
-		Visible = false
-	})
-	FireRate = FastHits:CreateSlider({
-		Name = "Fire rate",
-		Suffix = "seconds",
-		Min = 0,
-		Max = 2,
-		Decimal = 100,
-		Darker = true,
-		Visible = false,
-		Default = 0.05
-	})
-	ContinueSwing = Killaura:CreateTwoSlider({
-		Name = "Continue swing",
-		Min = 0,
-		Max = 1000,
-		DefaultMin = 0,
-		DefaultMax = 0,
-		Darker = true,
-		Tooltip = 'Keeps the swing animation going briefly after you stop targeting'
-	})
-	Mouse = Killaura:CreateToggle({Name = "Require mouse down"})
-	AFKCheck = Killaura:CreateToggle({
-		Name = "AFK check",
-		Tooltip = 'Stops attacking while you are away from your keyboard and mouse'
-	})
-	Attackable = Killaura:CreateToggle({Name = "Attackable check"})
-	Swing = Killaura:CreateToggle({Name = "No Swing"})
-	GUI = Killaura:CreateToggle({Name = "GUI check"})
-	local ShowTargetGroup = Killaura:CreateGroup({
-		Name = "Show target",
-		Function = function(Callback: boolean)
-			if vape.ThreadFix then
-				setthreadidentity(8)
-			end
-			if vape.ThreadFix then
-				setthreadidentity(8)
-			end
-			if vape.ThreadFix then
-				setthreadidentity(8)
-			end
-			if vape.ThreadFix then
-				setthreadidentity(8)
-			end
-			if vape.ThreadFix then
-				setthreadidentity(8)
-			end
-			if Callback then
-				for i: number = 1, 10 do
-					if vape.ThreadFix then
-						setthreadidentity(8)
-					end
-					local Box: BoxHandleAdornment = Instance.new("BoxHandleAdornment")
-					if vape.ThreadFix then
-						setthreadidentity(8)
-					end
-					Box.Adornee = nil
-					if vape.ThreadFix then
-						setthreadidentity(8)
-					end
-					Box.AlwaysOnTop = true
-					if vape.ThreadFix then
-						setthreadidentity(8)
-					end
-					Box.Size = Vector3.zero
-					if vape.ThreadFix then
-						setthreadidentity(8)
-					end
-					Box.CFrame = CFrame.new(0, -0.5, 0)
-					if vape.ThreadFix then
-						setthreadidentity(8)
-					end
-					Box.ZIndex = 0
-					if vape.ThreadFix then
-						setthreadidentity(8)
-					end
-					Box.Parent = vape.gui
-					Boxes[i] = Box
-				end
-			else
-				for _, v: BoxHandleAdornment in Boxes do
-					if vape.ThreadFix then
-						setthreadidentity(8)
-					end
-					v:Destroy()
-				end
-				table.clear(Boxes)
-			end
-		end
-	})
-	local EasingStyles: {string} = {"Bounce"}
-	for _, v: EnumItem in Enum.EasingStyle:GetEnumItems() do
-		if not table.find(EasingStyles, v.Name) then
-			table.insert(EasingStyles, v.Name)
-		end
-	end
-	BoxAttackTween = ShowTargetGroup:CreateDropdown({
-		Name = "Box Animation",
-		List = EasingStyles,
-		Darker = true
-	})
-	BoxAttackSpeed = ShowTargetGroup:CreateSlider({
-		Name = "Start Animation Speed",
-		Min = 0,
-		Max = 10,
-		Default = 0.9,
-		Decimal = 30,
-		Darker = true
-	})
-	BoxAttackSpeedEnd = ShowTargetGroup:CreateSlider({
-		Name = "End Animation Speed",
-		Min = 0,
-		Max = 10,
-		Default = 1.4,
-		Decimal = 30,
-		Darker = true
-	})
-	BoxSwingColor = ShowTargetGroup:CreateColorSlider({
-		Name = "Target Color",
-		Darker = true,
-		DefaultHue = 0.6,
-		DefaultOpacity = 0.5
-	})
-	BoxAttackColor = ShowTargetGroup:CreateColorSlider({
-		Name = "Attack Color",
-		Darker = true,
-		DefaultOpacity = 0.5
-	})
-	local TargetParticlesGroup = Killaura:CreateGroup({
-		Name = "Target particles",
-		Function = function(Callback: boolean)
-			if vape.ThreadFix then
-				setthreadidentity(8)
-			end
-			if Callback then
-				for i: number = 1, 10 do
-					if vape.ThreadFix then
-						setthreadidentity(8)
-					end
-					local Part: Part = Instance.new("Part")
-					if vape.ThreadFix then
-						setthreadidentity(8)
-					end
-					Part.Size = Vector3.new(2, 4, 2)
-					Part.Anchored = true
-					Part.CanCollide = false
-					Part.Transparency = 1
-					Part.CanQuery = false
-					if vape.ThreadFix then
-						setthreadidentity(8)
-					end
-					Part.Parent = Killaura.Enabled and Camera or nil
-					if vape.ThreadFix then
-						setthreadidentity(8)
-					end
-					local Emitter: ParticleEmitter = Instance.new("ParticleEmitter")
-					if vape.ThreadFix then
-						setthreadidentity(8)
-					end
-					Emitter.Brightness = 1.5
-					Emitter.Size = NumberSequence.new(ParticleSize.Value)
-					Emitter.Shape = Enum.ParticleEmitterShape.Sphere
-					Emitter.Texture = ParticleTexture.Value
-					Emitter.Transparency = NumberSequence.new(0)
-					Emitter.Lifetime = NumberRange.new(0.4)
-					Emitter.Speed = NumberRange.new(16)
-					Emitter.Rate = 128
-					Emitter.Drag = 16
-					Emitter.ShapePartial = 1
-					Emitter.Color = ColorSequence.new({
-						ColorSequenceKeypoint.new(0, Color3.fromHSV(ParticleColor1.Hue, ParticleColor1.Sat, ParticleColor1.Value)),
-						ColorSequenceKeypoint.new(1, Color3.fromHSV(ParticleColor2.Hue, ParticleColor2.Sat, ParticleColor2.Value))
-					})
-					if vape.ThreadFix then
-						setthreadidentity(8)
-					end
-					Emitter.Parent = Part
-					Particles[i] = Part
-				end
-			else
-				for _, v: Part in Particles do
-					if vape.ThreadFix then
-						setthreadidentity(8)
-					end
-					v:Destroy()
-				end
-				table.clear(Particles)
-			end
-		end
-	})
-	ParticleTexture = TargetParticlesGroup:CreateTextBox({
-		Name = "Texture",
-		Function = function()
-			for _, v: Part in Particles do
-				if vape.ThreadFix then
-					setthreadidentity(8)
-				end
-				v.ParticleEmitter.Texture = ParticleTexture.Value
-			end
-		end,
-		Default = "rbxassetid://14736249347",
-		Darker = true
-	})
-	ParticleColor1 = TargetParticlesGroup:CreateColorSlider({
-		Name = "Color Begin",
-		Function = function(Hue: number, Sat: number, Val: number)
-			for _, v: Part in Particles do
-				if vape.ThreadFix then
-					setthreadidentity(8)
-				end
-				v.ParticleEmitter.Color = ColorSequence.new({
-					ColorSequenceKeypoint.new(0, Color3.fromHSV(Hue, Sat, Val)),
-					ColorSequenceKeypoint.new(1, Color3.fromHSV(ParticleColor2.Hue, ParticleColor2.Sat, ParticleColor2.Value))
-				})
-			end
-		end,
-		Darker = true
-	})
-	ParticleColor2 = TargetParticlesGroup:CreateColorSlider({
-		Name = "Color End",
-		Function = function(Hue: number, Sat: number, Val: number)
-			for _, v: Part in Particles do
-				if vape.ThreadFix then
-					setthreadidentity(8)
-				end
-				v.ParticleEmitter.Color = ColorSequence.new({
-					ColorSequenceKeypoint.new(0, Color3.fromHSV(ParticleColor1.Hue, ParticleColor1.Sat, ParticleColor1.Value)),
-					ColorSequenceKeypoint.new(1, Color3.fromHSV(Hue, Sat, Val))
-				})
-			end
-		end,
-		Darker = true
-	})
-	ParticleSize = TargetParticlesGroup:CreateSlider({
-		Name = "Size",
-		Min = 0,
-		Max = 1,
-		Decimal = 100,
-		Function = function(Val: number)
-			for _, v: Part in Particles do
-				if vape.ThreadFix then
-					setthreadidentity(8)
-				end
-				v.ParticleEmitter.Size = NumberSequence.new(Val)
-			end
-		end,
-		Default = 0.2,
-		Darker = true
-	})
-	Face = Killaura:CreateToggle({Name = "Face target"})
-	Animation = Killaura:CreateGroup({
-		Name = "Custom Animation",
-		Function = function(Callback: boolean)
-			if vape.ThreadFix then
-				setthreadidentity(8)
-			end
-			if Killaura.Enabled then
-				Killaura:Toggle()
-				Killaura:Toggle()
-			end
-		end
-	})
-	local AnimationNames: {string} = {}
-	for Name: string in Animations do
-		if Name ~= "Normal" then
-			table.insert(AnimationNames, Name)
-		end
-	end
-	table.sort(AnimationNames)
-	table.insert(AnimationNames, 1, "Normal")
-	AnimationMode = Animation:CreateDropdown({
-		Name = "Animation Mode",
-		List = AnimationNames,
-		Darker = true
-	})
-	AnimationSpeed = Animation:CreateSlider({
-		Name = "Animation Speed",
-		Min = 0,
-		Max = 2,
-		Default = 1,
-		Decimal = 10,
-		Darker = true
-	})
-	AnimationTween = Animation:CreateToggle({
-		Name = "No Tween",
-		Darker = true
-	})
-	Limit = Killaura:CreateToggle({
-		Name = "Limit to items",
-		Function = function(Callback: boolean)
-			if UserInputService.TouchEnabled and Killaura.Enabled then
-				pcall(function()
-					LocalPlayer.PlayerGui.MobileUI["2"].Visible = Callback
-				end)
-			end
-		end,
-		Tooltip = 'Only works while holding the item it uses'
-	})
-	LegitAura = Killaura:CreateToggle({
-		Name = "Swing only",
-		Tooltip = "Only attacks while swinging manually"
-	})
-end, loadTrace)
-		if not loadOk then
-			notif('NYX', 'CatKillAura failed to load: '..tostring(loadErr), 15, 'alert')
-		end
 	end)
 						
 run(function()
