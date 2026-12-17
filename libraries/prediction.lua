@@ -379,6 +379,7 @@ local function reset_move(core, track, pos, vel, t2, spawn_t)
 	table.clear(track)
 	track.jumpVelocity = hop_vel
 	track.assembly = vel
+	track.lastMoving = (vel * flat_mask).Magnitude > 2 and t2 or nil
 	track.damageTime = get_attribute(core, 'LastDamageTakenTime')
 	track.knockbackMark = kb_mark
 	track.knockbackMultiplier = kb_multiplier
@@ -1113,6 +1114,9 @@ local get_foe_move = function(core, pos, vel, inair, plr_grav)
 		track.stableVelocity = now_vel
 		track.knockbackImpulse = nil
 	end
+	if assembly_flat.Magnitude > 2 then
+		track.lastMoving = t2
+	end
 	track.assembly = vel
 	track.acceleration = accel
 	track.damageTime = damage_t
@@ -1307,6 +1311,11 @@ end
 local function get_key_route(track, now2)
 	local inputs = track and track.inputs
 	if not inputs or #inputs == 0 or now2 - (track.inputTime or -math.huge) > key_fresh then
+		return nil
+	end
+
+	-- A constant zero MoveDirection provides no input history. Use observed motion.
+	if #inputs == 1 and inputs[1].move.Magnitude <= epsilon then
 		return nil
 	end
 
@@ -1550,7 +1559,8 @@ local cover_lift = 2
 local aim_lift = 0.5
 local TERMINAL_FALL = 150
 
-aimlib.SolveTrajectory = function(from2, shot_spd, grav, foe_pos, foe_vel, plr_grav, plr_tall, plr_hop, cast, foe_inair, foe_core_pos, foe_core, lo_t, strict)
+local function solve_trajectory(from2, shot_spd, grav, foe_pos, foe_vel, plr_grav, plr_tall, plr_hop, cast, foe_inair, foe_core_pos, foe_core, lo_t, strict, options)
+	local timed = options and options.RequireIntercept
 	resolve_rounds()
 	foe_vel = foe_vel or Vector3.zero
 	shot_spd = tonumber(shot_spd) or 0
@@ -1573,7 +1583,7 @@ aimlib.SolveTrajectory = function(from2, shot_spd, grav, foe_pos, foe_vel, plr_g
 		local track = foe_core and foe_move[foe_core]
 		local last_answer = track and track.lastSolution
 		local now_pos = typeof(foe_core) == 'Instance' and foe_core:IsA('BasePart') and foe_core.Position
-		if last_answer
+		if last_answer and not timed
 			and valid_vector(from2)
 			and valid_vector(now_pos)
 			and workspace:GetServerTimeNow() - last_answer.time < 0.08
@@ -1612,6 +1622,20 @@ aimlib.SolveTrajectory = function(from2, shot_spd, grav, foe_pos, foe_vel, plr_g
 	foe_core_pos = move.position
 	foe_pos = foe_core_pos + foe_shift
 	foe_vel = move.velocity
+	local stopped = false
+	if timed and move.state and not move.knockback and not move.flying then
+		local track = move.state
+		-- Averaging vertical speed across a jump biases it upward under gravity.
+		if foe_inair and plr_grav > 0 then
+			foe_vel = Vector3.new(foe_vel.X, track.assembly.Y, foe_vel.Z)
+		end
+		-- A measured stop supersedes history from the preceding run. Keep
+		-- displacement tracking for entities that never provide velocity.
+		if track.lastMoving and track.time - track.lastMoving <= key_fresh and (track.assembly * flat_mask).Magnitude < 0.1 then
+			stopped = true
+			foe_vel = Vector3.new(0, foe_vel.Y, 0)
+		end
+	end
 	local answer_foe_pos = foe_core_pos
 	local seen_pos, seen_vel = foe_pos, foe_vel
 	if leftover_count >= 8 then
@@ -1632,7 +1656,7 @@ aimlib.SolveTrajectory = function(from2, shot_spd, grav, foe_pos, foe_vel, plr_g
 	if plr_grav > 0 and (foe_inair or foe_vel.Y < -1) and not move.flying then
 		foe_accel = Vector3.new(0, -plr_grav, 0)
 	end
-	local flat_accel = move.acceleration
+	local flat_accel = stopped and Vector3.zero or move.acceleration
 	local flat_vel = foe_vel * flat_mask
 	local stop_t
 	if flat_accel.Magnitude > epsilon and flat_vel.Magnitude > epsilon then
@@ -1645,7 +1669,7 @@ aimlib.SolveTrajectory = function(from2, shot_spd, grav, foe_pos, foe_vel, plr_g
 	end
 
 	local zig_mid, zig_left, zig_vel
-	if move.strafeHalf and (move.strafeSeen or 0) >= 2 then
+	if not stopped and move.strafeHalf and (move.strafeSeen or 0) >= 2 then
 		if flat_vel.Magnitude > 4 then
 			zig_mid, zig_vel = move.strafeHalf, flat_vel
 		elseif move.strafeDirection and (move.strafeSpeed or 0) > 4 then
@@ -1700,6 +1724,7 @@ aimlib.SolveTrajectory = function(from2, shot_spd, grav, foe_pos, foe_vel, plr_g
 		end
 	end
 
+	local key_route = not stopped and not move.knockback and not move.flying and get_key_route(move.state, workspace:GetServerTimeNow())
 	local ground_y2, landing_t, ground_limit
 	if plr_tall > 0 then
 		local ground_y = trace_ground(foe_core_pos, cast, foe_core)
@@ -1730,12 +1755,11 @@ aimlib.SolveTrajectory = function(from2, shot_spd, grav, foe_pos, foe_vel, plr_g
 		if ground_y and (foe_accel.Y < 0 or hop_vel) and not move.flying then
 			local landing, grounded = calc_landing_t(foe_core_pos.Y, ground_y + plr_tall, foe_vel.Y, plr_grav)
 			local flat = foe_vel * flat_mask
-			local ground_route = not move.knockback and not move.flying and get_key_route(move.state, workspace:GetServerTimeNow())
 			if landing and flat.Magnitude * landing > 2 then
 				local settled
 				for step = 1, 4 do
 					local one_t = landing * (step / 4)
-					local one_ground = trace_ground(foe_core_pos + (ground_route and key_displacement(ground_route, one_t) or flat * one_t), cast, foe_core)
+					local one_ground = trace_ground(foe_core_pos + (key_route and key_displacement(key_route, one_t) or flat * one_t), cast, foe_core)
 					if one_ground then
 						local tall = foe_core_pos.Y + foe_vel.Y * one_t - plr_grav * (0.5 * one_t * one_t)
 						if tall <= one_ground + plr_tall then
@@ -1751,7 +1775,7 @@ aimlib.SolveTrajectory = function(from2, shot_spd, grav, foe_pos, foe_vel, plr_g
 				end
 
 				if not settled then
-					local drifted = trace_ground(foe_core_pos + (ground_route and key_displacement(ground_route, landing) or flat * landing), cast, foe_core)
+					local drifted = trace_ground(foe_core_pos + (key_route and key_displacement(key_route, landing) or flat * landing), cast, foe_core)
 					if drifted and math.abs(drifted - ground_y) > epsilon then
 						ground_y = drifted
 						landing, grounded = calc_landing_t(foe_core_pos.Y, ground_y + plr_tall, foe_vel.Y, plr_grav)
@@ -1785,18 +1809,17 @@ aimlib.SolveTrajectory = function(from2, shot_spd, grav, foe_pos, foe_vel, plr_g
 	end
 
 	if ground_y2 and (hop_vel or foe_inair) and not move.flying then
-		if body_aim then
+		if body_aim and not (options and options.PreserveHeight) then
 			ground_y2 += cover_lift - foe_shift.Y
 		end
 		hop_vel = nil
 	end
 
-	local lag = aimlib.getlag() + (move.stale or 0)
+	local lag = aimlib.getlag() * (options and options.LatencyScale or 1) + (move.stale or 0)
 	local shot_accel = Vector3.new(0, -grav, 0)
 	local pos_at_t
 	local t2
-	local rhythm = move.state and move.state.pattern
-	local key_route = not move.knockback and not move.flying and get_key_route(move.state, workspace:GetServerTimeNow())
+	local rhythm = not stopped and move.state and move.state.pattern
 	if move.knockback and move.impulse and move.knockbackBase then
 		local base_pos = foe_pos
 		local base_vel = move.knockbackBase
@@ -2164,7 +2187,7 @@ aimlib.SolveTrajectory = function(from2, shot_spd, grav, foe_pos, foe_vel, plr_g
 	end
 
 	local last_answer = move.state and move.state.lastSolution
-	if last_answer
+	if last_answer and not timed
 		and not move.changed
 		and not move.knockback
 		and workspace:GetServerTimeNow() - last_answer.time < 0.08
@@ -2196,8 +2219,12 @@ aimlib.GetLatencyLead = function()
 	return math.clamp(aimlib.getlag() * 0.5 + 0.04, 0.02, 0.35)
 end
 
-local inner_solve = aimlib.SolveTrajectory
-aimlib.SolveTrajectory = function(from, spd, grav, foe_pos, foe_vel, plr_grav, tall, hop, cast, inair, core_pos, core, lo_t, strict, ...)
+aimlib.SolveTrajectory = function(from, spd, grav, foe_pos, foe_vel, plr_grav, tall, hop, cast, inair, core_pos, core, lo_t, strict, options)
+	-- A timed intercept must use the ground-aware solver, without the free-fall
+	-- shortcut, a cached launch from another origin, or an untimed direct aim.
+	if type(options) == 'table' and options.RequireIntercept then
+		return solve_trajectory(from, spd, grav, foe_pos, foe_vel, plr_grav, tall, hop, cast, inair, core_pos, core, lo_t, true, options)
+	end
 	spd = tonumber(spd) or 0
 	if spd > 0 and typeof(from) == 'Vector3' and typeof(foe_pos) == 'Vector3' and typeof(foe_vel) == 'Vector3' and foe_vel.Y < -2 and inair ~= false then
 		local below = aimlib.Raycast(foe_pos - Vector3.new(0, 4, 0), Vector3.new(0, -400, 0), cast)
@@ -2229,9 +2256,9 @@ aimlib.SolveTrajectory = function(from, spd, grav, foe_pos, foe_vel, plr_grav, t
 			return aim, spot, t
 		end
 	end
-	local res = table.pack(inner_solve(from, spd, grav, foe_pos, foe_vel, plr_grav, tall, hop, cast, inair, core_pos, core, lo_t, strict, ...))
+	local res = table.pack(solve_trajectory(from, spd, grav, foe_pos, foe_vel, plr_grav, tall, hop, cast, inair, core_pos, core, lo_t, strict))
 	if strict and res[1] == nil then
-		res = table.pack(inner_solve(from, spd, grav, foe_pos, foe_vel, plr_grav, tall, hop, cast, inair, core_pos, core, lo_t, false, ...))
+		res = table.pack(solve_trajectory(from, spd, grav, foe_pos, foe_vel, plr_grav, tall, hop, cast, inair, core_pos, core, lo_t, false))
 	end
 	return table.unpack(res, 1, res.n)
 end

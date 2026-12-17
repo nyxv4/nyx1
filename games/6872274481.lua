@@ -4671,8 +4671,6 @@ end
 	local namecall
 	local namecallHooked = false
 	local lockedRandomPart
-	local _saVelHistory = {}
-	local _saVelStamp = {}
 	local fovCircle
 	local fovColour
 	local fovThickness
@@ -4711,7 +4709,8 @@ end
 	end
 
 	local function getMousePosition()
-		if inputService.TouchEnabled then
+		if circleLibrary and circleLibrary.Center then return circleLibrary.Center() end
+		if inputService.TouchEnabled and not inputService.MouseEnabled then
 			return gameCamera.ViewportSize / 2
 		end
 		return inputService:GetMouseLocation()
@@ -4901,10 +4900,7 @@ end
 			rayCheck.FilterDescendantsInstances = map and {map} or {}
 		end
 
-		if not (circleLibrary and circleLibrary.Center) then
-			diagReason = 'the FOV circle library is unavailable'
-			return
-		end
+		-- EntityMouse already checks the viewport and radius using MouseOrigin.
 		local plr = entitylib.EntityMouse({
 			Part = 'RootPart',
 			Range = FOV.Value,
@@ -4914,10 +4910,9 @@ end
 			Priority = Targets.Priority and Targets.Priority.Value,
 			Wallcheck = Targets.Walls.Enabled,
 			Sort = sasortmethods[SortMethod.Value or 'Cursor'],
-			MouseOrigin = circleLibrary.Center(),
+			MouseOrigin = getMousePosition(),
 			Origin = origin
 		})
-		if plr and not circleLibrary.ContainsEntity(plr, FOV.Value) then plr = nil end
 		if not plr then
 			diagReason = 'no target inside the FOV circle'
 			return
@@ -4949,25 +4944,22 @@ end
 
 		local pearl = projType == 'telepearl'
 		local rawVel = pearl and Vector3.zero or (plr.RootPart.AssemblyLinearVelocity or plr.RootPart.Velocity or Vector3.zero)
-		local _velKey = tostring(plr)
-		local _velNow = tick()
-		if not _saVelHistory[_velKey] or (_velNow - (_saVelStamp[_velKey] or 0)) > 0.15 then
-			_saVelHistory[_velKey] = rawVel
-		else
-			_saVelHistory[_velKey] = _saVelHistory[_velKey]:Lerp(rawVel, 0.35)
-		end
-		_saVelStamp[_velKey] = _velNow
-
-		local foeVel = pearl and Vector3.zero or _saVelHistory[_velKey] or rawVel
 		local foeInAir = (plr.Humanoid and plr.Humanoid.FloorMaterial == Enum.Material.Air) or math.abs(rawVel.Y) > 0.01
 
+		-- Observe already filters velocity. Keep the projectile speed and gravity physical.
+		local options = {
+			RequireIntercept = true,
+			PreserveHeight = true,
+			LatencyScale = Prediction and Prediction.Value or 1
+		}
+		local lifetime = tonumber(meta.predictionLifetimeSec) or tonumber(meta.lifetimeSec) or 3
 		local function solveAt(part)
-			return prediction.SolveTrajectory(
+			local aim, _, flight = prediction.SolveTrajectory(
 				origin,
-				sendSpeed * (Prediction and Prediction.Value or 1),
+				sendSpeed,
 				gravity,
 				part.Position,
-				foeVel,
+				rawVel,
 				playerGravity,
 				plr.HipHeight,
 				plr.Jumping and 42.6 or nil,
@@ -4977,36 +4969,38 @@ end
 				plr.RootPart,
 				nil,
 				true,
-				TargetPart.Value ~= 'Dynamic' or isHeadshotDynamic(projType)
+				options
 			)
+			if not aim or not flight or not (flight > 0 and flight < math.huge) then
+				diagReason = 'no ballistic solution to '..diagTarget
+				return
+			end
+			if flight > lifetime then
+				diagReason = string.format('the %.2fs flight is longer than the %.2fs lifetime', flight, lifetime)
+				return
+			end
+			local direction = aim - origin
+			if not (direction.Magnitude > 1e-6 and direction.Magnitude < math.huge) then
+				diagReason = 'invalid direction to '..diagTarget
+				return
+			end
+			return direction.Unit * sendSpeed, flight
 		end
 
-		local calc, _, travelTime = solveAt(targetPart)
-		if not calc and targetPart ~= plr.RootPart then
-			targetPart = plr.RootPart
-			calc, _, travelTime = solveAt(targetPart)
+		local launch, travelTime = solveAt(targetPart)
+		if not launch and targetPart ~= plr.RootPart then
+			launch, travelTime = solveAt(plr.RootPart)
 		end
-		if not calc then
-			diagReason = 'no ballistic solution to '..diagTarget
-			return
-		end
-
-		local lifetime = tonumber(meta.predictionLifetimeSec) or tonumber(meta.lifetimeSec) or 3
-		if travelTime and travelTime > lifetime then
-			diagReason = string.format('the %.2fs flight is longer than the %.2fs lifetime', travelTime, lifetime)
-			return
-		end
+		if not launch then return end
 
 		if targetinfo and targetinfo.Targets then
 			targetinfo.Targets[plr] = tick() + 1
 		end
-		if travelTime then
-			store.hitchance.SilentAim = {Value = getHitChance(plr, travelTime), Clock = tick()}
-		end
+		store.hitchance.SilentAim = {Value = getHitChance(plr, travelTime), Clock = tick()}
 
 		diagReason = 'redirected at '..tostring(diagTarget)
-		diagShot = string.format('%.0f studs/s', sendSpeed)..(sendDraw and string.format(' with a %.2fs draw', sendDraw) or '')
-		return CFrame.lookAt(origin, calc).LookVector * sendSpeed, velocityIndex, sendDraw
+		diagShot = string.format('%.0f studs/s, %.2fs flight', sendSpeed, travelTime)..(sendDraw and string.format(' with a %.2fs draw', sendDraw) or '')
+		return launch, velocityIndex, sendDraw
 	end
 
 	local function redirectShot(args)
@@ -5225,8 +5219,6 @@ end
 				end
 			else
 				lockedRandomPart = nil
-				table.clear(_saVelHistory)
-				table.clear(_saVelStamp)
 				runFOVCircle(false)
 			end
 		end
@@ -5258,6 +5250,7 @@ end
 
 	Prediction = SilentAim:CreateSlider({
 		Name = 'Prediction',
+		Tooltip = 'Scales network delay compensation. 1 uses measured delay. Higher values add more lead.',
 		Min = 0.1,
 		Max = 2,
 		Default = 1,
