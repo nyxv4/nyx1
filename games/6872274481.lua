@@ -7464,8 +7464,8 @@ run(function()
 	local ParticleColor1
 	local ParticleColor2
 	local ParticleSize
-	local Boxes, BoxData, Particles, ParticleShown = {}, {}, {}, {}
-	local ParkedPosition = Vector3.new(9e9, 9e9, 9e9)
+	local MAX_TARGETS = 5
+	local Boxes, Particles = {}, {}
 	local attacked = {}
 	local kaDbgPath = 'nyx_killaura_debug.txt'
 	local kaDbgBuf = {}
@@ -7487,7 +7487,7 @@ run(function()
 	local lastTargetTime = 0
 	local lastAnimTime = 0 -- Track when last animation was played to prevent doubling
 	local lastSwingAnim = 0 -- Gate for the real sword swing so it runs at the sword's own speed
-	local anims, AnimDelay, AnimTween, armC0 = vape.Libraries.auraanims, tick()
+	local anims, AnimDelay = vape.Libraries.auraanims, tick()
 	local FROZEN_THRESHOLD = 10
 	local HIT_PERIOD = 0.296 -- fallback only; the real period comes from SwordTiming.resolvePeriod
 	local SERVER_FLOOR = 0.292
@@ -9303,45 +9303,205 @@ run(function()
 		return true
 	end
 
-	local function updateAuraVisuals(list)
-		for i, v in Boxes do
-			if BoxData[v] == nil and list[i] then
-				v.Size = Vector3.zero
-				local tween = tweenService:Create(v, TweenInfo.new(BoxAttackSpeed.Value, Enum.EasingStyle[BoxAttackTween.Value]), {
-					Size = Vector3.new(4, 6, 4)
-				})
-				tween:Play()
-			elseif BoxData[v] and not list[i] then
-				local tween = tweenService:Create(v, TweenInfo.new(BoxAttackSpeedEnd.Value, Enum.EasingStyle[BoxAttackTween.Value]), {
-					Size = Vector3.zero
-				})
-				tween:Play()
-			end
-			BoxData[v] = list[i] or nil
+	local function createAuraVisuals()
+		local visuals = {PreserveSwordIcon = true}
 
-			if list[i] then
-				v.Adornee = list[i].Entity.RootPart
-				v.Color3 = Color3.fromHSV(list[i].Check.Hue, list[i].Check.Sat, list[i].Check.Value)
-				v.Transparency = 1 - list[i].Check.Opacity
-			else
-				v.Adornee = nil
+		local function cancelBoxTween(slot)
+			local tween = slot.Tween
+			if tween then
+				slot.Tween = nil
+				tween:Cancel()
+				tween:Destroy()
 			end
 		end
 
-		for i, v in Particles do
-			if list[i] and list[i].Entity.RootPart then
-				v.Position = list[i].Entity.RootPart.Position
-				if not ParticleShown[v] then
-					v.Parent = gameCamera
-					ParticleShown[v] = true
+		function visuals.resetBox(slot)
+			cancelBoxTween(slot)
+			slot.Visible = false
+			slot.Box.Adornee = nil
+			slot.Box.Size = Vector3.zero
+		end
+
+		local function setBoxVisible(slot, visible)
+			if slot.Visible == visible then return end
+			cancelBoxTween(slot)
+			slot.Visible = visible
+			local box = slot.Box
+			local duration = (visible and BoxAttackSpeed or BoxAttackSpeedEnd).Value
+			local size = visible and Vector3.new(4, 6, 4) or Vector3.zero
+			if duration <= 0 then
+				box.Size = size
+				if not visible then box.Adornee = nil end
+				return
+			end
+
+			-- Keep the old root attached until the exit finishes. A new target can reuse this slot mid-tween.
+			local tween = tweenService:Create(box, TweenInfo.new(duration, Enum.EasingStyle[BoxAttackTween.Value]), {Size = size})
+			slot.Tween = tween
+			tween.Completed:Once(function()
+				if slot.Tween ~= tween then return end
+				slot.Tween = nil
+				if not visible then box.Adornee = nil end
+				tween:Destroy()
+			end)
+			tween:Play()
+		end
+
+		local function hideParticles(part)
+			if part.Parent then
+				part.ParticleEmitter:Clear()
+				part.Parent = nil
+			end
+		end
+
+		function visuals.update(list)
+			-- Match existing boxes before assigning new roots, so a reordered target never gets a second, fading box.
+			for i = 1, #Boxes do
+				local root = list[i] and list[i].Entity.RootPart
+				if root and Boxes[i].Box.Adornee ~= root then
+					for j, slot in Boxes do
+						if slot.Box.Adornee == root then
+							Boxes[i], Boxes[j] = slot, Boxes[i]
+							break
+						end
+					end
 				end
-			elseif ParticleShown[v] ~= false then
-				v.Position = ParkedPosition
-				v.Parent = nil
-				ParticleShown[v] = false
+			end
+
+			for i, slot in Boxes do
+				local entry = list[i]
+				local root = entry and entry.Entity.RootPart
+				local visible = root ~= nil and root.Parent ~= nil
+				if visible then
+					local tint = entry.Check
+					slot.Box.Adornee = root
+					slot.Box.Color3 = Color3.fromHSV(tint.Hue, tint.Sat, tint.Value)
+					slot.Box.Transparency = 1 - tint.Opacity
+				end
+				setBoxVisible(slot, visible)
+			end
+
+			for i, part in Particles do
+				local entry = list[i]
+				local root = entry and entry.Entity.RootPart
+				if root and root.Parent and gameCamera then
+					part.Position = root.Position
+					if part.Parent ~= gameCamera then part.Parent = gameCamera end
+				else
+					hideParticles(part)
+				end
 			end
 		end
+
+		local function getKillauraWrist()
+			local camera = gameCamera or workspace.CurrentCamera
+			local viewmodel = camera and camera:FindFirstChild('Viewmodel')
+			local rightHand = viewmodel and viewmodel:FindFirstChild('RightHand')
+			return rightHand and rightHand:FindFirstChild('RightWrist')
+		end
+
+		local wristConnection, animatedWrist, restPose, wristTween
+		local currentMode, frameIndex
+
+		local function clearWristTween()
+			if wristTween then
+				wristTween:Cancel()
+				wristTween:Destroy()
+				wristTween = nil
+			end
+		end
+
+		local function resetWrist()
+			clearWristTween()
+			if animatedWrist and animatedWrist.Parent then animatedWrist.C0 = restPose end
+			animatedWrist, restPose, currentMode, frameIndex = nil, nil, nil, nil
+		end
+
+		local function stepWristAnimation()
+			local active = Attacking and not (LegitAura and LegitAura.Enabled)
+			if not active and not animatedWrist then return end
+			local wrist = getKillauraWrist()
+			if animatedWrist and animatedWrist ~= wrist then resetWrist() end
+			if not wrist then return end
+
+			local mode = AnimationMode.Value
+			local sequence = anims[mode]
+			local playing = wristTween and wristTween.PlaybackState == Enum.PlaybackState.Playing
+			if not active or (mode ~= 'Random' and (type(sequence) ~= 'table' or #sequence == 0)) then
+				if currentMode then
+					currentMode = nil
+					clearWristTween()
+					local duration = AnimationTween.Enabled and 0.001 or 0.3
+					wristTween = tweenService:Create(wrist, TweenInfo.new(duration, Enum.EasingStyle.Exponential), {C0 = restPose})
+					wristTween:Play()
+				elseif animatedWrist and not playing then
+					resetWrist()
+				end
+				return
+			end
+			if currentMode == mode and playing then return end
+
+			clearWristTween()
+			if not animatedWrist then animatedWrist, restPose = wrist, wrist.C0 end
+			local first = currentMode == nil
+			if currentMode ~= mode then currentMode, frameIndex = mode, 1 end
+			local pose, duration
+			if mode == 'Random' then
+				-- Random has no preset frames. Leave the shared animation library untouched.
+				pose = CFrame.Angles(math.rad(math.random(1, 360)), math.rad(math.random(1, 360)), math.rad(math.random(1, 360)))
+				duration = 0.12
+			else
+				local frame = sequence[frameIndex]
+				pose, duration = frame.CFrame, frame.Time
+				frameIndex = frameIndex % #sequence + 1
+			end
+			local speed = math.max(tonumber(AnimationSpeed.Value) or 1, 0.1)
+			duration = first and (AnimationTween.Enabled and 0.001 or 0.1) or duration / speed
+			wristTween = tweenService:Create(wrist, TweenInfo.new(duration, Enum.EasingStyle.Linear), {C0 = restPose * pose})
+			wristTween:Play()
+		end
+
+		function visuals.startWristAnimation()
+			if wristConnection or (identifyexecutor and table.find({'Argon', 'Delta'}, ({identifyexecutor()})[1])) then return end
+			wristConnection = runService.Heartbeat:Connect(stepWristAnimation)
+		end
+
+		function visuals.stopWristAnimation()
+			if wristConnection then
+				wristConnection:Disconnect()
+				wristConnection = nil
+			end
+			resetWrist()
+		end
+
+		local swordIcon, originalIconVisibility
+		function visuals.updateSwordIcon()
+			if not inputService.TouchEnabled then return end
+			local icon
+			if Killaura.Enabled and not visuals.PreserveSwordIcon then
+				local gui = lplr:FindFirstChildOfClass('PlayerGui')
+				local mobile = gui and gui:FindFirstChild('MobileUI')
+				icon = mobile and mobile:FindFirstChild('2')
+				if icon and not icon:IsA('GuiObject') then icon = nil end
+			end
+			if icon ~= swordIcon then
+				if swordIcon and swordIcon.Parent then swordIcon.Visible = originalIconVisibility end
+				swordIcon = icon
+				if icon then originalIconVisibility = icon.Visible end
+			end
+			if icon then icon.Visible = Limit and Limit.Enabled or false end
+		end
+
+		function visuals.reset()
+			for _, slot in Boxes do visuals.resetBox(slot) end
+			for _, part in Particles do hideParticles(part) end
+			visuals.stopWristAnimation()
+			visuals.updateSwordIcon()
+		end
+
+		return visuals
 	end
+	local visuals = createAuraVisuals()
 
 	local function startKillauraFireLoop()
 		if killauraFireLoop then return end
@@ -9481,13 +9641,6 @@ run(function()
 		animPeriod = NORMAL_SWORD_SWING_SPEED
 	end
 
-	local function getKillauraWrist()
-		local camera = gameCamera or workspace.CurrentCamera
-		local viewmodel = camera and camera:FindFirstChild('Viewmodel')
-		local rightHand = viewmodel and viewmodel:FindFirstChild('RightHand')
-		return rightHand and rightHand:FindFirstChild('RightWrist')
-	end
-
 	Killaura = vape.Categories.Blatant:CreateModule({
 		Name = 'Killaura',
 		Function = function(callback)
@@ -9504,11 +9657,7 @@ run(function()
 				preciseRemainder = 0
 				preciseTimestamp = tick()
 
-				if inputService.TouchEnabled and not preserveSwordIcon then
-					pcall(function()
-						lplr.PlayerGui.MobileUI['2'].Visible = Limit and Limit.Enabled
-					end)
-				end
+				visuals.updateSwordIcon()
 
 				if FastHits and FastHits.Enabled then
 					startAutoShootLoop()
@@ -9520,62 +9669,7 @@ run(function()
 
 				startKillauraFireLoop()
 
-				if Animation and Animation.Enabled and not (identifyexecutor and table.find({'Argon', 'Delta'}, ({identifyexecutor()})[1])) then
-					task.spawn(function()
-						local started = false
-						repeat
-							local wrist = getKillauraWrist()
-							local mode = AnimationMode and AnimationMode.Value
-							local sequence = mode and anims[mode]
-							if not wrist or type(sequence) ~= 'table' or #sequence == 0 then
-								if AnimTween then pcall(AnimTween.Destroy, AnimTween) AnimTween = nil end
-								if wrist and armC0 then wrist.C0 = armC0 end
-								started = false
-								task.wait(0.1)
-								continue
-							end
-							if Attacking and not (LegitAura and LegitAura.Enabled) then
-								if not armC0 then armC0 = wrist.C0 end
-								local first = not started
-								started = true
-								if mode == 'Random' then
-									anims.Random = {{CFrame = CFrame.Angles(math.rad(math.random(1, 360)), math.rad(math.random(1, 360)), math.rad(math.random(1, 360))), Time = 0.12}}
-									sequence = anims.Random
-								end
-								for _, v in sequence do
-									if AnimTween then pcall(AnimTween.Destroy, AnimTween) AnimTween = nil end
-									local speed = math.max(tonumber(AnimationSpeed and AnimationSpeed.Value) or 1, 0.1)
-									AnimTween = tweenService:Create(wrist, TweenInfo.new(first and (AnimationTween and AnimationTween.Enabled and 0.001 or 0.1) or (v.Time / speed), Enum.EasingStyle.Linear), {
-										C0 = armC0 * v.CFrame
-									})
-									local activeTween = AnimTween
-									activeTween:Play()
-									local waitOk = pcall(function()
-										activeTween.Completed:Wait()
-									end)
-									if not waitOk or AnimTween ~= activeTween or not wrist.Parent then
-										break
-									end
-									first = false
-									if (not Killaura.Enabled) or (not Attacking) then break end
-								end
-							elseif started then
-								started = false
-								if AnimTween then pcall(AnimTween.Destroy, AnimTween) AnimTween = nil end
-								if armC0 then
-									AnimTween = tweenService:Create(wrist, TweenInfo.new(AnimationTween and AnimationTween.Enabled and 0.001 or 0.3, Enum.EasingStyle.Exponential), {
-										C0 = armC0
-									})
-									AnimTween:Play()
-								end
-							end
-							if not started then task.wait(1 / 3.5) end
-						until (not Killaura.Enabled) or (not Animation.Enabled)
-						local wrist = getKillauraWrist()
-						if AnimTween then pcall(AnimTween.Destroy, AnimTween) AnimTween = nil end
-						if wrist and armC0 then wrist.C0 = armC0 end
-					end)
-				end
+				if Animation and Animation.Enabled then visuals.startWristAnimation() end
 
 				local _gatherCache = nil
 				local _gatherCacheTime = 0
@@ -9623,7 +9717,7 @@ run(function()
 							store.KillauraTarget = nil
 							_graceUntil = 0
 							attacked = {}
-							updateAuraVisuals(attacked)
+							visuals.update(attacked)
 							task.wait(0.3)
 							continue
 						end
@@ -9637,7 +9731,7 @@ run(function()
 							store.KillauraTarget = nil
 						end
 						attacked = {}
-						updateAuraVisuals(attacked)
+						visuals.update(attacked)
 						task.wait(0.05)
 						continue
 					end
@@ -9663,7 +9757,7 @@ run(function()
 							_graceTarget = nil
 							_graceUntil = 0
 							attacked = {}
-							updateAuraVisuals(attacked)
+							visuals.update(attacked)
 							task.wait(0.1)
 							continue
 						end
@@ -9774,7 +9868,7 @@ run(function()
 						end
 					end
 
-					updateAuraVisuals(attacked)
+					visuals.update(attacked)
 					if Face and Face.Enabled and attacked[1] and attacked[1].Entity.RootPart then
 						local faceRoot = entitylib.character and entitylib.character.RootPart
 						if faceRoot then
@@ -9792,28 +9886,12 @@ run(function()
 				store.KillauraTarget = nil
 				store.kaFiredTarget = nil
 				attacked = {}
-				table.clear(BoxData)
-				for _, box in Boxes do box.Adornee = nil box.Size = Vector3.zero end
-				for _, part in Particles do part.Parent = nil end
-				if inputService.TouchEnabled then
-					pcall(function() lplr.PlayerGui.MobileUI['2'].Visible = true end)
-				end
+				visuals.reset()
 				Attacking = false
 				getgenv().Attacking = false
 				if vapeTargetInfo and vapeTargetInfo.Targets then
 					vapeTargetInfo.Targets.Killaura = nil
 				end
-				if AnimTween then pcall(AnimTween.Destroy, AnimTween) AnimTween = nil end
-				local wrist = getKillauraWrist()
-				if wrist and armC0 then
-					pcall(function()
-						local restoreTween = tweenService:Create(wrist, TweenInfo.new(AnimationTween and AnimationTween.Enabled and 0.001 or 0.3, Enum.EasingStyle.Exponential), {
-							C0 = armC0
-						})
-						restoreTween:Play()
-					end)
-				end
-				armC0 = nil
 			end
 		end,
 	})
@@ -9822,7 +9900,8 @@ run(function()
 		local PSI = Killaura:CreateToggle({
 			Name = 'Preserve Sword Icon',
 			Function = function(callback)
-				preserveSwordIcon = callback
+				visuals.PreserveSwordIcon = callback
+				visuals.updateSwordIcon()
 			end,
 			Default = true
 		})
@@ -9881,9 +9960,10 @@ run(function()
 			if AnimationMode then AnimationMode.Object.Visible = callback end
 			if AnimationTween then AnimationTween.Object.Visible = callback end
 			if AnimationSpeed then AnimationSpeed.Object.Visible = callback end
-			if Killaura.Enabled then
-				Killaura:Toggle()
-				Killaura:Toggle()
+			if callback and Killaura.Enabled then
+				visuals.startWristAnimation()
+			else
+				visuals.stopWristAnimation()
 			end
 		end
 	})
@@ -9908,11 +9988,7 @@ run(function()
 
 	Limit = Killaura:CreateToggle({
 		Name = 'Limit to items',
-		Function = function(callback)
-			if inputService.TouchEnabled and Killaura.Enabled then
-				pcall(function() lplr.PlayerGui.MobileUI['2'].Visible = callback end)
-			end
-		end,
+		Function = visuals.updateSwordIcon,
 		Tooltip = 'checks if you got sword held out'
 	})
 	LegitAura = Killaura:CreateToggle({
@@ -10150,8 +10226,8 @@ run(function()
 	MaxTargets = Killaura:CreateSlider({
 		Name = 'Max targets',
 		Min = 1,
-		Max = 5,
-		Default = 5,
+		Max = MAX_TARGETS,
+		Default = MAX_TARGETS,
 		Tooltip = 'max amount of targets to hit at once'
 	})
 
@@ -10165,7 +10241,7 @@ run(function()
 			BoxAttackSpeed.Object.Visible = callback
 			BoxAttackSpeedEnd.Object.Visible = callback
 			if callback then
-				for i = 1, 10 do
+				for i = 1, MAX_TARGETS do
 					local box = Instance.new('BoxHandleAdornment')
 					box.Adornee = nil
 					box.AlwaysOnTop = true
@@ -10173,14 +10249,14 @@ run(function()
 					box.CFrame = CFrame.new(0, -0.5, 0)
 					box.ZIndex = 0
 					box.Parent = vape.gui
-					Boxes[i] = box
+					Boxes[i] = {Box = box, Visible = false}
 				end
 			else
-				for _, v in Boxes do
-					v:Destroy()
+				for _, slot in Boxes do
+					visuals.resetBox(slot)
+					slot.Box:Destroy()
 				end
 				table.clear(Boxes)
-				table.clear(BoxData)
 			end
 		end,
 		Tooltip = 'shows a box around each aura target (target color = in swing range, attack color = in hit range)'
@@ -10237,15 +10313,13 @@ run(function()
 			ParticleColor2.Object.Visible = callback
 			ParticleSize.Object.Visible = callback
 			if callback then
-				for i = 1, 10 do
+				for i = 1, MAX_TARGETS do
 					local part = Instance.new('Part')
 					part.Size = Vector3.new(2, 4, 2)
 					part.Anchored = true
 					part.CanCollide = false
 					part.Transparency = 1
 					part.CanQuery = false
-					part.Position = ParkedPosition
-					part.Parent = Killaura.Enabled and gameCamera or nil
 					local emitter = Instance.new('ParticleEmitter')
 					emitter.Brightness = 1.5
 					emitter.Size = NumberSequence.new(ParticleSize.Value)
@@ -10269,7 +10343,6 @@ run(function()
 					v:Destroy()
 				end
 				table.clear(Particles)
-				table.clear(ParticleShown)
 			end
 		end,
 		Tooltip = 'spawns particles on each aura target'
