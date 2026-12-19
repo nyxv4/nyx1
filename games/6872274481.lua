@@ -18215,14 +18215,13 @@ run(function()
 		return kitImageIds[key]
 	end
 
-	local function resolveKitImage(kit)
+	local function pickedKitImage(kit)
 		for key in tostring(kit or ""):lower():gmatch("[%w_]+") do
 			if key ~= "none" then
 				local image = kitImage(key)
 				if image then return image end
 			end
 		end
-		return kitImage("none") or ""
 	end
 
 	local function clearLastKitCache()
@@ -18490,7 +18489,10 @@ run(function()
 	end
 
 	local function isAvatar(obj)
-		return obj.Name == "PlayerRender" and (obj:IsA("ImageLabel") or obj:IsA("ImageButton"))
+		if not (obj:IsA("ImageLabel") or obj:IsA("ImageButton")) then return false end
+		if obj.Name == "PlayerRender" then return true end
+		local image = obj.Image:lower()
+		return image:find("type=avatarheadshot", 1, true) ~= nil or image:find("/headshot-thumbnail/", 1, true) ~= nil
 	end
 
 	local function findHost(render)
@@ -18498,12 +18500,13 @@ run(function()
 		local fallback
 		while node and node.Name ~= "MatchDraftApp" do
 			if node:IsA("GuiObject") then
-				if node.Name == "MatchDraftPlayerCard" then return node end
-				if not fallback and node:FindFirstChild("PlayerName", true) then
+				local card = node.Name == "MatchDraftPlayerCard"
+				if card or (not fallback and node:FindFirstChild("PlayerName", true)) then
 					-- A team container cannot identify a player by its first name label.
 					for _, child in node:GetDescendants() do
-						if child ~= render and isAvatar(child) then return nil end
+						if child ~= render and isAvatar(child) then return fallback end
 					end
+					if card then return node end
 					fallback = node
 				end
 			end
@@ -18547,6 +18550,49 @@ run(function()
 		local theirTeam = plr:GetAttribute("Team")
 		if not myTeam or not theirTeam then return false end
 		return myTeam ~= theirTeam
+	end
+
+	-- The small roster uses clipped rows and may share a single card across a team.
+	-- Position each badge in the draft's coordinate space so list layouts stay intact.
+	local function compactLayout(app, render, label, level)
+		local screen = app.AbsoluteSize
+		local pos = render.AbsolutePosition - app.AbsolutePosition
+		local size = render.AbsoluteSize
+		local row = math.min(size.X, size.Y)
+		if row < 10 or screen.X <= 0 or screen.Y <= 0 then return end
+		local center = pos.Y + size.Y / 2
+		local gap = math.max(2, row * 0.08)
+		local side = math.min(30, row * 0.78)
+		if pos.X < 0 or pos.X + size.X > screen.X or center < side / 2 or center + side / 2 > screen.Y then return end
+		-- Leave one avatar width for the native rank medal.
+		local x = pos.X + size.X + row + gap
+		local edge = screen.X - gap
+		if label then
+			local name = label.AbsolutePosition - app.AbsolutePosition
+			if name.X + label.AbsoluteSize.X > x and name.Y <= center and name.Y + label.AbsoluteSize.Y >= center then
+				edge = math.min(edge, name.X - gap)
+			end
+		end
+		if edge - x < side then
+			-- Near the right edge, keep the current kit on the free side of the avatar.
+			x = pos.X - side - 2 * gap
+			if x < 0 then return end
+			edge = x + side
+		end
+		local width = math.min(edge - x, side * 8)
+		local textWidth = math.min(side * 1.6, 38)
+		local showLevel = level and width >= side * 2 + textWidth + 4 * gap
+		local function place(obj, distance, length)
+			obj.Position = UDim2.fromScale(distance / width, (1 - length / side) / 2)
+			obj.Size = UDim2.fromScale(length / width, length / side)
+		end
+		return {
+			compact = true, side = side, gap = gap, place = place,
+			position = UDim2.fromScale(x / screen.X, (center - side / 2) / screen.Y),
+			size = UDim2.fromScale(width / screen.X, side / screen.Y),
+			width = width - (showLevel and textWidth + gap or 0),
+			levelWidth = showLevel and textWidth / width or nil
+		}
 	end
 
 	-- Work in card space so the badges follow UI scale and mirrored team columns.
@@ -18600,7 +18646,7 @@ run(function()
 			icon.BackgroundTransparency = 0.15
 			icon.BorderSizePixel = 0
 			icon.ScaleType = Enum.ScaleType.Fit
-			icon.ZIndex = 5
+			icon.ZIndex = overlay.ZIndex + 2
 			local corner = Instance.new("UICorner")
 			corner.CornerRadius = UDim.new(0.2, 0)
 			corner.Parent = icon
@@ -18611,14 +18657,34 @@ run(function()
 			icon.Parent = overlay
 		end
 		layout.place(icon, 0, layout.side)
-		local image = resolveKitImage(plr:GetAttribute("PlayingAsKits"))
+		local image = pickedKitImage(plr:GetAttribute("PlayingAsKits")) or pickedKitImage(plr:GetAttribute("PlayingAsKit"))
+		local pending = icon:FindFirstChild("Unpicked")
+		if layout.compact and not image then
+			-- Don't present a generic dice image or a previous kit as the current pick.
+			if not pending then
+				pending = Instance.new("TextLabel")
+				pending.Name = "Unpicked"
+				pending.Size = UDim2.fromScale(1, 1)
+				pending.BackgroundTransparency = 1
+				pending.Text = "–"
+				pending.TextColor3 = Color3.fromRGB(202, 213, 227)
+				pending.Font = Enum.Font.GothamBold
+				pending.TextScaled = true
+				pending.ZIndex = icon.ZIndex + 1
+				pending.Parent = icon
+			end
+			image = ""
+		else
+			if pending then pending:Destroy() end
+			image = image or kitImage("none") or ""
+		end
 		if icon.Image ~= image then icon.Image = image end
 	end
 
-	local function ensureLevel(overlay, plr, host, render, label, mirrored)
+	local function ensureLevel(overlay, plr, host, render, label, layout)
 		local levelLabel = overlay:FindFirstChild("aerov4KitLevel")
 		local level = plr:GetAttribute("PlayerLevel")
-		if not LevelToggle.Enabled or not level then
+		if not LevelToggle.Enabled or not level or (layout.compact and not layout.levelWidth) then
 			if levelLabel then levelLabel:Destroy() end
 			return
 		end
@@ -18630,24 +18696,29 @@ run(function()
 			levelLabel.TextScaled = true
 			levelLabel.Font = Enum.Font.GothamBold
 			levelLabel.TextStrokeTransparency = 0.25
-			levelLabel.ZIndex = 6
+			levelLabel.ZIndex = overlay.ZIndex + 3
 			levelLabel.Parent = overlay
 		end
 
+		levelLabel.Text = "[" .. tostring(level) .. "]"
+		if layout.compact then
+			levelLabel.Position = UDim2.fromScale(1 - layout.levelWidth, 0.15)
+			levelLabel.Size = UDim2.fromScale(layout.levelWidth, 0.7)
+			return
+		end
 		local w, h = host.AbsoluteSize.X, host.AbsoluteSize.Y
 		local width, height = math.min(w, h * 0.64), h * 0.23
 		local avatar = render.AbsolutePosition - host.AbsolutePosition
 		local x, y = avatar.X + (render.AbsoluteSize.X - width) / 2, avatar.Y
 		if label then
 			local pos = label.AbsolutePosition - host.AbsolutePosition
-			local beside = mirrored and pos.X - width - 3 or pos.X + label.AbsoluteSize.X + 3
+			local beside = layout.mirrored and pos.X - width - 3 or pos.X + label.AbsoluteSize.X + 3
 			if beside >= 0 and beside + width <= w then
 				x, y = beside, pos.Y + (label.AbsoluteSize.Y - height) / 2
 			end
 		end
 		levelLabel.Position = UDim2.fromScale(math.clamp(x, 0, w - width) / w, math.clamp(y, 0, h - height) / h)
 		levelLabel.Size = UDim2.fromScale(width / w, height / h)
-		levelLabel.Text = "[" .. tostring(level) .. "]"
 	end
 
 	local function createLastMatchBadge(overlay, plr, slot)
@@ -18656,7 +18727,7 @@ run(function()
 		badge:SetAttribute("UserId", plr.UserId)
 		badge:SetAttribute("Slot", slot)
 		badge.BackgroundTransparency = 1
-		badge.ZIndex = 3
+		badge.ZIndex = overlay.ZIndex + 1
 
 		local img = Instance.new("ImageLabel")
 		img.Name = "Render"
@@ -18664,7 +18735,7 @@ run(function()
 		img.BackgroundTransparency = 1
 		img.ImageTransparency = 0.15
 		img.ScaleType = Enum.ScaleType.Fit
-		img.ZIndex = 3
+		img.ZIndex = badge.ZIndex
 		img.Parent = badge
 
 		local tag = Instance.new("TextLabel")
@@ -18677,7 +18748,7 @@ run(function()
 		tag.TextColor3 = Color3.fromRGB(230, 235, 245)
 		tag.TextScaled = true
 		tag.Font = Enum.Font.GothamBold
-		tag.ZIndex = 4
+		tag.ZIndex = badge.ZIndex + 1
 		local corner = Instance.new("UICorner")
 		corner.CornerRadius = UDim.new(1, 0)
 		corner.Parent = tag
@@ -18707,7 +18778,7 @@ run(function()
 		for slot = 1, count do
 			local badge = badges[slot] or createLastMatchBadge(overlay, plr, slot)
 			local img = badge:FindFirstChild("Render")
-			local image = resolveKitImage(cached[slot])
+			local image = pickedKitImage(cached[slot]) or kitImage("none") or ""
 			if img.Image ~= image then img.Image = image end
 			layout.place(badge, layout.side + 2 * layout.gap + (slot - 1) * (size + layout.gap), size)
 		end
@@ -18789,7 +18860,7 @@ run(function()
 			badge.TextColor3 = Color3.new(1, 1, 1)
 			badge.TextScaled = true
 			badge.Font = Enum.Font.GothamBold
-			badge.ZIndex = 7
+			badge.ZIndex = icon.ZIndex + 2
 			local corner = Instance.new("UICorner")
 			corner.CornerRadius = UDim.new(1, 0)
 			corner.Parent = badge
@@ -18807,36 +18878,56 @@ run(function()
 		badge.Visible = true
 	end
 
-	local function processRender(render, seen)
+	local function processRender(render, seen, app)
+		local node = render.Parent
+		local center = render.AbsolutePosition + render.AbsoluteSize * 0.5
+		while node and node ~= app do
+			if node:IsA("GuiObject") then
+				if not node.Visible then return end
+				if node.ClipsDescendants then
+					local at = center - node.AbsolutePosition
+					if at.X < 0 or at.Y < 0 or at.X > node.AbsoluteSize.X or at.Y > node.AbsoluteSize.Y then return end
+				end
+			end
+			node = node.Parent
+		end
+		if not node then return end
 		local host = findHost(render)
-		if not host or seen[host] then return end
-		local label = host:FindFirstChild("PlayerName", true)
+		local label = host and host:FindFirstChild("PlayerName", true)
 		if label and (not label:IsA("GuiObject") or not label.Visible) then label = nil end
 		local plr = findPlayerFromRender(render, label)
 		if not isEnemy(plr) then return end
-		local layout = cardLayout(host, render, label)
+		local layout, parent
+		if not label or render.AbsoluteSize.Y <= 40 or host.AbsoluteSize.Y <= 40 then
+			parent = app
+			layout = compactLayout(app, render, label, LevelToggle.Enabled and plr:GetAttribute("PlayerLevel"))
+		else
+			parent = host
+			layout = cardLayout(host, render, label)
+		end
 		if not layout then return end
 
-		local overlay = overlays[host]
-		if not overlay or overlay.Parent ~= host or overlay:GetAttribute("UserId") ~= plr.UserId then
+		local overlay = overlays[render]
+		if not overlay or overlay.Parent ~= parent or overlay:GetAttribute("UserId") ~= plr.UserId then
 			if overlay then overlay:Destroy() end
 			overlay = Instance.new("Frame")
 			overlay.Name = "nyxKitOverlay"
 			overlay:SetAttribute("UserId", plr.UserId)
 			overlay.BackgroundTransparency = 1
-			overlay.Size = UDim2.fromScale(1, 1)
-			overlay.ZIndex = 5
-			overlay.Parent = host
-			overlays[host] = overlay
+			overlay.ZIndex = layout.compact and 100 or 5
+			overlay.Parent = parent
+			overlays[render] = overlay
 		end
+		overlay.Position = layout.position or UDim2.fromScale(0, 0)
+		overlay.Size = layout.size or UDim2.fromScale(1, 1)
 		ensureCurrentKit(overlay, plr, layout)
-		ensureLevel(overlay, plr, host, render, label, layout.mirrored)
+		ensureLevel(overlay, plr, host, render, label, layout)
 		ensureLastMatch(overlay, plr, layout)
 		if (LastKitToggle.Enabled or PartyToggle.Enabled) and lastKitCache[plr.UserId] == nil then
 			fetchLastKit(plr)
 		end
 		ensureParty(overlay, plr)
-		seen[host] = true
+		seen[render] = true
 	end
 
 	local function scanDraft(app)
@@ -18846,11 +18937,11 @@ run(function()
 		for _, obj in app:GetDescendants() do
 			if isAvatar(obj) and obj.Visible then table.insert(renders, obj) end
 		end
-		for _, render in renders do pcall(processRender, render, seen) end
-		for host, overlay in overlays do
-			if not seen[host] then
+		for _, render in renders do pcall(processRender, render, seen, app) end
+		for render, overlay in overlays do
+			if not seen[render] then
 				overlay:Destroy()
-				overlays[host] = nil
+				overlays[render] = nil
 			end
 		end
 	end

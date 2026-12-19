@@ -84,6 +84,7 @@ history[4] = {"mimic"}
 parties[2], parties[4] = {[4] = 2}, {[2] = 2}
 
 local draft = make("ScreenGui", "MatchDraftApp", gui)
+draft.AbsoluteSize, draft.AbsolutePosition = V(628, 611), V(0, 36)
 local function avatarId(id) return "rbxthumb://type=AvatarHeadShot&w=150&id=" .. id .. "&h=150" end
 local function card(p, kind, x)
 	local host = make("Frame", "MatchDraftPlayerCard", draft)
@@ -239,6 +240,99 @@ scan(draft)
 assert(empty(a) and icon(b), "removed avatar left stale badges")
 clear()
 assert(empty(b) and a.ClipsDescendants and b.ClipsDescendants, "cleanup")
+
+-- Compact draft, four avatars in one column without PlayerName labels.
+-- The rank sits immediately to the right of the 24px avatar.
+local column = make("Frame", "MatchDraftPlayerCard", draft)
+column.AbsolutePosition, column.AbsoluteSize = V(486, 129), V(48, 96)
+column.ClipsDescendants = true
+make("UIListLayout", "List", column)
+local compactPlayers = {enemy, other, addPlayer("East", 5, "Blue", "mimic"), addPlayer("West2", 6, "Blue", nil)}
+compactPlayers[4]:SetAttribute("PlayingAsKit", "elk_master")
+history[5], history[6] = {"mimic"}, {"elk_master"}
+local rows = {}
+for i, p in compactPlayers do
+	local row = make("Frame", "Row" .. i, column)
+	row.AbsoluteSize, row.AbsolutePosition = V(48, 24), V(486, 129 + (i - 1) * 24)
+	row.ClipsDescendants = true
+	local img = make(i == 1 and "ImageButton" or "ImageLabel", "PlayerRender", row)
+	img.AbsoluteSize, img.AbsolutePosition = V(24, 24), row.AbsolutePosition
+	img.Image = avatarId(p.UserId)
+	rows[i] = img
+end
+local function compactOverlays()
+	local results, count = {}, 0
+	for _, obj in draft:GetChildren() do
+		if obj.Name == "nyxKitOverlay" then
+			local uid = obj:GetAttribute("UserId")
+			assert(not results[uid], "multiple badges for a compact row")
+			results[uid], count = obj, count + 1
+		end
+	end
+	return results, count
+end
+local function rect(parent, obj)
+	local pos, size = obj.Position, obj.Size
+	return {
+		x = parent.x + pos.X.Scale * parent.w + pos.X.Offset,
+		y = parent.y + pos.Y.Scale * parent.h + pos.Y.Offset,
+		w = size.X.Scale * parent.w + size.X.Offset,
+		h = size.Y.Scale * parent.h + size.Y.Offset
+	}
+end
+options["last match count"].Value = 5
+for _, name in {"MatchDraftPlayerCard", "TeamColumn"} do
+	column.Name = name
+	scan(draft)
+	scan(draft)
+	local overlays, n = compactOverlays()
+	assert(n == 4, "expected four independent compact rows, got " .. n)
+	assert(empty(column) and column.ClipsDescendants, "changed the native layout")
+	for i, p in compactPlayers do
+		local overlay = assert(overlays[p.UserId], "missing compact avatar")
+		local area = rect({x = 0, y = 36, w = 628, h = 611}, overlay)
+		local current = rect(area, icon(overlay))
+		assert(current.x >= 534 and current.x + current.w <= 628, "kit overlaps medal or extends past screen")
+		assert(math.abs(current.y + current.h / 2 - rows[i].AbsolutePosition.Y - 12) < 0.01, "wrong row")
+		assert(current.w >= 16 and current.w <= 21 and math.abs(current.w - current.h) < 0.01, "wrong badge size")
+		for _, tile in overlay:GetChildren() do
+			local box = rect(area, tile)
+			assert(box.x >= 534 and box.x + box.w <= 628 and box.y >= rows[i].AbsolutePosition.Y
+				and box.y + box.h <= rows[i].AbsolutePosition.Y + 24, "compact child exceeds row")
+		end
+	end
+	assert(icon(overlays[6]).Image == sigrid, "single kit attribute")
+end
+-- Reflow around the edge of a narrower viewport without covering the rank or the avatar.
+draft.AbsoluteSize = V(548, 611)
+rows[4].Name = "AvatarHeadshot"
+compactPlayers[4]:SetAttribute("PlayingAsKit", nil)
+scan(draft)
+local skinny = compactOverlays()
+local current = icon(skinny[6])
+assert(current.Image == "" and current:FindFirstChild("Unpicked"), "unavailable kit mistaken for a selection")
+local narrowBox = rect(rect({x = 0, y = 36, w = 548, h = 611}, skinny[6]), current)
+assert(narrowBox.x > 447 and narrowBox.x + narrowBox.w < 486, "narrow view overlaps avatar or ban tile")
+assert(not recent(skinny[6]) and not level(skinny[6]), "extras overflow the available width")
+compactPlayers[4]:SetAttribute("PlayingAsKits", "mimic")
+draft.AbsoluteSize = V(628, 611)
+scan(draft)
+assert(current.Image == milo and not current:FindFirstChild("Unpicked"), "confirmed pick did not replace dash")
+assert(recent(skinny[6]) and level(skinny[6]), "extras missing after viewport widens")
+column.AbsoluteSize = V(48, 72)
+scan(draft)
+assert(select(2, compactOverlays()) == 3, "clipped row kept floating badge")
+column.AbsoluteSize = V(48, 96)
+rows[1].Image = avatarId(999)
+rows[2].Parent.Visible = false
+scan(draft)
+local remaining, n = compactOverlays()
+assert(n == 2 and remaining[5] and remaining[6], "hidden or unknown compact row kept badges")
+column.Visible = false
+scan(draft)
+assert(select(2, compactOverlays()) == 0, "hidden column kept badges")
+column:Destroy()
+clear()
 
 -- Enable before the draft opens, then exercise closing, re-opening and disabling.
 options["Show Last Match"].Enabled, options["show party"].Enabled = false, false
