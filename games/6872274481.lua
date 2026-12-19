@@ -3505,12 +3505,16 @@ run(function()
 	local aimTarget = nil
 	local aimReactAt = 0
 	local rng = Random.new()
-	local shakeLevel = 0
-	local shakeSmH = 0
-	local shakeSmV = 0
-	local shakeTime = 0
-	local shakeSeed = 0
-	local aimEngaged = false
+
+	-- Horizontal motion in camera space. Bound the sweep to a fraction of
+	-- the body's width at range, even with a third-person camera.
+	local function shakeYaw(elapsed, cameraDistance, strength)
+		local phase = elapsed * 2 * math.pi
+		local wave = 0.8 * math.sin(phase * 8.5) + 0.2 * math.sin(phase * 11)
+		local limit = math.min(math.rad(2.25), math.atan2(0.6, cameraDistance))
+		local fade = 1 - math.exp(-32 * elapsed)
+		return wave * limit * fade * math.clamp(strength / 100, 0, 1)
+	end
 
 	local function getAimAlpha(speedVal, smoothVal, dt)
 		local baseAlpha = math.clamp(speedVal * 0.025, 0.005, 0.98)
@@ -3575,46 +3579,27 @@ run(function()
 				lockedTarget = nil
 				lastValidTarget = nil
 				lastValidTime = 0
-				shakeLevel = 0
-				shakeSmH = 0
-				shakeSmV = 0
-				shakeTime = 0
-				shakeSeed = rng:NextNumber() * 1000
-				aimEngaged = false
+				local shakeTime = 0
+				local shakenCamera, baseFrame, displayedFrame
 				local aimBindName = 'vapeAimAssist'
-				local shakeBindName = 'vapeAimAssistShake'
+				local restoreBindName = 'vapeAimAssistRestore'
+
+				-- Remove only our own previous offset before the camera processes
+				-- input. A camera update from another controller takes precedence.
+				local function restoreShake()
+					if shakenCamera and shakenCamera.CFrame == displayedFrame then
+						shakenCamera.CFrame = baseFrame
+					end
+					shakenCamera, baseFrame, displayedFrame = nil, nil, nil
+				end
 				AimAssist:Clean(function()
 					pcall(function() runService:UnbindFromRenderStep(aimBindName) end)
-					pcall(function() runService:UnbindFromRenderStep(shakeBindName) end)
-					aimEngaged = false
-					shakeLevel = 0
+					pcall(function() runService:UnbindFromRenderStep(restoreBindName) end)
+					restoreShake()
 				end)
-				-- Runs at Camera+2, after the camera script and the aim bind at +1, so the
-				-- offset composes on top of this frame's final CFrame and never accumulates.
-				runService:BindToRenderStep(shakeBindName, Enum.RenderPriority.Camera.Value + 2, function(dt)
+
+				local function getAimFrame(dt)
 					dt = math.min(dt, 1 / 30)
-					shakeTime += dt
-					local target = (ShakeToggle and ShakeToggle.Enabled) and 1 or 0
-					shakeLevel += (target - shakeLevel) * (1 - math.exp(-6 * dt))
-					if shakeLevel < 0.001 then
-						if target == 0 then shakeLevel = 0 end
-						return
-					end
-					local str = math.clamp(ShakeStrength and ShakeStrength.Value or 0, 1, 100) / 100
-					local t = shakeTime * 2.5
-					-- two noise octaves per axis: organic motion, deterministic per frame
-					local rawH = math.noise(t, shakeSeed, 0) * 0.75 + math.noise(t * 2.3, shakeSeed + 40, 0) * 0.25
-					local rawV = math.noise(shakeSeed + 80, t * 0.9, 0) * 0.75 + math.noise(shakeSeed + 120, t * 2.1, 0) * 0.25
-					shakeSmH += (rawH - shakeSmH) * (1 - math.exp(-14 * dt))
-					shakeSmV += (rawV - shakeSmV) * (1 - math.exp(-14 * dt))
-					local cam = workspace.CurrentCamera
-					if not cam then return end
-					local amp = math.rad(3) * str * shakeLevel
-					cam.CFrame = cam.CFrame * CFrame.Angles(shakeSmV * amp, shakeSmH * amp, 0)
-				end)
-				runService:BindToRenderStep(aimBindName, Enum.RenderPriority.Camera.Value + 1, (function(dt)
-					dt = math.min(dt, 1 / 30)
-					aimEngaged = false
 
 					if not entitylib.isAlive or not entitylib.character or not entitylib.character.RootPart then
 						lockedTarget = nil
@@ -3705,7 +3690,6 @@ run(function()
 					end
 
 					if not ent then return end
-					aimEngaged = true
 
 					if not (KillauraTarget and KillauraTarget.Enabled) then
 						if not isEntValid(ent) then
@@ -3803,14 +3787,40 @@ run(function()
 							ease = ease * 0.25
 						end
 						local step = math.min(angle * alpha * ease, math.rad(600) * dt)
-						gameCamera.CFrame = camCF:Lerp(targetCFrame, step / angle)
+						camCF = camCF:Lerp(targetCFrame, step / angle)
 					end
-				end))
+					return camCF, ent.RootPart
+				end
+
+				runService:BindToRenderStep(restoreBindName, Enum.RenderPriority.Camera.Value - 1, restoreShake)
+				runService:BindToRenderStep(aimBindName, Enum.RenderPriority.Camera.Value + 1, function(dt)
+					local cam = workspace.CurrentCamera
+					if not cam or cam ~= gameCamera then
+						shakeTime = 0
+						return
+					end
+					local frame, root = getAimFrame(dt)
+					if not frame then
+						shakeTime = 0
+						return
+					end
+					local strength = ShakeToggle and ShakeToggle.Enabled and ShakeStrength and ShakeStrength.Value or 0
+					if strength <= 0 then
+						shakeTime = 0
+						if cam.CFrame ~= frame then cam.CFrame = frame end
+						return
+					end
+
+					-- Keep the shake clock independent of tracking speed and smoothing.
+					shakeTime += dt
+					local yaw = shakeYaw(shakeTime, (root.Position - frame.Position).Magnitude, strength)
+					shakenCamera, baseFrame = cam, frame
+					cam.CFrame = frame * CFrame.Angles(0, yaw, 0)
+					displayedFrame = cam.CFrame
+				end)
 			else
 				lockedTarget = nil
 				lastValidTarget = nil
-				aimEngaged = false
-				shakeLevel = 0
 			end
 		end,
 		Tooltip = 'aa with smooth tracking'
@@ -3909,11 +3919,11 @@ run(function()
 	})
 	ShakeStrength = AimAssist:CreateSlider({
 		Name = 'Shake Strength',
-		Min = 1,
+		Min = 0,
 		Max = 100,
 		Default = 40,
 		Visible = false,
-		Tooltip = 'shake intensity (1-100)'
+		Tooltip = 'horizontal shake while tracking in range (0-100). 0 keeps normal aim'
 	})
 
 	ShopCheck = AimAssist:CreateToggle({
