@@ -10699,6 +10699,8 @@ run(function()
 	local NoAnimation
 	local Limit
 	local Layout, Adjacent = {}, {}
+	local intentionalGaps = {}
+	local activeSession
 	local PlaceAnimation = 0
 	pcall(function()
 		PlaceAnimation = bedwars.BlockController:getAnimationController():getAssetId(0)
@@ -10777,7 +10779,8 @@ run(function()
 
 		local present = {}
 		for _, v in store.blocks do
-			if v:IsA('BasePart') and not v:HasTag('bed') and v:IsDescendantOf(workspace) and (v.Position - center).Magnitude <= Radius.Value then
+			if v:IsA('BasePart') and not v:HasTag('bed') and v:IsDescendantOf(workspace)
+				and (v.Position - center).Magnitude <= Radius.Value and not intentionalGaps[v.Position] then
 				Layout[v.Position] = v.Name
 				present[v.Position] = v.Name
 			end
@@ -10787,7 +10790,7 @@ run(function()
 		for position, name in present do
 			for _, offset in Adjacent do
 				local cell = position + offset
-				if Layout[cell] or holes[cell] or getPlacedBlock(cell) then
+				if Layout[cell] or intentionalGaps[cell] or holes[cell] or getPlacedBlock(cell) then
 					continue
 				end
 
@@ -10827,6 +10830,27 @@ run(function()
 		Function = function(callback)
 			if callback then
 				local bed
+				local pending = {}
+				activeSession = pending
+				local function running()
+					return BedPatcher.Enabled and activeSession == pending
+				end
+
+				-- The break event can arrive a frame before the block store catches up.
+				-- Only poll reported cells between the regular full checks.
+				local function damageReady()
+					local ready = false
+					for position, deadline in pending do
+						if Layout[position] and not getPlacedBlock(position) then
+							pending[position] = nil
+							ready = true
+						elseif not Layout[position] or tick() >= deadline then
+							pending[position] = nil
+						end
+					end
+					return ready
+				end
+
 				Old = bedwars.AnimationUtil.playAnimation
 				bedwars.AnimationUtil.playAnimation = function(self, player, assetId, config)
 					if Placing and NoAnimation.Enabled and assetId == PlaceAnimation then
@@ -10839,6 +10863,8 @@ run(function()
 					local bedPos = bed and bedPosition(bed) or nil
 					if bedPos and block:IsA('BasePart') and not block:HasTag('bed') and (block.Position - bedPos).Magnitude <= Radius.Value then
 						Layout[block.Position] = block.Name
+						intentionalGaps[block.Position] = nil
+						pending[block.Position] = nil
 					end
 				end))
 
@@ -10851,11 +10877,15 @@ run(function()
 						world = ref
 					end
 					if player == lplr or player:GetAttribute('Team') == lplr:GetAttribute('Team') then
+						if Layout[world] then intentionalGaps[world] = true end
 						Layout[world] = nil
+						pending[world] = nil
 					else
 						local bedPos = bed and bedPosition(bed) or nil
 						if not bedPos or (world - bedPos).Magnitude > Radius.Value + 4 then return end
+						intentionalGaps[world] = nil
 						Layout[world] = Layout[world] or blockNameAt(world) or ''
+						pending[world] = tick() + 0.25
 					end
 				end))
 
@@ -10865,6 +10895,8 @@ run(function()
 					if found ~= bed then
 						bed = found
 						failures = 0
+						table.clear(pending)
+						table.clear(intentionalGaps)
 						table.clear(Layout)
 						if bed then
 							scanBed(bed)
@@ -10893,9 +10925,9 @@ run(function()
 						end)
 
 						for _, v in holes do
-							if not BedPatcher.Enabled then break end
+							if not running() then return end
 							local position, itemType = unpack(v)
-							if getPlacedBlock(position) then
+							if not Layout[position] or getPlacedBlock(position) then
 								continue
 							end
 
@@ -10906,6 +10938,8 @@ run(function()
 
 							if Switch.Enabled and tool and switchItem(tool, 0) then
 								task.wait()
+								if not running() then return end
+								if not Layout[position] or getPlacedBlock(position) then continue end
 							end
 
 							Placing = true
@@ -10917,6 +10951,7 @@ run(function()
 								failures += 1
 							end
 							task.wait(1 / (bedwars.SharedConstants.BLOCK_PLACE_CPS or 50))
+							if not running() then return end
 						end
 
 						if failures >= 5 then
@@ -10935,13 +10970,19 @@ run(function()
 						lastScan = tick()
 					end
 
-					task.wait(0.25)
 					if Mode.Value == 'On Key' then
 						BedPatcher:Toggle()
 						break
 					end
-				until not BedPatcher.Enabled
+
+					local nextCheck = tick() + 0.25
+					while running() and tick() < nextCheck and not damageReady() do
+						task.wait()
+					end
+				until not running()
 			else
+				activeSession = nil
+				table.clear(intentionalGaps)
 				bedwars.AnimationUtil.playAnimation = Old
 				Placing = false
 			end
@@ -22651,8 +22692,18 @@ end)
 
 run(function()
 	local Value
-	local oldStart, wrappedStart
+	local installedClass, oldStart, wrappedStart
 	local savedDurations = setmetatable({}, {__mode = 'k'})
+
+	local function restoreDuration(hold)
+		local saved = savedDurations[hold]
+		if not saved then return end
+		-- A different item can reuse this hold and provide a new duration.
+		if hold.durationSeconds == saved.applied then
+			hold.durationSeconds = saved.original
+		end
+		savedDurations[hold] = nil
+	end
 
 	local FastConsume = vape.Categories.Inventory:CreateModule({
 		Name = 'FastConsume',
@@ -22664,36 +22715,44 @@ run(function()
 					notif('FastConsume', 'click-hold class missing, bedwars may have updated', 6, 'warning')
 					return
 				end
-				oldStart = class.startClick
-				wrappedStart = function(self, ...)
+				local startClick = class.startClick
+				local function start(self, ...)
+					if wrappedStart ~= start then return startClick(self, ...) end
+					restoreDuration(self)
 					local hand = lplr.Character and lplr.Character:FindFirstChild('HandInvItem')
-					local tool = (hand and hand.Value) or (store.hand and store.hand.tool)
+					local tool = if hand then hand.Value else store.hand and store.hand.tool
 					local meta = tool and bedwars.ItemMeta and bedwars.ItemMeta[tool.Name]
-					if meta and meta.consumable and type(self.durationSeconds) == 'number' then
-						local original = savedDurations[self] or self.durationSeconds
-						savedDurations[self] = original
-						self.durationSeconds = math.max(original * (Value.Value / 40), 0.05)
+					local original = self.durationSeconds
+					if meta and meta.consumable and type(original) == 'number' and original > 0 then
+						-- Limit the reduction and leave progress, cancellation and completion to ClickHold.
+						local adjusted = math.max(original * (Value.Value / 40), original - 0.2, math.min(0.05, original))
+						if adjusted ~= original then
+							savedDurations[self] = {original = original, applied = adjusted}
+							self.durationSeconds = adjusted
+						end
 					end
-					return oldStart(self, ...)
+					return startClick(self, ...)
 				end
-				class.startClick = wrappedStart
+				installedClass, oldStart, wrappedStart = class, startClick, start
+				class.startClick = start
 			else
-				if oldStart and bedwars.ClickHold and bedwars.ClickHold.startClick == wrappedStart then
-					bedwars.ClickHold.startClick = oldStart
+				if installedClass and installedClass.startClick == wrappedStart then
+					installedClass.startClick = oldStart
 				end
-				oldStart, wrappedStart = nil, nil
-				for obj, original in pairs(savedDurations) do
-					obj.durationSeconds = original
-					savedDurations[obj] = nil
+				installedClass, oldStart, wrappedStart = nil, nil, nil
+				for hold in savedDurations do
+					restoreDuration(hold)
 				end
 			end
 		end,
-		Tooltip = 'Use/Consume items quicker.'
+		Tooltip = 'Adjusts the hold time for food and potions.'
 	})
 	Value = FastConsume:CreateSlider({
 		Name = 'Multiplier',
 		Min = 0,
-		Max = 100
+		Max = 100,
+		Default = 0,
+		Tooltip = '40 is normal speed. Lower values shorten the hold by up to 0.2 seconds.'
 	})
 end)
 	
