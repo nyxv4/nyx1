@@ -30,7 +30,9 @@ function Core.updatePing()
 	end)
 	if ok and type(rtt) == "number" and rtt == rtt and rtt >= 0 then
 		local sample = math.clamp(rtt, 0, 1000) / 2000
-		pingOneWay = pingSeen and (pingOneWay * 0.8 + sample * 0.2) or sample
+		-- Follow RTT changes above 30 ms faster, keeping the ordinary jitter filter.
+		local alpha = math.abs(sample - pingOneWay) > 0.015 and 0.5 or 0.2
+		pingOneWay = pingSeen and (pingOneWay + (sample - pingOneWay) * alpha) or sample
 		pingSeen = true
 	end
 	return pingOneWay
@@ -60,7 +62,8 @@ function Core.sample(part)
 			table.clear(history)
 		end
 	end
-	history[#history + 1] = { t = now, p = position }
+	local velocity = part.AssemblyLinearVelocity
+	history[#history + 1] = { t = now, p = position, vy = Core.finite(velocity) and velocity.Y or nil }
 	while #history > 0 and now - history[1].t > HISTORY_SECONDS do
 		table.remove(history, 1)
 	end
@@ -116,13 +119,30 @@ end
 
 function Core.aimPoint(origin, part, cfg)
 	Core.sample(part)
-	local velocity, stability = Core.motion(part)
-	local lead = pingOneWay * 2 * cfg.PingLeadScale * (0.5 + 0.5 * stability)
+	local lead = pingOneWay * 2 * cfg.PingLeadScale
 	local point
 	if cfg.hasProjectile and type(cfg.ProjectileSpeed) == "number" and cfg.ProjectileSpeed > 0 then
+		local velocity, stability = Core.motion(part)
+		lead *= 0.5 + 0.5 * stability
 		point = Core.intercept(origin, part.Position, velocity, cfg.ProjectileSpeed, cfg.Gravity, lead)
 	else
+		-- A hitscan shot needs current motion, even just after a stop or reversal.
+		local velocity = part.AssemblyLinearVelocity
+		local history = histories[part]
+		local prev = history and history[#history - 1]
+		if not Core.finite(velocity) or velocity.Magnitude > MAX_SPEED then
+			velocity = Core.motion(part)
+			prev = nil
+		end
 		point = part.Position + velocity * lead
+		if prev and prev.vy then
+			-- Only use gravity when the observed change in vertical speed agrees.
+			local dt = history[#history].t - prev.t
+			local gravity = workspace.Gravity
+			if math.abs((velocity.Y - prev.vy) / dt + gravity) < gravity * 0.25 then
+				point -= Vector3.new(0, 0.5 * gravity * lead * lead, 0)
+			end
+		end
 	end
 	if not Core.finite(point) or (point - origin).Magnitude > cfg.MaxDistance then
 		return nil
