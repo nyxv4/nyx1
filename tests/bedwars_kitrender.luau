@@ -1,0 +1,260 @@
+-- Run with lune run tests/bedwars_kitrender.luau from the repository root.
+-- Exercise the actual draft UI against a mock roster and preloaded match history.
+local fs, luau, r = require("@lune/fs"), require("@lune/luau"), require("@lune/roblox")
+local source = fs.readFile("games/6872274481.lua"):gsub("\r\n", "\n")
+local first = assert(source:find("run(function()\n\tlocal KitRender\n", 1, true))
+local last = assert(source:find("\nend)", first, true))
+local code = source:sub(first, last - 1) .. "\n expose(scanDraft, cleanupVisuals, lastKitCache, partyCache)\nend)"
+local V = r.Vector2.new
+local function make(kind, name, parent)
+	local object = r.Instance.new(kind)
+	object.Name, object.Parent = name, parent
+	return object
+end
+
+local players = {}
+local function addPlayer(name, id, team, kit)
+	local p = make("Player", name)
+	p.UserId, p.DisplayName = id, name
+	p:SetAttribute("PlayingAsKits", kit)
+	p:SetAttribute("Team", team)
+	p:SetAttribute("PlayerLevel", 10 + id)
+	table.insert(players, p)
+	return p
+end
+local mine = addPlayer("Local", 1, "Red", "none")
+local enemy = addPlayer("North", 2, "Blue", "mimic")
+local friend = addPlayer("South", 3, "Red", "elk_master")
+local other = addPlayer("West", 4, "Blue", "elk_master")
+local gui = make("PlayerGui", "PlayerGui", mine)
+local service = {LocalPlayer = mine}
+function service:GetPlayers() return players end
+function service:GetPlayerByUserId(uid)
+	for _, p in players do
+		if p.UserId == uid then return p end
+	end
+end
+r.implementMethod("Player", "WaitForChild", function(p, name) return p:FindFirstChild(name) end)
+
+local options, module = {}, {Enabled = true}
+function module:CreateModule(config)
+	self.toggle = config.Function
+	return self
+end
+function module:CreateToggle(o)
+	o.Enabled, o.Value, o.Object = o.Default == true, o.Default, {}
+	options[o.Name] = o
+	return o
+end
+module.CreateSlider = module.CreateToggle
+local meta = {none = {renderImage = "rbxassetid://10"}, elk_master = {renderImage = ""}}
+local milo, sigrid = "rbxassetid://20", "rbxassetid://30"
+local scan, clear, history, parties
+local scanner
+local function step()
+	local ok, result = coroutine.resume(scanner)
+	assert(ok, result)
+end
+local env = {
+	playersService = service, run = function(fn) fn() end, vape = {Categories = {Utility = module}},
+	task = {
+		spawn = function(fn)
+			assert(not scanner, "unexpected additional task")
+			scanner = coroutine.create(fn)
+			step()
+			return scanner
+		end,
+		wait = coroutine.yield,
+		cancel = function(thread)
+			assert(thread == scanner, "incorrect scanner cancelled")
+			coroutine.close(thread)
+			scanner = nil
+		end
+	},
+	bedwars = {BedwarsKitMeta = meta},
+	kitImageIds = {mimic = milo, elk_master = sigrid, none = "rbxassetid://11"},
+	Instance = r.Instance, Enum = r.Enum, UDim = r.UDim, UDim2 = r.UDim2, Vector2 = r.Vector2, Color3 = r.Color3,
+	-- Surface per-card errors that the live scanner isolates.
+	pcall = function(fn, ...) return true, fn(...) end,
+	expose = function(a, b, c, d) scan, clear, history, parties = a, b, c, d end
+}
+luau.load(code, {environment = env})()
+history[2] = {"elk_master", "mimic", "elk_master", "mimic", "elk_master"}
+history[4] = {"mimic"}
+parties[2], parties[4] = {[4] = 2}, {[2] = 2}
+
+local draft = make("ScreenGui", "MatchDraftApp", gui)
+local function avatarId(id) return "rbxthumb://type=AvatarHeadShot&w=150&id=" .. id .. "&h=150" end
+local function card(p, kind, x)
+	local host = make("Frame", "MatchDraftPlayerCard", draft)
+	host.AbsolutePosition, host.AbsoluteSize = V(x, 5), V(300, 64)
+	host.ClipsDescendants = true
+	local label = make("TextLabel", "PlayerName", host)
+	label.Text = p.Name
+	label.AbsolutePosition, label.AbsoluteSize = V(x + 65, 8), V(115, 17)
+	local avatar = make(kind, "PlayerRender", host)
+	avatar.Image = avatarId(p.UserId)
+	avatar.AbsolutePosition, avatar.AbsoluteSize = V(x + 4, 9), V(56, 56)
+	return host, avatar, label
+end
+local function icon(host) return host:FindFirstChild("aerov4KitRender", true) end
+local function level(host) return host:FindFirstChild("aerov4KitLevel", true) end
+local function recent(host) return host:FindFirstChild("aerov4LastKit", true) end
+local function empty(host) return not (icon(host) or level(host) or recent(host)) end
+local a, image, label = card(enemy, "ImageLabel", 0)
+local b = card(other, "ImageButton", 300)
+local c = card(friend, "ImageLabel", 600)
+scan(draft)
+assert(icon(a) and icon(a).Image == milo, "specific fallback should beat generic metadata")
+assert(icon(b) and icon(b).Image == sigrid, "button avatar with empty kit metadata")
+assert(empty(c), "teammate")
+assert(a.ClipsDescendants and b.ClipsDescendants, "native clipping changed")
+assert(level(a) and level(a).Text:find("12", 1, true), "player level")
+local party = icon(a):FindFirstChild("aerov4Party", true)
+assert(party and party.Visible and party.Text == "1", "shared history indicator")
+assert(recent(a):FindFirstChild("Render", true).Image == sigrid, "previous kit")
+
+local original = icon(a)
+enemy:SetAttribute("PlayingAsKits", "none, MIMIC")
+scan(draft)
+assert(icon(a) == original and icon(a).Image == milo, "normalized kit list")
+meta.mimic = {renderImage = "rbxassetid://40"}
+scan(draft)
+assert(icon(a).Image == meta.mimic.renderImage, "live metadata takes priority")
+meta.mimic.renderImage = 41
+scan(draft)
+assert(icon(a).Image == "rbxassetid://41", "numeric kit image id")
+enemy:SetAttribute("PlayingAsKits", nil)
+scan(draft)
+assert(icon(a).Image == meta.none.renderImage, "unpicked kit should clear the previous image")
+enemy:SetAttribute("PlayingAsKits", "elk_master")
+scan(draft)
+assert(icon(a) == original and icon(a).Image == sigrid, "live kit update")
+meta.mimic = nil
+
+for _, count in {1, 2, 3, 4, 5, 2} do
+	options["last match count"].Value = count
+	scan(draft)
+	scan(draft)
+	local current, slots = 0, {}
+	for _, obj in a:GetDescendants() do
+		if obj.Name == "aerov4KitRender" then current += 1 end
+		if obj.Name == "aerov4LastKit" then
+			local slot = obj:GetAttribute("Slot")
+			assert(slot >= 1 and slot <= count and not slots[slot], "stale or duplicate slot")
+			assert(obj.Visible and obj:GetAttribute("UserId") == enemy.UserId, "wrong history owner")
+			slots[slot] = true
+		end
+	end
+	assert(current == 1, "repeated scans duplicated the current kit")
+	for i = 1, count do assert(slots[i], "missing history slot " .. i) end
+end
+
+-- Use the actual relative positions to check both team columns at several card scales.
+options["last match count"].Value = 5
+for _, dimensions in {{300, 64}, {155, 56}, {460, 84}} do
+	local w, h = dimensions[1], dimensions[2]
+	for _, mirrored in {false, true} do
+		local cardX = mirrored and w - h + 4 or 4
+		a.AbsoluteSize = V(w, h)
+		image.AbsolutePosition, image.AbsoluteSize = V(cardX, 9), V(h - 8, h - 8)
+		label.AbsolutePosition, label.AbsoluteSize = V(mirrored and 4 or h, 8), V(w - h - 8, 17)
+		scan(draft)
+		local tiles = {[1] = assert(icon(a))}
+		for _, obj in a:GetDescendants() do
+			if obj.Name == "aerov4LastKit" then tiles[1 + obj:GetAttribute("Slot")] = obj end
+		end
+		assert(#tiles >= 2 and #tiles <= 6 and (w < 300 or #tiles == 6), "history did not fit card")
+		local edge = mirrored and cardX or cardX + h - 8
+		for _, tile in tiles do
+			local x, y = w * tile.Position.X.Scale, h * tile.Position.Y.Scale
+			local width, height = w * tile.Size.X.Scale, h * tile.Size.Y.Scale
+			assert(width > 0 and math.abs(width - height) < 0.01, "kit icon stretched")
+			assert(x >= 0 and x + width <= w and y >= 20 and y + height <= h, "kit icon outside free space")
+			if mirrored then
+				assert(x + width <= edge, "overlap on right-hand avatar")
+				edge = x
+			else
+				assert(x >= edge, "overlap on left-hand avatar")
+				edge = x + width
+			end
+		end
+	end
+end
+a.AbsoluteSize = V(300, 64)
+image.AbsolutePosition, image.AbsoluteSize = V(4, 9), V(56, 56)
+label.AbsolutePosition, label.AbsoluteSize = V(65, 8), V(115, 17)
+options["last match count"].Value = 2
+options["Show Last Match"].Enabled, options["show level"].Enabled, options["show party"].Enabled = false, false, false
+scan(draft)
+assert(icon(a) and not level(a) and not recent(a), "optional badges disabled")
+party = icon(a):FindFirstChild("aerov4Party", true)
+assert(not party or not party.Visible, "party disabled")
+options["Show Last Match"].Enabled, options["show level"].Enabled = true, true
+image.Image, label.Text = avatarId(4), other.Name
+scan(draft)
+assert(recent(a):GetAttribute("UserId") == 4 and level(a).Text:find("14", 1, true), "recycled enemy card")
+image.Image = avatarId(999)
+scan(draft)
+assert(empty(a) and icon(b), "unknown avatar id must not reuse stale name")
+image.Image, label.Text = "rbxassetid://2", "unresolved"
+scan(draft)
+assert(empty(a), "asset id mistaken for user id")
+enemy.DisplayName, other.DisplayName, label.Text = "Twin", "Twin", "Twin"
+scan(draft)
+assert(empty(a), "ambiguous display name")
+label.Text = enemy.Name
+scan(draft)
+assert(icon(a) and recent(a):GetAttribute("UserId") == 2, "unique name fallback")
+image.Image, label.Text = avatarId(3), friend.Name
+scan(draft)
+assert(empty(a), "recycled teammate card")
+image.Image, label.Text = avatarId(2), enemy.Name
+scan(draft)
+assert(icon(a), "enemy restored")
+enemy:SetAttribute("Team", nil)
+scan(draft)
+assert(empty(a), "team temporarily unknown")
+enemy:SetAttribute("Team", "Blue")
+scan(draft)
+assert(icon(a), "team restored")
+image.Visible = false
+scan(draft)
+assert(empty(a), "hidden avatar kept its overlay")
+image.Visible = true
+image.Image, label.Text = "https://www.roblox.com/headshot-thumbnail/image?userId=2&width=150", ""
+scan(draft)
+assert(icon(a), "userId query")
+image.AbsoluteSize = V(0, 0)
+scan(draft)
+assert(empty(a), "unmeasured avatar")
+image.AbsoluteSize = V(56, 56)
+label.AbsolutePosition, label.AbsoluteSize = V(65, 5), V(224, 64)
+scan(draft)
+assert(icon(a) and not recent(a), "full-height name should leave room for the current kit")
+local corner = icon(a)
+assert((corner.Position.X.Scale + corner.Size.X.Scale) * 300 <= 60.01, "corner badge outside avatar")
+image:Destroy()
+scan(draft)
+assert(empty(a) and icon(b), "removed avatar left stale badges")
+clear()
+assert(empty(b) and a.ClipsDescendants and b.ClipsDescendants, "cleanup")
+
+-- Enable before the draft opens, then exercise closing, re-opening and disabling.
+options["Show Last Match"].Enabled, options["show party"].Enabled = false, false
+draft.Parent = nil
+module.toggle(true)
+assert(scanner and empty(b), "scanner should wait for draft")
+draft.Parent = gui
+step()
+assert(icon(b), "draft opened after enabling")
+draft.Parent = nil
+step()
+assert(empty(b), "closed draft left overlays behind")
+draft.Parent = gui
+step()
+assert(icon(b), "re-opened draft")
+module.Enabled = false
+module.toggle(false)
+assert(not scanner and empty(b), "disable should stop scanning and clear overlays")
+print("BedWars KitRender draft UI tests passed")

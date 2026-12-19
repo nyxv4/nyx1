@@ -18194,18 +18194,35 @@ run(function()
 	local player = Players.LocalPlayer
 	local PlayerGui = player:WaitForChild("PlayerGui")
 	local scanThread = nil
-	local retryThread = nil
 	local currentDraft = nil
+	local overlays = {}
 	local lastKitCache = {}
 	local lastKitPending = {}
 	local lastKitRetry = {}
 	local partyCache = {}
 	local currentPartyNumbers = {}
 
+	local function kitImage(key)
+		local meta = bedwars.BedwarsKitMeta and bedwars.BedwarsKitMeta[key]
+		local image = meta and meta.renderImage
+		local id = tonumber(image)
+		if id then
+			return id > 0 and ("rbxassetid://" .. tostring(image)) or kitImageIds[key]
+		end
+		if type(image) == "string" and image:find("%S") and image ~= "rbxassetid://0" then
+			return image
+		end
+		return kitImageIds[key]
+	end
+
 	local function resolveKitImage(kit)
-		kit = kit or "none"
-		local meta = bedwars.BedwarsKitMeta and (bedwars.BedwarsKitMeta[kit] or bedwars.BedwarsKitMeta.none)
-		return (meta and meta.renderImage) or kitImageIds[kit] or kitImageIds["none"] or ""
+		for key in tostring(kit or ""):lower():gmatch("[%w_]+") do
+			if key ~= "none" then
+				local image = kitImage(key)
+				if image then return image end
+			end
+		end
+		return kitImage("none") or ""
 	end
 
 	local function clearLastKitCache()
@@ -18216,24 +18233,19 @@ run(function()
 		table.clear(currentPartyNumbers)
 	end
 
-	local function destroyNamed(root, name)
-		if not root then return end
-		for _, obj in root:GetDescendants() do
-			if obj.Name == name then
-				obj:Destroy()
-			end
-		end
-	end
-
 	local function cleanupVisuals()
-		destroyNamed(PlayerGui, "aerov4KitRender")
-		destroyNamed(PlayerGui, "aerov4KitIcon")
-		destroyNamed(PlayerGui, "aerov4KitLevel")
-		destroyNamed(PlayerGui, "aerov4LastKit")
+		for _, overlay in overlays do
+			overlay:Destroy()
+		end
+		table.clear(overlays)
 	end
 
 	local function cleanupLastMatch()
-		destroyNamed(PlayerGui, "aerov4LastKit")
+		for _, overlay in overlays do
+			for _, child in overlay:GetChildren() do
+				if child.Name == "aerov4LastKit" then child:Destroy() end
+			end
+		end
 	end
 
 	local function extractHistory(payload)
@@ -18477,73 +18489,56 @@ run(function()
 		end)
 	end
 
-	local function unclip(inst)
-		local node = inst
-		for _ = 1, 7 do
-			if not node then break end
-			pcall(function()
-				node.ClipsDescendants = false
-			end)
-			node = node.Parent
-		end
+	local function isAvatar(obj)
+		return obj.Name == "PlayerRender" and (obj:IsA("ImageLabel") or obj:IsA("ImageButton"))
 	end
 
-	local function findPlayerFromRender(render)
-		if not render then return nil end
-
-		local image = tostring(render.Image or "")
-		local userId = image:match("id=(%d+)")
-			or image:match("userId=(%d+)")
-			or image:match("(%d+)")
-
-		if userId then
-			local plr = Players:GetPlayerByUserId(tonumber(userId))
-			if plr then return plr end
-		end
-
+	local function findHost(render)
 		local node = render.Parent
-		for _ = 1, 6 do
-			if not node then break end
-			local label = node:FindFirstChild("PlayerName", true)
-			if label and label:IsA("TextLabel") then
-				local text = label.Text
-				for _, plr in Players:GetPlayers() do
-					if plr.Name == text or plr.DisplayName == text or plr:GetAttribute("DisguiseDisplayName") == text then
-						return plr
+		local fallback
+		while node and node.Name ~= "MatchDraftApp" do
+			if node:IsA("GuiObject") then
+				if node.Name == "MatchDraftPlayerCard" then return node end
+				if not fallback and node:FindFirstChild("PlayerName", true) then
+					-- A team container cannot identify a player by its first name label.
+					for _, child in node:GetDescendants() do
+						if child ~= render and isAvatar(child) then return nil end
 					end
-					local smName = nil
-					pcall(function()
-						smName = bedwars.KnitClient.Controllers.StreamerModeController:getDisplayName(plr)
-					end)
-					if smName and smName == text then
-						return plr
-					end
+					fallback = node
 				end
 			end
 			node = node.Parent
 		end
-
-		return nil
+		return fallback
 	end
 
-	local function findHost(render)
-		local node = render
-		local fallback = nil
+	local function findPlayerFromRender(render, label)
+		local image = render.Image:lower()
+		local id = image:match("[?&]userid=(%d+)")
+		if not id and image:match("^rbxthumb://") and image:find("type=avatar", 1, true) then
+			id = image:match("[?&]id=(%d+)")
+		end
+		if id then return Players:GetPlayerByUserId(tonumber(id)) end
+		if not label or not label:IsA("TextLabel") then return end
 
-		for _ = 1, 8 do
-			node = node and node.Parent
-			if not node then break end
-
-			if node.Name == "MatchDraftPlayerCard" then
-				return node
+		local text = label.Text:match("^%s*(.-)%s*$")
+		if text == "" then return end
+		local candidate
+		for _, plr in Players:GetPlayers() do
+			if text == "@" .. plr.Name then return plr end
+			local matches = plr.Name == text or plr.DisplayName == text or plr:GetAttribute("DisguiseDisplayName") == text
+			if not matches and bedwars.KnitClient then
+				local ok, name = pcall(function()
+					return bedwars.KnitClient.Controllers.StreamerModeController:getDisplayName(plr)
+				end)
+				matches = ok and name == text
 			end
-
-			if not fallback and node:FindFirstChild("PlayerName", true) and node:FindFirstChild("PlayerRender", true) then
-				fallback = node
+			if matches then
+				if candidate then return nil end
+				candidate = plr
 			end
 		end
-
-		return fallback or render.Parent
+		return candidate
 	end
 
 	local function isEnemy(plr)
@@ -18554,164 +18549,167 @@ run(function()
 		return myTeam ~= theirTeam
 	end
 
-	local function ensureCurrentKit(host, plr)
-		if not host or not host.Parent then return end
-		unclip(host)
+	-- Work in card space so the badges follow UI scale and mirrored team columns.
+	local function cardLayout(host, render, label)
+		local w, h = host.AbsoluteSize.X, host.AbsoluteSize.Y
+		local avatar = render.AbsolutePosition - host.AbsolutePosition
+		local size = render.AbsoluteSize
+		if w <= 0 or h <= 0 or size.X <= 0 or size.Y <= 0 then return end
+		local gap = math.max(2, h * 0.06)
+		local mirrored = avatar.X > w - avatar.X - size.X
+		local left = mirrored and gap or math.max(0, avatar.X + size.X) + gap
+		local right = mirrored and math.min(w, avatar.X) - gap or w - gap
+		local top, bottom = gap, h - gap
+		if label then
+			local name = label.AbsolutePosition - host.AbsolutePosition
+			if name.X < right and name.X + label.AbsoluteSize.X > left then
+				local below = name.Y + label.AbsoluteSize.Y + gap
+				if h - below >= name.Y then
+					top = math.max(top, below)
+				else
+					bottom = math.min(bottom, name.Y - gap)
+				end
+			end
+		end
 
-		local icon = host:FindFirstChild("aerov4KitRender")
+		local side = math.min(bottom - top, right - left, h * 0.72)
+		if side < 12 then
+			-- When the name fills the row, use a corner of the avatar.
+			side = math.min(size.X, size.Y, w, h) * 0.48
+			if side < 8 then return end
+			left = math.clamp(mirrored and avatar.X or avatar.X + size.X - side, 0, w - side)
+			right = left + side
+			top = math.clamp(avatar.Y + size.Y - side, 0, h - side)
+			bottom = top + side
+		end
+
+		local function place(obj, distance, length)
+			local x = mirrored and right - distance - length or left + distance
+			obj.Position = UDim2.fromScale(x / w, (top + bottom - length) / (2 * h))
+			obj.Size = UDim2.fromScale(length / w, length / h)
+		end
+		return {place = place, side = side, width = right - left, gap = gap, mirrored = mirrored}
+	end
+
+	local function ensureCurrentKit(overlay, plr, layout)
+		local icon = overlay:FindFirstChild("aerov4KitRender")
 		if not icon then
 			icon = Instance.new("ImageLabel")
 			icon.Name = "aerov4KitRender"
-			icon.AnchorPoint = Vector2.new(1, 0.5)
-			icon.Position = UDim2.new(1.05, 0, 0.5, 0)
-			icon.Size = UDim2.new(1.5, 0, 1.5, 0)
-			icon.SizeConstraint = Enum.SizeConstraint.RelativeYY
-			icon.BackgroundTransparency = 1
+			icon.BackgroundColor3 = Color3.fromRGB(15, 21, 34)
+			icon.BackgroundTransparency = 0.15
 			icon.BorderSizePixel = 0
-			icon.ImageTransparency = 0.4
-			icon.ScaleType = Enum.ScaleType.Crop
+			icon.ScaleType = Enum.ScaleType.Fit
 			icon.ZIndex = 5
-
-			local ratio = Instance.new("UIAspectRatioConstraint")
-			ratio.AspectRatio = 1
-			ratio.AspectType = Enum.AspectType.FitWithinMaxSize
-			ratio.DominantAxis = Enum.DominantAxis.Width
-			ratio.Parent = icon
-
-			icon.Parent = host
+			local corner = Instance.new("UICorner")
+			corner.CornerRadius = UDim.new(0.2, 0)
+			corner.Parent = icon
+			local stroke = Instance.new("UIStroke")
+			stroke.Color = Color3.fromRGB(121, 215, 255)
+			stroke.Transparency = 0.25
+			stroke.Parent = icon
+			icon.Parent = overlay
 		end
-
-		local kit = plr:GetAttribute("PlayingAsKits") or "none"
-		local image = resolveKitImage(kit)
-		if icon.Image ~= image then
-			icon.Image = image
-		end
+		layout.place(icon, 0, layout.side)
+		local image = resolveKitImage(plr:GetAttribute("PlayingAsKits"))
+		if icon.Image ~= image then icon.Image = image end
 	end
 
-	local function ensureLevel(host, plr)
-		if not host or not host.Parent then return end
-		local nameLabel = host:FindFirstChild("PlayerName", true)
-		if not nameLabel then return end
-		unclip(nameLabel)
-
-		local levelLabel = nameLabel:FindFirstChild("aerov4KitLevel")
+	local function ensureLevel(overlay, plr, host, render, label, mirrored)
+		local levelLabel = overlay:FindFirstChild("aerov4KitLevel")
+		local level = plr:GetAttribute("PlayerLevel")
+		if not LevelToggle.Enabled or not level then
+			if levelLabel then levelLabel:Destroy() end
+			return
+		end
 		if not levelLabel then
 			levelLabel = Instance.new("TextLabel")
 			levelLabel.Name = "aerov4KitLevel"
-			levelLabel.AnchorPoint = Vector2.new(0, 0.5)
-			levelLabel.Position = UDim2.new(1, 5, 0.5, 0)
-			levelLabel.Size = UDim2.fromOffset(44, 15)
 			levelLabel.BackgroundTransparency = 1
 			levelLabel.TextColor3 = Color3.fromRGB(255, 214, 51)
-			levelLabel.TextSize = 12
+			levelLabel.TextScaled = true
 			levelLabel.Font = Enum.Font.GothamBold
 			levelLabel.TextStrokeTransparency = 0.25
-			levelLabel.TextStrokeColor3 = Color3.new(0, 0, 0)
-			levelLabel.TextXAlignment = Enum.TextXAlignment.Left
-			levelLabel.TextYAlignment = Enum.TextYAlignment.Center
-			levelLabel.ZIndex = 10001
-			levelLabel.Parent = nameLabel
+			levelLabel.ZIndex = 6
+			levelLabel.Parent = overlay
 		end
 
-		local level = plr:GetAttribute("PlayerLevel") or 0
-		local text = "[" .. tostring(level) .. "]"
-		if levelLabel.Text ~= text then
-			levelLabel.Text = text
+		local w, h = host.AbsoluteSize.X, host.AbsoluteSize.Y
+		local width, height = math.min(w, h * 0.64), h * 0.23
+		local avatar = render.AbsolutePosition - host.AbsolutePosition
+		local x, y = avatar.X + (render.AbsoluteSize.X - width) / 2, avatar.Y
+		if label then
+			local pos = label.AbsolutePosition - host.AbsolutePosition
+			local beside = mirrored and pos.X - width - 3 or pos.X + label.AbsoluteSize.X + 3
+			if beside >= 0 and beside + width <= w then
+				x, y = beside, pos.Y + (label.AbsoluteSize.Y - height) / 2
+			end
 		end
+		levelLabel.Position = UDim2.fromScale(math.clamp(x, 0, w - width) / w, math.clamp(y, 0, h - height) / h)
+		levelLabel.Size = UDim2.fromScale(width / w, height / h)
+		levelLabel.Text = "[" .. tostring(level) .. "]"
 	end
 
-	local function createLastMatchBadge(host, plr, slot)
-		slot = slot or 1
+	local function createLastMatchBadge(overlay, plr, slot)
 		local badge = Instance.new("Frame")
 		badge.Name = "aerov4LastKit"
 		badge:SetAttribute("UserId", plr.UserId)
 		badge:SetAttribute("Slot", slot)
-		badge.AnchorPoint = Vector2.new(0.5, 0.5)
-		badge.Position = UDim2.new(0.41, (slot - 1) * 58, 0.5, 0)
-		badge.Size = UDim2.fromOffset(54, 56)
 		badge.BackgroundTransparency = 1
-		badge.BorderSizePixel = 0
-		badge.ClipsDescendants = false
-		badge.ZIndex = 10000
-		badge.Visible = false
-
-		local tag = Instance.new("TextLabel")
-		tag.Name = "Tag"
-		tag.AnchorPoint = Vector2.new(0.5, 0)
-		tag.Position = UDim2.new(0.5, 0, 0, -1)
-		tag.Size = UDim2.new(1.1, 0, 0, 14)
-		tag.BackgroundTransparency = 1
-		tag.Text = slot == 1 and "last game" or (slot .. " games ago")
-		tag.TextColor3 = Color3.fromRGB(255, 64, 64)
-		tag.TextSize = 10
-		tag.Font = Enum.Font.FredokaOne
-		tag.TextStrokeTransparency = 0.35
-		tag.TextStrokeColor3 = Color3.new(0, 0, 0)
-		tag.TextXAlignment = Enum.TextXAlignment.Center
-		tag.ZIndex = 10002
-		tag.Parent = badge
+		badge.ZIndex = 3
 
 		local img = Instance.new("ImageLabel")
 		img.Name = "Render"
-		img.AnchorPoint = Vector2.new(0.5, 1)
-		img.Position = UDim2.new(0.5, 0, 1, 1)
-		img.Size = UDim2.fromOffset(44, 41)
+		img.Size = UDim2.fromScale(1, 1)
 		img.BackgroundTransparency = 1
-		img.BorderSizePixel = 0
-		img.ImageTransparency = 0.05
+		img.ImageTransparency = 0.15
 		img.ScaleType = Enum.ScaleType.Fit
-		img.ZIndex = 10001
+		img.ZIndex = 3
 		img.Parent = badge
 
-		badge.Parent = host
+		local tag = Instance.new("TextLabel")
+		tag.Name = "Tag"
+		tag.Position = UDim2.fromScale(0.55, 0.55)
+		tag.Size = UDim2.fromScale(0.45, 0.45)
+		tag.BackgroundColor3 = Color3.fromRGB(15, 21, 34)
+		tag.BorderSizePixel = 0
+		tag.Text = tostring(slot)
+		tag.TextColor3 = Color3.fromRGB(230, 235, 245)
+		tag.TextScaled = true
+		tag.Font = Enum.Font.GothamBold
+		tag.ZIndex = 4
+		local corner = Instance.new("UICorner")
+		corner.CornerRadius = UDim.new(1, 0)
+		corner.Parent = tag
+		tag.Parent = badge
+		badge.Parent = overlay
 		return badge
 	end
 
-	local function ensureLastMatch(host, plr)
-		if not host or not host.Parent then return end
-
-		if not (LastKitToggle and LastKitToggle.Enabled) then
-			for _, old in host:GetChildren() do
-				if old.Name == "aerov4LastKit" then
-					old:Destroy()
-				end
-			end
-			return
-		end
-
-		unclip(host)
-
-		local count = LastKitCount and LastKitCount.Value or 1
+	local function ensureLastMatch(overlay, plr, layout)
+		local cached = lastKitCache[plr.UserId]
+		local count = LastKitToggle.Enabled and type(cached) == "table" and math.min(LastKitCount.Value, #cached) or 0
+		local available = layout.width - layout.side - layout.gap
+		count = math.clamp(math.floor(available / (12 + layout.gap)), 0, count)
 		local badges = {}
-		for _, obj in host:GetChildren() do
+		for _, obj in overlay:GetChildren() do
 			if obj.Name == "aerov4LastKit" then
-				local slot = obj:GetAttribute("Slot") or 1
-				if slot > count or badges[slot] then
+				local slot = obj:GetAttribute("Slot")
+				if slot > count then
 					obj:Destroy()
 				else
 					badges[slot] = obj
 				end
 			end
 		end
-
-		local cached = lastKitCache[plr.UserId]
-		if cached == nil then
-			fetchLastKit(plr)
-		end
-
+		if count == 0 then return end
+		local size = math.min(layout.side * 0.8, available / count - layout.gap)
 		for slot = 1, count do
-			local badge = badges[slot] or createLastMatchBadge(host, plr, slot)
-			local kit = type(cached) == "table" and cached[slot]
-			if kit then
-				local img = badge:FindFirstChild("Render")
-				local image = resolveKitImage(kit)
-				if img and img.Image ~= image then
-					img.Image = image
-				end
-				badge.Visible = true
-			else
-				badge.Visible = false
-			end
+			local badge = badges[slot] or createLastMatchBadge(overlay, plr, slot)
+			local img = badge:FindFirstChild("Render")
+			local image = resolveKitImage(cached[slot])
+			if img.Image ~= image then img.Image = image end
+			layout.place(badge, layout.side + 2 * layout.gap + (slot - 1) * (size + layout.gap), size)
 		end
 	end
 
@@ -18784,14 +18782,14 @@ run(function()
 			badge = Instance.new("TextLabel")
 			badge.Name = "aerov4Party"
 			badge.AnchorPoint = Vector2.new(1, 0)
-			badge.Position = UDim2.new(1, 2, 0, -2)
-			badge.Size = UDim2.fromOffset(16, 16)
+			badge.Position = UDim2.fromScale(1, 0)
+			badge.Size = UDim2.fromScale(0.42, 0.42)
 			badge.BackgroundColor3 = Color3.fromRGB(40, 120, 255)
 			badge.BorderSizePixel = 0
 			badge.TextColor3 = Color3.new(1, 1, 1)
-			badge.TextSize = 11
+			badge.TextScaled = true
 			badge.Font = Enum.Font.GothamBold
-			badge.ZIndex = 10003
+			badge.ZIndex = 7
 			local corner = Instance.new("UICorner")
 			corner.CornerRadius = UDim.new(1, 0)
 			corner.Parent = badge
@@ -18809,45 +18807,50 @@ run(function()
 		badge.Visible = true
 	end
 
-	local function processRender(render)
-		if not KitRender.Enabled or not render or not render.Parent then return end
-		if render.Name ~= "PlayerRender" or not render:IsA("ImageLabel") then return end
-
-		local plr = findPlayerFromRender(render)
-		if not plr then return end
-		if not isEnemy(plr) then
-			local mine, theirs = player:GetAttribute("Team"), plr:GetAttribute("Team")
-			if mine and theirs and mine == theirs then
-				local mateHost = findHost(render)
-				destroyNamed(mateHost, "aerov4KitRender")
-				destroyNamed(mateHost, "aerov4KitLevel")
-				destroyNamed(mateHost, "aerov4LastKit")
-			end
-			return
-		end
-
+	local function processRender(render, seen)
 		local host = findHost(render)
-		if not host or not host.Parent then return end
+		if not host or seen[host] then return end
+		local label = host:FindFirstChild("PlayerName", true)
+		if label and (not label:IsA("GuiObject") or not label.Visible) then label = nil end
+		local plr = findPlayerFromRender(render, label)
+		if not isEnemy(plr) then return end
+		local layout = cardLayout(host, render, label)
+		if not layout then return end
 
-		ensureCurrentKit(host, plr)
-		if LevelToggle and LevelToggle.Enabled then
-			ensureLevel(host, plr)
-		else
-			destroyNamed(host, "aerov4KitLevel")
+		local overlay = overlays[host]
+		if not overlay or overlay.Parent ~= host or overlay:GetAttribute("UserId") ~= plr.UserId then
+			if overlay then overlay:Destroy() end
+			overlay = Instance.new("Frame")
+			overlay.Name = "nyxKitOverlay"
+			overlay:SetAttribute("UserId", plr.UserId)
+			overlay.BackgroundTransparency = 1
+			overlay.Size = UDim2.fromScale(1, 1)
+			overlay.ZIndex = 5
+			overlay.Parent = host
+			overlays[host] = overlay
 		end
-		ensureLastMatch(host, plr)
-		if PartyToggle and PartyToggle.Enabled and lastKitCache[plr.UserId] == nil then
+		ensureCurrentKit(overlay, plr, layout)
+		ensureLevel(overlay, plr, host, render, label, layout.mirrored)
+		ensureLastMatch(overlay, plr, layout)
+		if (LastKitToggle.Enabled or PartyToggle.Enabled) and lastKitCache[plr.UserId] == nil then
 			fetchLastKit(plr)
 		end
-		ensureParty(host, plr)
+		ensureParty(overlay, plr)
+		seen[host] = true
 	end
 
 	local function scanDraft(app)
-		if not app or not app.Parent then return end
-		currentPartyNumbers = getPartyNumbers()
+		if not KitRender.Enabled or not PartyToggle or not app or not app.Parent then return end
+		local seen, renders = {}, {}
+		currentPartyNumbers = PartyToggle.Enabled and getPartyNumbers() or {}
 		for _, obj in app:GetDescendants() do
-			if obj.Name == "PlayerRender" and obj:IsA("ImageLabel") then
-				pcall(processRender, obj)
+			if isAvatar(obj) and obj.Visible then table.insert(renders, obj) end
+		end
+		for _, render in renders do pcall(processRender, render, seen) end
+		for host, overlay in overlays do
+			if not seen[host] then
+				overlay:Destroy()
+				overlays[host] = nil
 			end
 		end
 	end
@@ -18882,11 +18885,6 @@ run(function()
 			scanThread = nil
 		end
 
-		if retryThread then
-			pcall(task.cancel, retryThread)
-			retryThread = nil
-		end
-
 		currentDraft = nil
 		clearLastKitCache()
 		cleanupVisuals()
@@ -18894,24 +18892,12 @@ run(function()
 
 	KitRender = vape.Categories.Utility:CreateModule({
 		Name = "KitRender",
-		Tooltip = "renders enemy kits during draft and shows their last match kit",
+		Tooltip = "Shows each opponent's current kit beside their draft avatar.",
 		Function = function(callback)
 			if callback then
 				cleanupVisuals()
 				clearLastKitCache()
 				startScanner()
-
-				if not PlayerGui:FindFirstChild("MatchDraftApp") then
-					retryThread = task.spawn(function()
-						while KitRender.Enabled and not PlayerGui:FindFirstChild("MatchDraftApp") do
-							task.wait(0.25)
-						end
-						if KitRender.Enabled then
-							startScanner()
-						end
-						retryThread = nil
-					end)
-				end
 			else
 				stopScanner()
 			end
@@ -18921,7 +18907,7 @@ run(function()
 	LastKitToggle = KitRender:CreateToggle({
 		Name = "Show Last Match",
 		Default = true,
-		Tooltip = "shows the kit they used in their last completed match",
+		Tooltip = "Shows smaller icons for previous kits. 1 is the most recent match.",
 		Function = function(callback)
 			if LastKitCount then
 				LastKitCount.Object.Visible = callback
@@ -18947,7 +18933,7 @@ run(function()
 		Min = 1,
 		Max = 5,
 		Default = 1,
-		Tooltip = "how many of they old kits u tryna see gng, 1 is they last game and 5 is 5 games ago",
+		Tooltip = "Maximum number of previous kits to show when space allows.",
 		Function = function()
 			if KitRender and KitRender.Enabled then
 				local app = PlayerGui:FindFirstChild("MatchDraftApp")
@@ -18962,7 +18948,7 @@ run(function()
 	LevelToggle = KitRender:CreateToggle({
 		Name = "show level",
 		Default = true,
-		Tooltip = "shows they level next to they name so u know if they a sweat or not",
+		Tooltip = "Shows the player's level when available.",
 		Function = function()
 			if KitRender and KitRender.Enabled then
 				local app = PlayerGui:FindFirstChild("MatchDraftApp")
@@ -18976,7 +18962,7 @@ run(function()
 	PartyToggle = KitRender:CreateToggle({
 		Name = "show party",
 		Default = true,
-		Tooltip = "puts a number on ppl who queue together, same number means same party",
+		Tooltip = "Matching numbers suggest a possible party based on shared match history.",
 		Function = function()
 			if KitRender and KitRender.Enabled then
 				local app = PlayerGui:FindFirstChild("MatchDraftApp")
