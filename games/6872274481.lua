@@ -7467,7 +7467,6 @@ run(function()
 	local ParticleColor1
 	local ParticleColor2
 	local ParticleSize
-	local visuals = {PreserveSwordIcon = true}
 	local MAX_TARGETS = 5
 	local Boxes, Particles = {}, {}
 	local attacked = {}
@@ -7490,13 +7489,14 @@ run(function()
 	local lastAttackTime = 0
 	local lastTargetTime = 0
 	local lastAnimTime = 0 -- Track when last animation was played to prevent doubling
-	local lastSwingAnim = 0
-	local anims = vape.Libraries.auraanims
+	local lastSwingAnim = 0 -- Gate for the real sword swing so it runs at the sword's own speed
+	local anims, AnimDelay = vape.Libraries.auraanims, tick()
 	local FROZEN_THRESHOLD = 10
 	local HIT_PERIOD = 0.296 -- fallback only; the real period comes from SwordTiming.resolvePeriod
 	local SERVER_FLOOR = 0.292
 	local SERVER_REACH = 14.399
-	local NORMAL_SWORD_SWING_SPEED = 0.35 -- fallback when a sword has no animation timing
+	local NORMAL_SWORD_SWING_SPEED = 0.35 -- Standard in-game sword swing speed, NEVER changes
+	local AURA_SWING_INTERVAL = 0.35 -- cosmetic only: matches the native sword swing; hits keep their own cadence
 	local kaPeriod = HIT_PERIOD
 	local animPeriod = NORMAL_SWORD_SWING_SPEED -- Animation is ALWAYS decoupled from hit timing
 	local kaLastSrv = 0 -- scheduled server time of the last accepted hit
@@ -7915,6 +7915,139 @@ run(function()
 				end
 			end
 		end
+	end
+
+	-- The game's swing is two animations: the character's third-person list and the viewmodel's
+	-- first-person list. Play those exact lists at the sword's own speed, and use playSwordEffect
+	-- only for its sound/effects (playAnimation = false).
+	local swingCycle = 0
+	local SWING_ASSET_FALLBACK = {
+		SWORD_SWING = 'rbxassetid://4947108314',
+		FP_SWING_SWORD = 'rbxassetid://8089691925',
+	}
+
+	-- Item meta stores swing animations either as asset ids or as AnimationType values. Resolve both,
+	-- then play the track the way the game does (Action priority on the model's own Animator).
+	local function swingAssetId(value)
+		if value == nil then return nil end
+		if type(value) == 'string' and value:find('^rbxassetid://') then return value end
+		local util = bedwars.GameAnimationUtil
+		if util and util.getAssetId then
+			local ok, id = pcall(util.getAssetId, util, value)
+			if ok and type(id) == 'string' and id ~= '' then return id end
+		end
+		local types = bedwars.AnimationType
+		local name = type(value) == 'number' and type(types) == 'table' and types[value] or value
+		if type(name) == 'string' then
+			return SWING_ASSET_FALLBACK[name]
+		end
+		return nil
+	end
+
+	-- One track per animator+asset, reused. Building a new Animation + LoadAnimation on every
+	-- swing ran inside the hit path and left an Animation instance behind each call.
+	local swingTrackCache = setmetatable({}, {__mode = 'k'})
+	local function playSwingTrack(model, assetId)
+		if not assetId or typeof(model) ~= 'Instance' then return nil end
+		local humanoid = model:FindFirstChildOfClass('Humanoid')
+		local animator = humanoid and humanoid:FindFirstChildOfClass('Animator')
+		if not animator then return end
+		local cache = swingTrackCache[animator]
+		if not cache then
+			cache = {}
+			swingTrackCache[animator] = cache
+		end
+		local cached = cache[assetId]
+		if cached and pcall(cached.Play, cached) then
+			return cached
+		end
+		cache[assetId] = nil
+		local animation = Instance.new('Animation')
+		animation.AnimationId = assetId
+		local ok, track = pcall(animator.LoadAnimation, animator, animation)
+		animation:Destroy()
+		if not (ok and track) then return end
+		track.Priority = Enum.AnimationPriority.Action
+		cache[assetId] = track
+		track:Play()
+		return track
+	end
+
+	local function isRawAnimId(value)
+		return type(value) == 'string' and value:find('^rbxassetid://') ~= nil
+	end
+
+	local lastThirdTrack
+	local auraSwingUntil = 0
+	local function playAuraSwing(meta, sword)
+		local data = meta and meta.sword
+		if not data then return end
+		local types = bedwars.AnimationType or {}
+		local third = data.swingAnimations
+		if type(third) ~= 'table' or #third == 0 then
+			if types.SWORD_SWING ~= nil then
+				third = {types.SWORD_SWING}
+			else
+				third = {SWING_ASSET_FALLBACK.SWORD_SWING}
+			end
+		end
+		local first = data.firstPersonSwingAnimations
+		if type(first) ~= 'table' or #first == 0 then
+			if types.FP_SWING_SWORD ~= nil then
+				first = {types.FP_SWING_SWORD}
+			else
+				first = {SWING_ASSET_FALLBACK.FP_SWING_SWORD}
+			end
+		end
+
+		local function pick(list)
+			if type(list) ~= 'table' or #list == 0 then return nil end
+			if data.randomizeSwingAnimations then
+				return list[math.random(1, #list)]
+			end
+			return list[math.min(swingCycle, #list - 1) + 1]
+		end
+		local thirdAnim, firstAnim = pick(third), pick(first)
+		if type(third) == 'table' and #third > 0 then
+			swingCycle = (swingCycle + 1) % #third
+		end
+
+		local okThird, thirdId = pcall(swingAssetId, thirdAnim)
+		if okThird and thirdId then
+			if lastThirdTrack then
+				pcall(lastThirdTrack.Stop, lastThirdTrack, 0)
+			end
+			lastThirdTrack = playSwingTrack(lplr.Character, thirdId)
+			local trackLen = lastThirdTrack and lastThirdTrack.Length or 0
+			auraSwingUntil = tick() + math.max(AURA_SWING_INTERVAL, trackLen * 0.9)
+		end
+
+		local viewmodel = bedwars.ViewmodelController
+		if viewmodel and viewmodel.playAnimation and not isRawAnimId(firstAnim) then
+			pcall(function() viewmodel:playAnimation(firstAnim) end)
+		else
+			local okFirst, firstId = pcall(swingAssetId, firstAnim)
+			if okFirst and firstId then
+				local camera = workspace.CurrentCamera
+				pcall(playSwingTrack, camera and camera:FindFirstChild('Viewmodel'), firstId)
+			end
+		end
+
+		local controller = bedwars.SwordController
+		if controller then
+			pcall(function()
+				local skin = sword and sword.itemSkin
+				controller:playSwordEffect(meta, false, {itemSkin = skin, playAnimation = false})
+			end)
+			controller.lastSwing = tick()
+		end
+
+		-- Clients only render a swing when the game announces one over the sync namespace.
+		pcall(function()
+			local syncEvents = bedwars.ClientSyncEvents or (bedwars.Client and bedwars.Client:GetNamespace('Default'))
+			local event = syncEvents and syncEvents:Get('SwordSwing')
+			if event then event:Fire({player = lplr}) end
+		end)
 	end
 
 	-- REAL-TIME USE KITS ENGINE
@@ -9131,7 +9264,13 @@ run(function()
 		end
 		local srvNow = workspace:GetServerTimeNow()
 
-		visuals.playSwordSwing(meta, sword)
+		-- Cosmetic swing runs slower than the hits on purpose; sends are untouched.
+		local swingInterval = store.auraSwingInterval or AURA_SWING_INTERVAL
+		if not store.noAuraSwing and not handIsNonMelee() and tick() - lastSwingAnim >= swingInterval and tick() >= auraSwingUntil then
+			playAuraSwing(meta, sword)
+			lastSwingAnim = tick()
+			lastAnimTime = lastSwingAnim
+		end
 
 		lastAttackTime = tick()
 		store.attackReach = (dist * 100) // 1 / 100
@@ -9167,7 +9306,9 @@ run(function()
 		return true
 	end
 
-	local function setupAuraVisuals()
+	local function createAuraVisuals()
+		local visuals = {PreserveSwordIcon = true}
+
 		local function cancelBoxTween(slot)
 			local tween = slot.Tween
 			if tween then
@@ -9265,45 +9406,6 @@ run(function()
 		local wristConnection, animatedWrist, restPose, wristTween
 		local currentMode, frameIndex
 
-		local function wristMode()
-			if not Attacking or store.noAuraSwing or (LegitAura and LegitAura.Enabled) then return end
-			local mode = AnimationMode and AnimationMode.Value
-			local sequence = anims[mode]
-			if mode == 'Random' or (type(sequence) == 'table' and #sequence > 0) then
-				return mode, sequence
-			end
-		end
-
-		function visuals.playSwordSwing(meta, sword)
-			-- A manual swing already plays the game's effect. Never replay it or update the input timestamp.
-			if store.noAuraSwing or (LegitAura and LegitAura.Enabled) or handIsNonMelee() then return end
-			local controller = bedwars.SwordController
-			local data = meta and meta.sword
-			if not controller or not data then return end
-
-			local now = tick()
-			local interval = tonumber(store.auraSwingInterval) or tonumber(data.attackSpeed)
-			if not interval or interval <= 0 then interval = NORMAL_SWORD_SWING_SPEED end
-			local custom = SwingTime and SwingTime.Enabled and SwingTimeSlider and tonumber(SwingTimeSlider.Value)
-			if custom and custom > 0 then
-				interval = math.max(custom, 0.11)
-			end
-			local manual = tonumber(controller.lastSwing) or 0
-			if now < lastSwingAnim + interval or (manual <= now and now < manual + interval) then return end
-
-			-- Let the game select and blend the character and first-person animations for this skin.
-			local config = {itemSkin = sword and sword.itemSkin}
-			if wristConnection and wristMode() and getKillauraWrist() then
-				config.playAnimation = false
-			end
-			lastSwingAnim, lastAnimTime = now, now
-			if bedwars.swingEffect then
-				pcall(bedwars.swingEffect, meta, config)
-			elseif controller.playSwordEffect then
-				pcall(controller.playSwordEffect, controller, meta, false, config)
-			end
-		end
-
 		local function clearWristTween()
 			if wristTween then
 				wristTween:Cancel()
@@ -9319,14 +9421,16 @@ run(function()
 		end
 
 		local function stepWristAnimation()
-			local mode, sequence = wristMode()
-			if not mode and not animatedWrist then return end
+			local active = Attacking and not (LegitAura and LegitAura.Enabled)
+			if not active and not animatedWrist then return end
 			local wrist = getKillauraWrist()
 			if animatedWrist and animatedWrist ~= wrist then resetWrist() end
 			if not wrist then return end
 
+			local mode = AnimationMode.Value
+			local sequence = anims[mode]
 			local playing = wristTween and wristTween.PlaybackState == Enum.PlaybackState.Playing
-			if not mode then
+			if not active or (mode ~= 'Random' and (type(sequence) ~= 'table' or #sequence == 0)) then
 				if currentMode then
 					currentMode = nil
 					clearWristTween()
@@ -9397,8 +9501,10 @@ run(function()
 			visuals.stopWristAnimation()
 			visuals.updateSwordIcon()
 		end
+
+		return visuals
 	end
-	setupAuraVisuals()
+	local visuals = createAuraVisuals()
 
 	local function startKillauraFireLoop()
 		if killauraFireLoop then return end
@@ -9748,7 +9854,12 @@ run(function()
 							if not isClaw and not liveProj and (tick() - lastAnimTime) >= animPeriod then
 								local allowSwingAnim = not (LegitAura and LegitAura.Enabled)
 								if allowSwingAnim then
+									-- Fixed animation period to prevent stuttering/doubling
+									local swingSpeed = (SwingTime and SwingTime.Enabled)
+										and math.max(SwingTimeSlider.Value, 0.11)
+										or animPeriod
 									lastAnimTime = tick()
+									AnimDelay = tick() + swingSpeed
 									if isOnTinker() then
 										playTinkerSwing()
 									end
@@ -9836,7 +9947,7 @@ run(function()
 				SwingTimeSlider.Object.Visible = callback
 			end
 		end,
-		Tooltip = 'Override the time between visual swings. Zero uses the sword default.'
+		Tooltip = 'change ur swing time'
 	})
 	SwingTimeSlider = Killaura:CreateSlider({
 		Name = 'Custom Swing Speed',
@@ -9848,7 +9959,6 @@ run(function()
 	})
 	Animation = Killaura:CreateToggle({
 		Name = 'Custom Animation',
-		Tooltip = 'Leave off to use the normal in-game sword swing. Enable for custom wrist poses.',
 		Function = function(callback)
 			if AnimationMode then AnimationMode.Object.Visible = callback end
 			if AnimationTween then AnimationTween.Object.Visible = callback end
