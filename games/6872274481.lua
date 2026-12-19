@@ -18495,6 +18495,51 @@ run(function()
 		return image:find("type=avatarheadshot", 1, true) ~= nil or image:find("/headshot-thumbnail/", 1, true) ~= nil
 	end
 
+	local function visibleInDraft(obj, app)
+		local center = obj.AbsolutePosition + obj.AbsoluteSize * 0.5
+		local node = obj.Parent
+		while node and node ~= app do
+			if node:IsA("GuiObject") then
+				if not node.Visible then return false end
+				if node.ClipsDescendants then
+					local at = center - node.AbsolutePosition
+					if at.X < 0 or at.Y < 0 or at.X > node.AbsoluteSize.X or at.Y > node.AbsoluteSize.Y then return false end
+				end
+			end
+			node = node.Parent
+		end
+		return node == app
+	end
+
+	local function assetKey(image)
+		local value = tostring(image or "")
+		return value:match("^rbxassetid://(%d+)") or value:match("[?&]id=(%d+)") or value
+	end
+
+	local function isRankImage(obj, rankImages)
+		if obj.ImageTransparency >= 1 then return false end
+		if rankImages[assetKey(obj.Image)] then return true end
+		return obj.Name:lower():find("rank", 1, true) or obj.Parent.Name:lower():find("rank", 1, true)
+	end
+
+	-- The avatar and medal can live under separate layout containers.
+	local function rankForRow(render, host, ranks)
+		local pos, size = render.AbsolutePosition, render.AbsoluteSize
+		local best, bestScore = nil, math.huge
+		for _, rank in ranks do
+			local p, s = rank.AbsolutePosition, rank.AbsoluteSize
+			local dx = p.X - (pos.X + size.X)
+			local dy = math.abs(p.Y + s.Y * 0.5 - (pos.Y + size.Y * 0.5))
+			local sameCard = host and rank:IsDescendantOf(host)
+			if s.X > 0 and s.Y > 0 and dy < size.Y * 0.45 and dx >= -size.X * 0.25
+				and (sameCard or dx <= size.X * 1.5) then
+				local score = dy * 2 + math.abs(dx) + (sameCard and 0 or size.X)
+				if score < bestScore then best, bestScore = rank, score end
+			end
+		end
+		return best
+	end
+
 	local function findHost(render)
 		local node = render.Parent
 		local fallback
@@ -18554,26 +18599,34 @@ run(function()
 
 	-- The small roster uses clipped rows and may share a single card across a team.
 	-- Position each badge in the draft's coordinate space so list layouts stay intact.
-	local function compactLayout(app, render, label, level)
+	local function compactLayout(app, render, label, level, rank)
 		local screen = app.AbsoluteSize
 		local pos = render.AbsolutePosition - app.AbsolutePosition
 		local size = render.AbsoluteSize
 		local row = math.min(size.X, size.Y)
 		if row < 10 or screen.X <= 0 or screen.Y <= 0 then return end
 		local center = pos.Y + size.Y / 2
-		local gap = math.max(2, row * 0.08)
+		local gap = rank and 2 or math.max(2, row * 0.08)
 		local side = math.min(30, row * 0.78)
-		if pos.X < 0 or pos.X + size.X > screen.X or center < side / 2 or center + side / 2 > screen.Y then return end
-		-- Leave one avatar width for the native rank medal.
+		-- Only estimate the reserved space while the medal is missing.
 		local x = pos.X + size.X + row + gap
+		if rank then
+			local medal = rank.AbsolutePosition - app.AbsolutePosition
+			x = medal.X + rank.AbsoluteSize.X + gap
+			center = medal.Y + rank.AbsoluteSize.Y * 0.5
+			side = math.min(side, math.max(12, rank.AbsoluteSize.Y * 1.1))
+		end
+		if pos.X < 0 or pos.X + size.X > screen.X or center < side / 2 or center + side / 2 > screen.Y then return end
 		local edge = screen.X - gap
-		if label then
+		if label and (not label:IsA("TextLabel") or (label.Text ~= "" and label.TextTransparency < 1)) then
 			local name = label.AbsolutePosition - app.AbsolutePosition
-			if name.X + label.AbsoluteSize.X > x and name.Y <= center and name.Y + label.AbsoluteSize.Y >= center then
+			if name.X >= x and name.Y <= center and name.Y + label.AbsoluteSize.Y >= center then
 				edge = math.min(edge, name.X - gap)
 			end
 		end
-		if edge - x < side then
+		if rank and edge - x >= 10 then
+			side = math.min(side, edge - x)
+		elseif edge - x < side then
 			-- Near the right edge, keep the current kit on the free side of the avatar.
 			x = pos.X - side - 2 * gap
 			if x < 0 then return end
@@ -18878,29 +18931,18 @@ run(function()
 		badge.Visible = true
 	end
 
-	local function processRender(render, seen, app)
-		local node = render.Parent
-		local center = render.AbsolutePosition + render.AbsoluteSize * 0.5
-		while node and node ~= app do
-			if node:IsA("GuiObject") then
-				if not node.Visible then return end
-				if node.ClipsDescendants then
-					local at = center - node.AbsolutePosition
-					if at.X < 0 or at.Y < 0 or at.X > node.AbsoluteSize.X or at.Y > node.AbsoluteSize.Y then return end
-				end
-			end
-			node = node.Parent
-		end
-		if not node then return end
+	local function processRender(render, seen, app, ranks)
+		if not visibleInDraft(render, app) then return end
 		local host = findHost(render)
 		local label = host and host:FindFirstChild("PlayerName", true)
 		if label and (not label:IsA("GuiObject") or not label.Visible) then label = nil end
 		local plr = findPlayerFromRender(render, label)
 		if not isEnemy(plr) then return end
+		local rank = rankForRow(render, host, ranks)
 		local layout, parent
-		if not label or render.AbsoluteSize.Y <= 40 or host.AbsoluteSize.Y <= 40 then
+		if rank or not label or render.AbsoluteSize.Y <= 40 or host.AbsoluteSize.Y <= 40 then
 			parent = app
-			layout = compactLayout(app, render, label, LevelToggle.Enabled and plr:GetAttribute("PlayerLevel"))
+			layout = compactLayout(app, render, label, LevelToggle.Enabled and plr:GetAttribute("PlayerLevel"), rank)
 		else
 			parent = host
 			layout = cardLayout(host, render, label)
@@ -18932,12 +18974,23 @@ run(function()
 
 	local function scanDraft(app)
 		if not KitRender.Enabled or not PartyToggle or not app or not app.Parent then return end
-		local seen, renders = {}, {}
+		local seen, renders, ranks, rankImages = {}, {}, {}, {}
 		currentPartyNumbers = PartyToggle.Enabled and getPartyNumbers() or {}
-		for _, obj in app:GetDescendants() do
-			if isAvatar(obj) and obj.Visible then table.insert(renders, obj) end
+		for _, meta in bedwars.RankMeta or {} do
+			if type(meta) == "table" and meta.image and meta.image ~= "" then
+				rankImages[assetKey(meta.image)] = true
+			end
 		end
-		for _, render in renders do pcall(processRender, render, seen, app) end
+		for _, obj in app:GetDescendants() do
+			if (obj:IsA("ImageLabel") or obj:IsA("ImageButton")) and obj.Visible then
+				if isAvatar(obj) then
+					table.insert(renders, obj)
+				elseif isRankImage(obj, rankImages) and visibleInDraft(obj, app) then
+					table.insert(ranks, obj)
+				end
+			end
+		end
+		for _, render in renders do pcall(processRender, render, seen, app, ranks) end
 		for render, overlay in overlays do
 			if not seen[render] then
 				overlay:Destroy()
@@ -18983,7 +19036,7 @@ run(function()
 
 	KitRender = vape.Categories.Utility:CreateModule({
 		Name = "KitRender",
-		Tooltip = "Shows each opponent's current kit beside their draft avatar.",
+		Tooltip = "Shows each opponent's current kit next to their rank in the draft.",
 		Function = function(callback)
 			if callback then
 				cleanupVisuals()

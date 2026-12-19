@@ -48,6 +48,7 @@ function module:CreateToggle(o)
 end
 module.CreateSlider = module.CreateToggle
 local meta = {none = {renderImage = "rbxassetid://10"}, elk_master = {renderImage = ""}}
+local gold = "rbxassetid://77"
 local milo, sigrid = "rbxassetid://20", "rbxassetid://30"
 local scan, clear, history, parties
 local scanner
@@ -71,7 +72,7 @@ local env = {
 			scanner = nil
 		end
 	},
-	bedwars = {BedwarsKitMeta = meta},
+	bedwars = {BedwarsKitMeta = meta, RankMeta = {gold = {image = gold}}},
 	kitImageIds = {mimic = milo, elk_master = sigrid, none = "rbxassetid://11"},
 	Instance = r.Instance, Enum = r.Enum, UDim = r.UDim, UDim2 = r.UDim2, Vector2 = r.Vector2, Color3 = r.Color3,
 	-- Surface per-card errors that the live scanner isolates.
@@ -303,6 +304,69 @@ for _, name in {"MatchDraftPlayerCard", "TeamColumn"} do
 	end
 	assert(icon(overlays[6]).Image == sigrid, "single kit attribute")
 end
+
+-- Native medals vary in size and can sit slightly higher or lower than the avatar.
+local function medal(parent, kind, name, x, y, size, asset)
+	local obj = make(kind, name, parent)
+	obj.AbsolutePosition, obj.AbsoluteSize = V(x, y), V(size, size)
+	obj.Image = asset or "rbxassetid://78"
+	return obj
+end
+local function checkRank(overlay, rank, gap)
+	local tile = rect(rect({x = 0, y = 36, w = 628, h = 611}, overlay), icon(overlay))
+	local distance = tile.x - rank.AbsolutePosition.X - rank.AbsoluteSize.X
+	local center = rank.AbsolutePosition.Y + rank.AbsoluteSize.Y / 2
+	if gap then
+		assert(math.abs(distance - gap) < 0.01, "kit gap at " .. rank.Name .. " was " .. distance)
+	else
+		assert(distance >= 1.99 and distance <= 5, "kit too far from full-size card rank")
+	end
+	assert(math.abs(tile.y + tile.h / 2 - center) < 0.01, "kit not aligned with " .. rank.Name)
+end
+local hidden = medal(rows[1].Parent, "ImageLabel", "RankIcon", 510, 135, 12)
+hidden.Visible = false
+local holder = make("Frame", "Rank", rows[3].Parent)
+holder.AbsolutePosition, holder.AbsoluteSize = V(510, 177), V(24, 24)
+local ranks = {
+	medal(rows[1].Parent, "ImageLabel", "RankIcon", 512, 131, 18),
+	medal(rows[2].Parent, "ImageButton", "PlayerRank", 514, 158, 16),
+	medal(holder, "ImageLabel", "Icon", 512, 180, 18),
+	medal(rows[4].Parent, "ImageLabel", "3", 513, 202, 20, gold)
+}
+for pass = 1, 2 do
+	if pass == 2 then
+		ranks[1].AbsolutePosition, ranks[1].AbsoluteSize = V(518, 135), V(14, 14)
+	end
+	scan(draft)
+	local overlays, n = compactOverlays()
+	assert(n == 4, "rank detection lost a player or duplicated a badge")
+	for i, rank in ranks do
+		checkRank(overlays[compactPlayers[i].UserId], rank, 2)
+	end
+end
+for _, rank in ranks do rank:Destroy() end
+holder:Destroy()
+hidden:Destroy()
+
+-- Separate medal column at the screenshot's scale, with a 36px GUI inset.
+local firstRow = rows[1].Parent
+local prevOrigin = firstRow.AbsolutePosition
+draft.AbsoluteSize = V(623, 607)
+column.AbsolutePosition, column.AbsoluteSize = V(481, 114), V(53, 111)
+firstRow.AbsolutePosition, rows[1].AbsolutePosition = V(481, 114), V(481, 114)
+local native = medal(draft, "ImageLabel", "5", 508, 116, 20, "https://www.roblox.com/asset/?id=77")
+local wrongRow = medal(draft, "ImageLabel", "RankIcon", 505, 91, 19)
+scan(draft)
+local mock = compactOverlays()
+local bounds = rect({x = 0, y = 36, w = 623, h = 607}, mock[enemy.UserId])
+local tile = rect(bounds, icon(mock[enemy.UserId]))
+assert(math.abs(tile.x - 530) < 0.01 and math.abs(tile.y + tile.h / 2 - 126) < 0.01, "screenshot rank alignment")
+assert(tile.h <= 20 and recent(mock[enemy.UserId]), "current kit exceeds row or hides the previous kit")
+native:Destroy()
+wrongRow:Destroy()
+firstRow.AbsolutePosition, rows[1].AbsolutePosition = prevOrigin, prevOrigin
+column.AbsolutePosition, column.AbsoluteSize = V(486, 129), V(48, 96)
+
 -- Reflow around the edge of a narrower viewport without covering the rank or the avatar.
 draft.AbsoluteSize = V(548, 611)
 rows[4].Name = "AvatarHeadshot"
@@ -332,6 +396,20 @@ column.Visible = false
 scan(draft)
 assert(select(2, compactOverlays()) == 0, "hidden column kept badges")
 column:Destroy()
+clear()
+
+-- A named, full-size card should also follow its rank when one is visible.
+b.AbsolutePosition = V(300, 250)
+b.PlayerRender.AbsolutePosition = V(304, 254)
+b.PlayerName.AbsolutePosition = V(365, 253)
+local largeRank = medal(b, "ImageLabel", "RankIcon", 365, 272, 24)
+scan(draft)
+local wide, count = compactOverlays()
+assert(count == 1 and wide[other.UserId] and empty(b), "ranked card kept the old in-card icon")
+checkRank(wide[other.UserId], largeRank)
+largeRank.Visible = false
+scan(draft)
+assert(select(2, compactOverlays()) == 0 and icon(b), "hidden rank retained a floating icon")
 clear()
 
 -- Enable before the draft opens, then exercise closing, re-opening and disabling.
