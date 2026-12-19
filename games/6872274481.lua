@@ -3786,7 +3786,7 @@ run(function()
 						if tick() < aimReactAt then
 							ease = ease * 0.25
 						end
-						local step = math.min(angle * alpha * ease, math.rad(600) * dt)
+						local step = math.min(angle * alpha * ease, math.rad(math.max(AimSpeed.Value, 1) * 30) * dt)
 						camCF = camCF:Lerp(targetCFrame, step / angle)
 					end
 					return camCF, ent.RootPart
