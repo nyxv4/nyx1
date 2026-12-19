@@ -2313,6 +2313,7 @@ components = {
 		return optionapi
 	end,
 	TwoSlider = function(optionsettings, children, api)
+		api.Options = api.Options or {}
 		local optionapi = {
 			Type = 'TwoSlider',
 			ValueMin = optionsettings.DefaultMin or optionsettings.Min,
@@ -3767,7 +3768,8 @@ end
 function mainapi:CreateCategory(categorysettings)
 	local categoryapi = {
 		Type = 'Category',
-		Expanded = false
+		Expanded = false,
+		Options = {}
 	}
 
 	local window = Instance.new('TextButton')
