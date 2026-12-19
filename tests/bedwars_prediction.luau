@@ -1,10 +1,12 @@
 -- From the repo root: lune run tests/bedwars_prediction.luau
--- Exercise the actual targeting math against a flat floor with a synthetic clock.
+-- Exercise the actual targeting math against synthetic terrain and a controlled clock.
 local fs = require("@lune/fs")
 local luau = require("@lune/luau")
 local r = require("@lune/roblox")
 local V, zero = r.Vector3.new, r.Vector3.zero
 local now, floor, target = 10, 0, nil
+local function flatFloor() return floor end
+local surface = flatFloor
 local map = r.Instance.new("Model")
 local ground = r.Instance.new("Part")
 ground.Parent = map
@@ -16,8 +18,9 @@ local world = {
 	FindFirstChild = function() return map end,
 	GetServerTimeNow = function() return now end,
 	Raycast = function(_, position, direction)
-		if floor and position.Y >= floor and position.Y + direction.Y <= floor then
-			return {Position = V(position.X, floor, position.Z), Instance = ground}
+		local y = surface(position.X, position.Z)
+		if y and position.Y >= y and position.Y + direction.Y <= y then
+			return {Position = V(position.X, y, position.Z), Instance = ground}
 		end
 	end
 }
@@ -144,7 +147,160 @@ check(V(0, 3.4, -120), V(10, -12, 0), lag, 0)
 meta.gravitationalAcceleration = 0
 check(V(0, 3, -250), V(15, 0, 0), lag, 4)
 meta.gravitationalAcceleration = drop
+
+-- Follow complete jumps from takeoff through touchdown. Check where the
+-- projectile actually crosses the target, independent of the predicted time.
+local airborneCount, airborneWorst = 0, 0
+local function verifyFlight(label, expectedAt)
+	local launch, reason = shot()
+	assert(launch, label .. ": " .. tostring(reason))
+	local t = (target.RootPart.Position.Z - origin.Z) / launch.Z
+	assert(t > 0 and t <= meta.lifetimeSec and math.abs(launch.Magnitude - speed) < 0.001)
+	local actual = origin + launch * t - V(0, 0.5 * drop * t * t, 0)
+	local expected = expectedAt(t + lib.getlag()) + V(0, 0.5, 0)
+	local miss = (actual - expected).Magnitude
+	assert(miss < 0.05, string.format("%s missed by %.4f studs, got %s expected %s", label, miss, tostring(actual), tostring(expected)))
+	airborneCount += 1
+	airborneWorst = math.max(airborneWorst, miss)
+end
+
+local jumpSpeed = 42.6
+for _, hz in {20, 40, 60, 120} do
+	for _, delay in {0, 0.05, 0.12} do
+		for _, distance in {8, 22, 52} do
+			lib.setlag(delay)
+			local function jump(t)
+				return V(16 * t, 3 + math.max(0, jumpSpeed * t - world.Gravity * t * t / 2), -distance)
+			end
+			local root = newTarget(jump(-1 / hz), V(16, 0, 0))
+			lib.Observe(root, root.Position, root.AssemblyLinearVelocity, false, world.Gravity, origin, 3)
+			for frame = 0, math.ceil(0.5 * hz) do
+				now += 1 / hz
+				local dt = frame / hz
+				local air = dt < 2 * jumpSpeed / world.Gravity
+				root.Position = jump(dt)
+				root.AssemblyLinearVelocity = V(16, air and jumpSpeed - world.Gravity * dt or 0, 0)
+				target.Humanoid.FloorMaterial = air and r.Enum.Material.Air or r.Enum.Material.Grass
+				lib.Observe(root, root.Position, root.AssemblyLinearVelocity, air, world.Gravity, origin, 3)
+				verifyFlight(string.format("jump %d Hz frame %d lag %.2f dist %d", hz, frame, delay, distance), function(u)
+					return jump(dt + u)
+				end)
+			end
+		end
+	end
+end
+
+-- A landing is possible only where the falling target crosses a surface.
+-- Each row supplies the terrain and the independently known landing height.
+speed = 240
+for _, case in {
+	{"drop", function(x) return x < 1.5 and 0 or -6 end, -6},
+	{"ledge", function(x) if x < 1.5 then return 0 end end, nil},
+	{"gap", function(x) if x > 1.5 then return 0 end end, 0},
+	{"lower platform beyond gap", function(x)
+		if x < 1.5 then return 0 end
+		if x >= 4 then return -6 end
+	end, -6},
+	{"step up", function(x) return x < 1.5 and -6 or 0 end, 0},
+} do
+	surface = case[2]
+	for _, distance in {16, 40, 60, 95} do
+		for _, delay in {0, 0.06} do
+			lib.setlag(delay)
+			local start = V(0, 5, -distance)
+			local velocity = V(20, -1, 0)
+			newTarget(start, velocity)
+			verifyFlight(case[1] .. " " .. distance, function(u)
+				local p = start + velocity * u
+				local y = p.Y - 0.5 * world.Gravity * u * u
+				return V(p.X, case[3] and math.max(y, case[3] + 3) or y, p.Z)
+			end)
+		end
+	end
+end
+-- A higher platform determines touchdown, but it cannot raise the target
+-- before the jump has cleared its edge.
+for _, rise in {3, 3.05} do
+	surface = function(x) return x < 3 and 0 or rise end
+	for _, distance in {8, 40, 95, 140} do
+		lib.setlag(0)
+		newTarget(V(0, 3, -distance), V(20, jumpSpeed, 0))
+		verifyFlight("jump onto platform " .. distance, function(u)
+			local dy = jumpSpeed * u - world.Gravity * u * u / 2
+			return V(20 * u, 3 + (u > jumpSpeed / world.Gravity and math.max(dy, rise) or dy), -distance)
+		end)
+	end
+end
+surface = flatFloor
+for _, vy in {-0.89, 0, 0.89} do
+	check(V(0, 3.5, -95), V(0, vy, 0), 0, 0)
+end
+
+-- A shot can arrive between the last observation and the next physics tick.
+lib.setlag(0.02)
+for _, dt in {0, 0.002, 0.016} do
+	local root = newTarget(V(0, 3, -36), zero)
+	lib.Observe(root, root.Position, zero, false, world.Gravity, origin, 3)
+	now += dt
+	target.Humanoid.FloorMaterial = r.Enum.Material.Air
+	root.AssemblyLinearVelocity = V(0, jumpSpeed, 0)
+	verifyFlight("takeoff after " .. dt, function(u)
+		return V(0, 3 + jumpSpeed * u - world.Gravity * u * u / 2, -36)
+	end)
+end
+
+-- Horizontal knockback decays, while the vertical component follows gravity.
+for _, distance in {15, 52, 125} do
+	local start = V(0, 3, -distance)
+	local root = newTarget(start, zero)
+	lib.Observe(root, start, zero, false, world.Gravity, origin, 3)
+	lib.markKnockback(root, 1)
+	now += 0.025
+	target.Humanoid.FloorMaterial = r.Enum.Material.Air
+	root.AssemblyLinearVelocity = V(24, 35, 0)
+	verifyFlight("knockback " .. distance, function(u)
+		local x = 24 * (1 - math.exp(-1.8 * u)) / 1.8
+		return start + V(x, math.max(0, 35 * u - world.Gravity * u * u / 2), 0)
+	end)
+end
+
+-- Construct a shot whose low arc intersects at the exact transition between
+-- free fall and ground motion. Rounding must not select the late high arc.
+speed = 120
+for _, delay in {0.025, 0.1} do
+	lib.setlag(delay)
+	local touchdown = (jumpSpeed + math.sqrt(jumpSpeed ^ 2 + 2 * world.Gravity * 15)) / world.Gravity
+	local t = touchdown - delay
+	for _, vx in {0, 24} do
+		local distance = math.sqrt((speed * t) ^ 2 - (vx * touchdown) ^ 2 - (0.5 * drop * t * t) ^ 2)
+		local start = V(0, 18, -distance)
+		newTarget(start, V(vx, jumpSpeed, 0))
+		verifyFlight("exact touchdown", function(u)
+			return V(vx * u, math.max(3, 18 + jumpSpeed * u - world.Gravity * u * u / 2), -distance)
+		end)
+	end
+end
+speed = 240
+
+-- Far enough above the floor to reach terminal velocity during the flight.
+for _, delay in {0, 0.12} do
+	lib.setlag(delay)
+	for _, vy in {-75, -145, -150} do
+		for _, distance in {30, 110, 180, 260} do
+			local start = V(0, 125, -distance)
+			newTarget(start, V(14, vy, 0))
+			verifyFlight("fall " .. vy .. " at " .. distance, function(u)
+				local accelerating = math.min(u, (150 + vy) / world.Gravity)
+				local y = start.Y + vy * accelerating - 0.5 * world.Gravity * accelerating ^ 2 - 150 * (u - accelerating)
+				return V(14 * u, math.max(y, 3), start.Z)
+			end)
+		end
+	end
+end
+speed = 120
+lib.setlag(lag)
 print(string.format("%d trajectories passed, maximum error %.6f studs", count, worst))
+print(string.format("%d airborne checks passed, maximum error %.6f studs", airborneCount, airborneWorst))
 
 -- A second shot must see the new direction, even within the old 150 ms filter.
 local root = newTarget(V(0, 3, -80), V(16, 0, 0))

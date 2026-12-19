@@ -1308,14 +1308,14 @@ update_inputs = function(track, hum, t2, vel, kb)
 	end
 end
 
-local function get_key_route(track, now2)
+local function get_key_route(track, now2, timed)
 	local inputs = track and track.inputs
 	if not inputs or #inputs == 0 or now2 - (track.inputTime or -math.huge) > key_fresh then
 		return nil
 	end
 
 	-- A constant zero MoveDirection provides no input history. Use observed motion.
-	if #inputs == 1 and inputs[1].move.Magnitude <= epsilon then
+	if timed and #inputs == 1 and inputs[1].move.Magnitude <= epsilon then
 		return nil
 	end
 
@@ -1559,6 +1559,55 @@ local cover_lift = 2
 local aim_lift = 0.5
 local TERMINAL_FALL = 150
 
+-- Use the same piecewise fall for terrain contact and in-flight positions.
+local function fall_profile(y, vy, gravity)
+	local cap = math.max((vy + TERMINAL_FALL) / gravity, 0)
+	local cap_y = y + (vy - 0.5 * gravity * cap) * cap
+	local function contact(height)
+		if height <= cap_y then
+			return cap + (cap_y - height) / TERMINAL_FALL
+		end
+		local t, grounded = calc_landing_t(y, height, vy, gravity)
+		return grounded and 0 or t
+	end
+	return contact, cap, cap_y
+end
+
+-- A floor under the current position need not be under the landing.
+-- Sample along the path, then verify support when the feet reach each height.
+local function projected_landing(pos, height, initial, rise, contact, drift, cast, core)
+	local best, earliest
+	local function consider(floor)
+		if not floor then return end
+		local t = contact(floor + height)
+		if not t or t <= 0 or (earliest and t >= earliest) then return end
+		local offset = drift(t)
+		local root = Vector3.new(pos.X + offset.X, floor + height, pos.Z + offset.Z)
+		local support = trace_ground(root, cast, core)
+		if support and math.abs(support - floor) < 0.05 then
+			best, earliest = floor, t
+		end
+	end
+	local current = initial and contact(initial + height)
+	if current and (current == 0 or drift(current).Magnitude < 0.01) then
+		return initial, current
+	end
+	consider(initial)
+	-- If the current platform ends, search for lower ground across the gap.
+	local horizon = earliest or math.max(current or 0, contact(pos.Y - 12))
+	local steps = math.clamp(math.ceil(drift(horizon).Magnitude / 2), 1, 6)
+	local top = pos + Vector3.new(0, rise, 0)
+	local last = initial
+	for step = 1, steps do
+		local t = horizon * step / steps
+		if earliest and t >= earliest then break end
+		local floor = trace_one(top + drift(t), cast, core)
+		if floor ~= last then consider(floor) end
+		last = floor
+	end
+	return best, earliest
+end
+
 local function solve_trajectory(from2, shot_spd, grav, foe_pos, foe_vel, plr_grav, plr_tall, plr_hop, cast, foe_inair, foe_core_pos, foe_core, lo_t, strict, options)
 	local timed = options and options.RequireIntercept
 	resolve_rounds()
@@ -1615,6 +1664,7 @@ local function solve_trajectory(from2, shot_spd, grav, foe_pos, foe_vel, plr_gra
 		foe_inair = math.abs(foe_vel.Y) > 0.01
 	end
 
+	local measured_y = foe_vel.Y
 	local move = get_foe_move(foe_core, foe_core_pos, foe_vel, foe_inair, plr_grav)
 	if move.invalid and strict then
 		return nil
@@ -1623,15 +1673,20 @@ local function solve_trajectory(from2, shot_spd, grav, foe_pos, foe_vel, plr_gra
 	foe_pos = foe_core_pos + foe_shift
 	foe_vel = move.velocity
 	local stopped = false
-	if timed and move.state and not move.knockback and not move.flying then
+	if timed and move.state and not move.flying then
 		local track = move.state
-		-- Averaging vertical speed across a jump biases it upward under gravity.
-		if foe_inair and plr_grav > 0 then
-			foe_vel = Vector3.new(foe_vel.X, track.assembly.Y, foe_vel.Z)
+		-- The motion cache may still hold the preceding frame at takeoff.
+		-- Keep its spike rejection, but don't smooth gravity or a fresh jump.
+		if plr_grav > 0 then
+			local vy = track.assembly.Y
+			if not track.velocityCandidate and math.abs(measured_y - vy) <= 70 then
+				vy = measured_y
+			end
+			foe_vel = Vector3.new(foe_vel.X, foe_inair and vy or 0, foe_vel.Z)
 		end
 		-- A measured stop supersedes history from the preceding run. Keep
 		-- displacement tracking for entities that never provide velocity.
-		if track.lastMoving and track.time - track.lastMoving <= key_fresh and (track.assembly * flat_mask).Magnitude < 0.1 then
+		if not move.knockback and track.lastMoving and track.time - track.lastMoving <= key_fresh and (track.assembly * flat_mask).Magnitude < 0.1 then
 			stopped = true
 			foe_vel = Vector3.new(0, foe_vel.Y, 0)
 		end
@@ -1724,12 +1779,13 @@ local function solve_trajectory(from2, shot_spd, grav, foe_pos, foe_vel, plr_gra
 		end
 	end
 
-	local key_route = not stopped and not move.knockback and not move.flying and get_key_route(move.state, workspace:GetServerTimeNow())
+	local key_route = not stopped and not move.knockback and not move.flying and get_key_route(move.state, workspace:GetServerTimeNow(), timed)
 	local ground_y2, landing_t, ground_limit
+	local cap_t, cap_y
 	if plr_tall > 0 then
 		local ground_y = trace_ground(foe_core_pos, cast, foe_core)
 		local jump_state = move.state
-		if not ground_y
+		if not timed and not ground_y
 			and foe_inair
 			and plr_grav > 0
 			and not move.knockback
@@ -1747,12 +1803,30 @@ local function solve_trajectory(from2, shot_spd, grav, foe_pos, foe_vel, plr_gra
 		end
 		if ground_y then
 			ground_limit = ground_y + plr_tall + foe_shift.Y
-			if foe_inair and not move.knockback and not move.flying and math.abs(foe_vel.Y) < 1 and foe_core_pos.Y - (ground_y + plr_tall) < 0.6 then
+			if not timed and foe_inair and not move.knockback and not move.flying and math.abs(foe_vel.Y) < 1 and foe_core_pos.Y - (ground_y + plr_tall) < 0.6 then
 				foe_inair = false
 				foe_accel = Vector3.zero
 			end
 		end
-		if ground_y and (foe_accel.Y < 0 or hop_vel) and not move.flying then
+		if timed and foe_accel.Y < 0 then
+			local contact, cap, y = fall_profile(foe_core_pos.Y, foe_vel.Y, plr_grav)
+			local function drift(t)
+				if move.knockback and move.impulse and move.knockbackBase then
+					local decay = math.max(move.decay or 1.8, epsilon)
+					return move.knockbackBase * t + move.impulse * ((1 - math.exp(-decay * t)) / decay)
+				end
+				if key_route then return key_displacement(key_route, t) end
+				local dt = stop_t and math.min(t, stop_t) or t
+				return flat_vel * dt + flat_accel * (0.5 * dt * dt)
+			end
+			local rise = math.max(foe_vel.Y, 0) ^ 2 / (2 * plr_grav)
+			ground_y, landing_t = projected_landing(foe_core_pos, plr_tall, ground_y, rise, contact, drift, cast, foe_core)
+			ground_y2 = ground_y and ground_y + plr_tall + foe_shift.Y
+			ground_limit = ground_y2
+			if not landing_t or landing_t > cap then
+				cap_t, cap_y = cap, y + foe_shift.Y
+			end
+		elseif ground_y and (foe_accel.Y < 0 or hop_vel) and not move.flying then
 			local landing, grounded = calc_landing_t(foe_core_pos.Y, ground_y + plr_tall, foe_vel.Y, plr_grav)
 			local flat = foe_vel * flat_mask
 			if landing and flat.Magnitude * landing > 2 then
@@ -1817,6 +1891,11 @@ local function solve_trajectory(from2, shot_spd, grav, foe_pos, foe_vel, plr_gra
 
 	local lag = aimlib.getlag() * (options and options.LatencyScale or 1) + (move.stale or 0)
 	local shot_accel = Vector3.new(0, -grav, 0)
+	local function height_at(t)
+		if landing_t and t >= landing_t then return ground_y2 end
+		if cap_t and t >= cap_t then return cap_y - TERMINAL_FALL * (t - cap_t) end
+		return foe_pos.Y + foe_vel.Y * t + foe_accel.Y * (0.5 * t * t)
+	end
 	local pos_at_t
 	local t2
 	local rhythm = not stopped and move.state and move.state.pattern
@@ -1828,9 +1907,7 @@ local function solve_trajectory(from2, shot_spd, grav, foe_pos, foe_vel, plr_gra
 		pos_at_t = function(val)
 			local sum = lag + val
 			local flat_shift = base_vel * sum + push * ((1 - math.exp(-decay * sum)) / decay)
-			local vert = landing_t and sum >= landing_t
-				and ground_y2
-				or base_pos.Y + foe_vel.Y * sum + foe_accel.Y * (0.5 * sum * sum)
+			local vert = height_at(sum)
 			return Vector3.new(base_pos.X + flat_shift.X, vert, base_pos.Z + flat_shift.Z)
 		end
 		t2 = calc_move_t(from2, shot_spd, shot_accel, pos_at_t, lo_t)
@@ -1848,9 +1925,7 @@ local function solve_trajectory(from2, shot_spd, grav, foe_pos, foe_vel, plr_gra
 				local since2 = sum - push_wait
 				flat_shift += push * ((1 - math.exp(-decay * since2)) / decay)
 			end
-			local vert = landing_t and sum >= landing_t
-				and ground_y2
-				or base_pos.Y + foe_vel.Y * sum + foe_accel.Y * (0.5 * sum * sum)
+			local vert = height_at(sum)
 			if lift and sum > push_wait then
 				local since2 = sum - push_wait
 				vert += math.max(lift * since2 - plr_grav * (0.5 * since2 * since2), 0)
@@ -1862,14 +1937,9 @@ local function solve_trajectory(from2, shot_spd, grav, foe_pos, foe_vel, plr_gra
 		pos_at_t = function(val)
 			local sum = lag + val
 			local shift = key_displacement(key_route, sum)
-			local vert
-			if landing_t and ground_y2 and sum >= landing_t then
-				vert = ground_y2
-			else
-				vert = foe_pos.Y + foe_vel.Y * sum + foe_accel.Y * (0.5 * sum * sum)
-				if ground_y2 then
-					vert = math.max(vert, ground_y2 - 1)
-				end
+			local vert = height_at(sum)
+			if not timed and ground_y2 then
+				vert = math.max(vert, ground_y2 - 1)
 			end
 			return Vector3.new(foe_pos.X + shift.X, vert, foe_pos.Z + shift.Z)
 		end
@@ -1881,36 +1951,24 @@ local function solve_trajectory(from2, shot_spd, grav, foe_pos, foe_vel, plr_gra
 		pos_at_t = function(val)
 			local sum = lag + val
 			local shift = rhythm_displacement(rhythm, phase + sum) - prev
-			local vert
-			if landing_t and ground_y2 and sum >= landing_t then
-				vert = ground_y2
-			else
-				vert = foe_pos.Y + foe_vel.Y * sum + foe_accel.Y * (0.5 * sum * sum)
-			end
+			local vert = height_at(sum)
 			return Vector3.new(foe_pos.X + shift.X, vert, foe_pos.Z + shift.Z)
 		end
 		ahead_trust = 1
 		t2 = calc_move_t(from2, shot_spd, shot_accel, pos_at_t, lo_t)
 	elseif zig_mid then
 		local base_pos = foe_pos
-		local base_vert = foe_vel.Y
 		local flat = zig_vel
 		local mid, left = zig_mid, zig_left
 		pos_at_t = function(val)
 			local sum = lag + val
 			local shift = flat * zig_displacement(sum, left, mid)
-			local vert
-			if landing_t and ground_y2 and sum >= landing_t then
-				vert = ground_y2
-			else
-				vert = base_pos.Y + base_vert * sum + foe_accel.Y * (0.5 * sum * sum)
-			end
+			local vert = height_at(sum)
 			return Vector3.new(base_pos.X + shift.X, vert, base_pos.Z + shift.Z)
 		end
 		t2 = calc_move_t(from2, shot_spd, shot_accel, pos_at_t, lo_t)
 	elseif turn_rate then
 		local base_pos = foe_pos
-		local base_vert = foe_vel.Y
 		local spd_along = flat_vel.Magnitude
 		local unit = flat_vel.Unit
 		local normal = Vector3.new(-unit.Z, 0, unit.X)
@@ -1924,13 +1982,18 @@ local function solve_trajectory(from2, shot_spd, grav, foe_pos, foe_vel, plr_gra
 				local heading = unit * math.cos(swept) + normal * math.sin(swept)
 				shift += heading * (spd_along * (sum - sweep_limit))
 			end
-			local vert
-			if landing_t and ground_y2 and sum >= landing_t then
-				vert = ground_y2
-			else
-				vert = base_pos.Y + base_vert * sum + foe_accel.Y * (0.5 * sum * sum)
-			end
+			local vert = height_at(sum)
 			return Vector3.new(base_pos.X + shift.X, vert, base_pos.Z + shift.Z)
+		end
+		t2 = calc_move_t(from2, shot_spd, shot_accel, pos_at_t, lo_t)
+	elseif cap_t then
+		-- Solve the change in acceleration inside the intercept. Adjusting
+		-- height afterwards changes flight time and loses horizontal motion.
+		pos_at_t = function(val)
+			local sum = lag + val
+			local dt = stop_t and math.min(sum, stop_t) or sum
+			local shifted = foe_pos + flat_vel * dt + flat_accel * (0.5 * dt * dt)
+			return Vector3.new(shifted.X, height_at(sum), shifted.Z)
 		end
 		t2 = calc_move_t(from2, shot_spd, shot_accel, pos_at_t, lo_t)
 	else
@@ -1990,7 +2053,15 @@ local function solve_trajectory(from2, shot_spd, grav, foe_pos, foe_vel, plr_gra
 		if not pos_at_t and landing_t and (not t2 or t2 > landing_t) then
 			local landed_pos = Vector3.new(foe_pos.X, ground_y2, foe_pos.Z)
 			local landed_vel = Vector3.new(foe_vel.X, 0, foe_vel.Z)
-			t2 = calc_intercept_t(landed_pos - from2, landed_vel, -shot_accel, shot_spd, math.max(landing_t, lo_t or 0))
+			-- At touchdown the airborne and grounded roots can round to
+			-- opposite sides of the interval boundary. Check that instant too.
+			local at_contact = false
+			if timed and landing_t > math.max(epsilon, lo_t or 0) then
+				local required = landed_pos - from2 + landed_vel * landing_t - shot_accel * (0.5 * landing_t * landing_t)
+				local distance = shot_spd * landing_t
+				at_contact = math.abs(required.Magnitude - distance) <= distance * 1e-6
+			end
+			t2 = at_contact and landing_t or calc_intercept_t(landed_pos - from2, landed_vel, -shot_accel, shot_spd, math.max(landing_t, lo_t or 0))
 		end
 	end
 
@@ -1998,7 +2069,7 @@ local function solve_trajectory(from2, shot_spd, grav, foe_pos, foe_vel, plr_gra
 		local future_foe
 		if pos_at_t then
 			future_foe = pos_at_t(t2)
-		elseif landing_t and t2 > landing_t then
+		elseif landing_t and t2 >= landing_t then
 			future_foe = Vector3.new(
 				foe_pos.X + foe_vel.X * t2,
 				ground_y2,
@@ -2008,7 +2079,9 @@ local function solve_trajectory(from2, shot_spd, grav, foe_pos, foe_vel, plr_gra
 			future_foe = foe_pos + foe_vel * t2 + foe_accel * (0.5 * t2 * t2)
 		end
 		local fire_vel = (future_foe - from2 - shot_accel * (0.5 * t2 * t2)) / t2
-		if ground_limit and valid_vector(future_foe) and future_foe.Y < ground_limit then
+		-- Timed trajectories already switch to the floor at contact. Before
+		-- that instant, the target may still be rising toward a higher ledge.
+		if not timed and ground_limit and valid_vector(future_foe) and future_foe.Y < ground_limit then
 			future_foe = Vector3.new(future_foe.X, ground_limit, future_foe.Z)
 			local ground_vel, ground_t = calc_static_fire(from2, future_foe, shot_spd, shot_accel)
 			if ground_vel and ground_t then
@@ -2077,7 +2150,7 @@ local function solve_trajectory(from2, shot_spd, grav, foe_pos, foe_vel, plr_gra
 				end
 			end
 		end
-		if foe_accel.Y < 0 and valid_vector(future_foe) and (not ground_limit or future_foe.Y > ground_limit + 0.05) then
+		if not timed and foe_accel.Y < 0 and valid_vector(future_foe) and (not ground_limit or future_foe.Y > ground_limit + 0.05) then
 			local fall_g = -foe_accel.Y
 			local span = lag + t2
 			local vy0 = foe_vel.Y
