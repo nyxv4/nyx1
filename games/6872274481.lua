@@ -4693,6 +4693,7 @@ end
 	local fireRemoteResolved
 	local fireRemoteObject
 	local clientHooked
+	local aimedShots = {}
 	local circleLibrary = vape.Libraries and vape.Libraries.fovcircle
 
 	local function locateLaunch(args)
@@ -5007,16 +5008,30 @@ end
 			targetinfo.Targets[plr] = tick() + 1
 		end
 		store.hitchance.SilentAim = {Value = getHitChance(plr, travelTime), Clock = tick()}
+		pcall(prediction.trackShot, plr.RootPart)
 
 		diagReason = 'redirected at '..tostring(diagTarget)
 		diagShot = string.format('%.0f studs/s, %.2fs flight', sendSpeed, travelTime)..(sendDraw and string.format(' with a %.2fs draw', sendDraw) or '')
 		return launch, velocityIndex, sendDraw
 	end
 
-	local function redirectShot(args)
+	local function redirectShot(args, remember)
+		local _, origin, _, cachedIndex = locateLaunch(args)
+		local cached = typeof(origin) == 'Vector3' and aimedShots[origin]
+		if cached then
+			aimedShots[origin] = nil
+			if os.clock() <= cached.Expires and cached.Index == cachedIndex then
+				args[cachedIndex] = cached.Velocity
+				return true
+			end
+		end
 		local ok, newVelocity, velocityIndex, drawSeconds = pcall(solveSilent, args)
 		if ok and typeof(newVelocity) == 'Vector3' and velocityIndex then
 			args[velocityIndex] = newVelocity
+			if remember and typeof(origin) == 'Vector3' then
+				table.clear(aimedShots)
+				aimedShots[origin] = {Velocity = newVelocity, Index = velocityIndex, Expires = os.clock() + 1}
+			end
 
 			if drawSeconds and typeof(args[8]) == 'table' then
 				if args[8].drawDurationSec ~= nil and args[8].drawDurationSeconds == nil then
@@ -5063,7 +5078,7 @@ end
 						return original(self, ...)
 					end
 					local args = table.pack(...)
-					if redirectShot(args) then
+					if redirectShot(args, true) then
 						reportShot(true)
 						return original(self, table.unpack(args, 1, args.n))
 					end
@@ -5229,6 +5244,7 @@ end
 				end
 			else
 				lockedRandomPart = nil
+				table.clear(aimedShots)
 				runFOVCircle(false)
 			end
 		end
@@ -8774,7 +8790,7 @@ run(function()
 	                                            table.insert(HitPending, {target = v.Character, sent = LastHit, timer = os.clock(), clock = workspace:GetServerTimeNow(), gap = ArrivalFloor * SpeedScale})
 	                                        end
 	                                        if Tracked then
-	                                            local Timeout: number = math.max(0.3 + (store.ping.total or 0), LocalPlayer:GetNetworkPing() * 2 + 0.3)
+	                                            local Timeout: number = math.max(0.3 + (store.roundTrip and store.roundTrip() or store.ping.total or 0), LocalPlayer:GetNetworkPing() * 2 + 0.3)
 	                                            if HitregTiming.MatchTransit and not ConfirmMin then
 	                                                Timeout = math.max(Timeout, GetHitLifetime())
 	                                            end
@@ -8868,7 +8884,7 @@ run(function()
 	                                                                ShotDirection * ProjectileSpeed,
 	                                                                ShotId,
 	                                                                bedwars.getShotData(Item.itemType),
-	                                                                workspace:GetServerTimeNow() - ((store.ping.total or 0) / 10)
+	                                                                workspace:GetServerTimeNow() - ((store.roundTrip and store.roundTrip() or store.ping.total or 0) / 10)
 	                                                            )
 	                                                            FastHitPending = false
 	                                                            if type(Response) == "table" and Response.accepted then
@@ -10547,7 +10563,8 @@ run(function()
     end
 
     local function wantedCPS()
-        return Value.Value == 0 and 9e9 or Value.Value
+        local v = tonumber(Value.Value) or 20
+        return (v <= 0 or v > 20) and 20 or v
     end
 
     local function applyCPS(cps)
@@ -10608,17 +10625,15 @@ run(function()
                 applyCPS(oldCPS or 12)
             end
         end,
-        Tooltip = 'Raises the block place limit so fast building stops eating clicks; 0 on the slider removes it'
+        Tooltip = 'Raises the block place limit so fast building stops eating clicks (capped at 20, the most the server accepts without ghosting)'
     })
 
     Value = BCR:CreateSlider({
         Name = "CPS Limit",
-        Suffix = function(v)
-            return v == 0 and 'CPS (unlimited)' or 'CPS'
-        end,
-        Default = 0,
-        Min = 0,
-        Max = 100,
+        Suffix = 'CPS',
+        Default = 20,
+        Min = 1,
+        Max = 20,
         Function = function()
             if BCR.Enabled then
                 applyCPS(wantedCPS())
@@ -23285,1179 +23300,2960 @@ run(function()
 end)
 
 run(function()
-	local Nuker
-	local TargetMode
-	local BreakType
-	local Mode
-	local Range
-	local BreakSpeed
-	local UpdateRate
-	local Bed
-	local BedCheck
-	local LuckyBlock
-	local IronOre
-	local Tesla
-	local Hive
-	local Pinata
-	local Crops
-	local Snow
-	local Effect
-	local CustomHealth = {}
-	local Animation
-	local SelfBreak
-	local LimitItem
-	local AutoTool
-	local MouseDown
-	local YetiBreaker
-	local RagnarBreaker
-	local ShowPath
-	local BlockHighlight
-	local BreakerHighlightColor
-	local BreakerAngle
-	local SmartNuke
-	local BreakRange
-	local BreakDelay
-	local ClosestBreak
-	local ClosestCrosshair
-	local PlayerCheck
-	local OwnBlocks
-	local LimitTool
-	local CustomBlocks
-	local SwitchDelay
-	local smartLock
-	local smartSkip = {}
-	local smartSearchAt = 0
-	local FACES = {Vector3.new(3, 0, 0), Vector3.new(-3, 0, 0), Vector3.new(0, 3, 0), Vector3.new(0, -3, 0), Vector3.new(0, 0, 3), Vector3.new(0, 0, -3)}
-	local parts = {}
-	local highlightBox
-	local plan
-	local lastHit = 0
-	local lastDestroy = 0
-	local switchWait = 0
-	local nukerFailUntil = 0
-	local lastYetiUse = 0
-	local breakableCache = setmetatable({}, {__mode = 'k'})
-	local hbMounted, hbPart, hbRef, hbBlock, hbMax, hbLast, hbPercent = nil, nil, nil, nil, 1, 0, -1
-
-	local function cleanupHealthbar()
-		if hbMounted then
-			pcall(bedwars.Roact.unmount, hbMounted)
-			hbMounted = nil
-		end
-		if hbPart then
-			pcall(function() hbPart:Destroy() end)
-			hbPart = nil
-		end
-		hbRef, hbBlock, hbPercent = nil, nil, -1
-	end
-
-	local function setHealthbarPercent(percent)
-		percent = math.clamp(percent, 0, 1)
-		if math.abs(percent - hbPercent) < 0.001 then return end
-		hbPercent = percent
-		local bar = hbRef and hbRef:getValue()
-		if bar then
-			tweenService:Create(bar, TweenInfo.new(0.15), {
-				Size = UDim2.fromScale(percent, 1),
-				BackgroundColor3 = Color3.fromHSV(math.clamp(percent / 2.5, 0, 1), 0.89, 0.75)
-			}):Play()
-		end
-		if percent <= 0 then
-			local mine = hbBlock
-			task.delay(0.25, function()
-				if hbBlock == mine then
-					cleanupHealthbar()
-				end
-			end)
-		end
-	end
-
-	local function customHealthbar(_, blockRef, health, maxHealth, changeHealth, block)
-		if not Nuker or not Nuker.Enabled or not block then return end
-		health = math.max((tonumber(health) or 0) - (tonumber(changeHealth) or 0), 0)
-		maxHealth = math.max(tonumber(block:GetAttribute('MaxHealth') or maxHealth) or 1, 1)
-		if hbBlock ~= block then
-			cleanupHealthbar()
-			hbBlock = block
-			local create = bedwars.Roact.createElement
-			local percent = math.clamp((health + (tonumber(changeHealth) or 0)) / maxHealth, 0, 1)
-			local name = (bedwars.ItemMeta[block.Name] and bedwars.ItemMeta[block.Name].displayName) or block.Name
-			hbRef = bedwars.Roact.createRef()
-			local part = Instance.new('Part')
-			part.Name = 'AeroNukerHB'
-			part.Size = Vector3.one
-			part.CFrame = CFrame.new(bedwars.BlockController:getWorldPosition(blockRef.blockPosition))
-			part.Transparency = 1
-			part.Anchored = true
-			part.CanCollide = false
-			part.CanQuery = false
-			part.Parent = workspace
-			hbPart = part
-			pcall(function() bedwars.QueryUtil:setQueryIgnored(part, true) end)
-			hbMounted = bedwars.Roact.mount(create('BillboardGui', {
-				Size = UDim2.fromOffset(249, 102),
-				StudsOffset = Vector3.new(0, 2.5, 0),
-				Adornee = part,
-				MaxDistance = 40,
-				AlwaysOnTop = true
-			}, {
-				create('Frame', {
-					Size = UDim2.fromOffset(160, 50),
-					Position = UDim2.fromOffset(44, 32),
-					BackgroundColor3 = Color3.new(),
-					BackgroundTransparency = 0.5
-				}, {
-					create('UICorner', {CornerRadius = UDim.new(0, 5)}),
-					create('ImageLabel', {
-						Size = UDim2.new(1, 89, 1, 52),
-						Position = UDim2.fromOffset(-48, -31),
-						BackgroundTransparency = 1,
-						Image = getcustomasset('NYX/assets/new/blur.png'),
-						ScaleType = Enum.ScaleType.Slice,
-						SliceCenter = Rect.new(52, 31, 261, 502)
-					}),
-					create('TextLabel', {
-						Size = UDim2.fromOffset(145, 14),
-						Position = UDim2.fromOffset(13, 12),
-						BackgroundTransparency = 1,
-						Text = name,
-						TextXAlignment = Enum.TextXAlignment.Left,
-						TextYAlignment = Enum.TextYAlignment.Top,
-						TextColor3 = Color3.new(),
-						TextScaled = true,
-						Font = Enum.Font.Arial
-					}),
-					create('TextLabel', {
-						Size = UDim2.fromOffset(145, 14),
-						Position = UDim2.fromOffset(12, 11),
-						BackgroundTransparency = 1,
-						Text = name,
-						TextXAlignment = Enum.TextXAlignment.Left,
-						TextYAlignment = Enum.TextYAlignment.Top,
-						TextColor3 = color.Dark(uipallet.Text, 0.16),
-						TextScaled = true,
-						Font = Enum.Font.Arial
-					}),
-					create('Frame', {
-						Size = UDim2.fromOffset(138, 4),
-						Position = UDim2.fromOffset(12, 32),
-						BackgroundColor3 = uipallet.Main
-					}, {
-						create('UICorner', {CornerRadius = UDim.new(1, 0)}),
-						create('Frame', {
-							[bedwars.Roact.Ref] = hbRef,
-							Size = UDim2.fromScale(percent, 1),
-							BackgroundColor3 = Color3.fromHSV(math.clamp(percent / 2.5, 0, 1), 0.89, 0.75)
-						}, {create('UICorner', {CornerRadius = UDim.new(1, 0)})})
-					})
-				})
-			}), part)
-			hbPercent = percent
-		end
-		hbMax = maxHealth
-		hbLast = tick()
-		setHealthbarPercent(health / hbMax)
-	end
-
-	local function refreshHealthbar()
-		if not hbBlock then return end
-		if not hbBlock.Parent or tick() - hbLast > 1.5 then
-			cleanupHealthbar()
-			return
-		end
-		local live = hbBlock:GetAttribute('Health')
-		if live and live / hbMax < hbPercent then
-			setHealthbarPercent(live / hbMax)
-		end
-	end
-
-	local function teamKey(value)
-		if value == nil then return nil end
-		if typeof(value) == 'Instance' then
-			return tostring(value.Name)
-		end
-		return tostring(value)
-	end
-
-	local function playerTeamKey(plr)
-		if not plr then return nil end
-		return teamKey(plr:GetAttribute('Team') or plr:GetAttribute('TeamId') or plr:GetAttribute('TeamID') or plr.Team)
-	end
-
-	local function isOwnTeamBlock(v)
-		local mine = playerTeamKey(lplr)
-		local blockTeam = teamKey(v:GetAttribute('Team') or v:GetAttribute('TeamId') or v:GetAttribute('TeamID'))
-		if mine and blockTeam and mine == blockTeam then
-			return true
-		end
-		local placedBy = tonumber(v:GetAttribute('PlacedByUserId'))
-		if placedBy == lplr.UserId then
-			return true
-		end
-		local placer = placedBy and playersService:GetPlayerByUserId(placedBy)
-		local theirs = placer and playerTeamKey(placer)
-		return mine ~= nil and theirs ~= nil and mine == theirs
-	end
-
-	local function blockAllowed(v)
-		if not v or not v.Parent or v:GetAttribute('NoBreak') then
-			return false
-		end
-		local mine = lplr:GetAttribute('Team')
-		if mine and v:GetAttribute('Team'..tostring(mine)..'NoBreak') then
-			return false
-		end
-		if isOwnTeamBlock(v) then
-			if v.Name == 'bed' then
-				return SelfBreak.Enabled
+	-- Enhancement port: Nuker (World), HitregAdjuster (Combat) and the components they share.
+	-- Short names are kept from the source so the logic stays 1 of 1; the adapters below map them onto this file's APIs.
+	local a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r, s, t, u, v, w, x, y, z, A, B, C, D, E, F, G, H, I, J =
+		math, table, string, task, os, bit32, buffer, coroutine, debug, Vector2, Vector3, CFrame, Color3, UDim, UDim2,
+		Instance, Enum, Ray, RaycastParams, TweenInfo, Random, game, workspace, typeof, type, tostring, tonumber,
+		pcall, select, rawget, next, tick, warn, assert, shared, setmetatable
+	local K = {}
+	K.Services = J({ LocalPlayer = lplr, Workspace = workspace }, {
+		__index = function(self, key)
+			local ok, service = B(v.GetService, v, key)
+			if ok and service then
+				rawset(self, key, service)
+				return service
 			end
-			return SelfBreak.Enabled or OwnBlocks.Enabled
-		end
-		return true
-	end
-
-	local function isBreakable(v)
-		local cached = breakableCache[v]
-		if cached and tick() - cached.t < 0.5 then
-			return cached.v
-		end
-		local ok, result = pcall(function()
-			return bedwars.BlockController:isBlockBreakable({blockPosition = bedwars.BlockController:getBlockPosition(v.Position)}, lplr)
-		end)
-		breakableCache[v] = {v = ok and result or false, t = tick()}
-		return ok and result or false
-	end
-
-	local function holdingBreakTool()
-		local hand = store.hand and store.hand.tool
-		local meta = hand and bedwars.ItemMeta[hand.Name]
-		return meta ~= nil and meta.breakBlock ~= nil
-	end
-
-	local function enemyNear(origin)
-		if not PlayerCheck.Enabled then return false end
-		local myTeam = lplr:GetAttribute('Team')
-		for _, ent in entitylib.List do
-			local plr = ent.Player
-			if plr and plr ~= lplr and ent.RootPart and entitylib.isVulnerable(ent)
-				and (not myTeam or plr:GetAttribute('Team') ~= myTeam)
-				and (ent.RootPart.Position - origin).Magnitude <= Range.Value
-			then
-				return true
+			return nil
+		end,
+	})
+	local av = { Cat = vape }
+	local aR = J({}, {
+		__index = function(_, key)
+			if key == "Alive" then
+				return entitylib.isAlive
+			elseif key == "Character" then
+				return entitylib.isAlive and entitylib.character.Character or nil
+			elseif key == "RootPart" then
+				return entitylib.isAlive and entitylib.character.RootPart or nil
+			elseif key == "Entities" then
+				return entitylib.List
 			end
-		end
-		return false
-	end
-
-	local function getBreakType(block)
-		if block.Name == 'gumdrop_bounce_pad' then return 'stone' end
-		local meta = bedwars.ItemMeta[block.Name]
-		return meta and meta.block and meta.block.breakType
-	end
-
-	local function blockHealth(block, blockPos)
-		local data = bedwars.BlockController:getStore():getBlockData(blockPos)
-		local health = data and (data:GetAttribute('1') or data:GetAttribute('Health'))
-		if health == nil then
-			health = block:GetAttribute('Health')
-		end
-		if health ~= nil then
-			return health
-		end
-		local meta = bedwars.ItemMeta[block.Name]
-		return meta and meta.block and meta.block.health or 10
-	end
-
-	local function toolDamage(itemType, breakType)
-		local meta = itemType and bedwars.ItemMeta[itemType]
-		return meta and meta.breakBlock and breakType and meta.breakBlock[breakType] or 2
-	end
-
-	local function containedCells(block)
-		local out = {}
-		local ok, handler = pcall(function()
-			return bedwars.BlockController:getHandlerRegistry():getHandler(block.Name)
-		end)
-		if ok and handler then
-			local ok2, cells = pcall(function()
-				return handler:getContainedPositions(block)
-			end)
-			if ok2 and cells then
-				for _, v in cells do
-					table.insert(out, v * 3)
-				end
-			end
-		end
-		if #out == 0 then
-			table.insert(out, bedwars.BlockController:getBlockPosition(block.Position) * 3)
-		end
-		return out
-	end
-
-	local function nearestCellDistance(block, origin)
-		local best = math.huge
-		for _, cell in containedCells(block) do
-			best = math.min(best, (cell - origin).Magnitude)
-		end
-		return best
-	end
-
-	local function planRoute(target, origin, nearFirst)
-		return bedwars.planBreakRoute(target, {
-			origin = origin,
-			anchor = origin,
-			nearFirst = nearFirst,
-			angle = BreakerAngle.Value,
-			filter = blockAllowed
-		})
-	end
-
-	local function frontOf(current)
-		for _, cell in current.route do
-			local blk = getPlacedBlock(cell)
-			if blk then
-				if blk == current.target then
-					return cell, blk
-				end
-				if not blockAllowed(blk) then
-					return nil
-				end
-				return cell, blk
-			end
-		end
-		return nil
-	end
-
-	local function ensureParts(count)
-		while #parts < count do
-			local part = Instance.new('Part')
-			part.Anchored = true
-			part.CanQuery = false
-			part.CanCollide = false
-			part.Transparency = 1
-			part.Position = Vector3.zero
-			part.Parent = gameCamera
-			local adorn = Instance.new('BoxHandleAdornment')
-			adorn.Size = Vector3.one
-			adorn.AlwaysOnTop = true
-			adorn.ZIndex = 1
-			adorn.Transparency = 0.5
-			adorn.Adornee = part
-			adorn.Parent = part
-			table.insert(parts, part)
-		end
-	end
-
-	local function hideParts()
-		for _, p in parts do
-			p.Position = Vector3.zero
-		end
-	end
-
-	local function destroyParts()
-		for _, p in parts do
-			pcall(function() p:Destroy() end)
-		end
-		table.clear(parts)
-	end
-
-	local function drawRoute(route, active)
-		if not ShowPath.Enabled or not route then
-			hideParts()
-			return
-		end
-		local index = 1
-		for _, cell in route do
-			if index > #parts then break end
-			if getPlacedBlock(cell) then
-				local part = parts[index]
-				part.Position = cell
-				part.BoxHandleAdornment.Color3 = cell == active and Color3.new(1, 0.2, 0.2) or Color3.new(0.2, 1, 0.2)
-				index += 1
-			end
-		end
-		for i = index, #parts do
-			parts[i].Position = Vector3.zero
-		end
-	end
-
-	local function setHighlight(block)
-		if not BlockHighlight.Enabled or not block or not block.Parent then
-			if highlightBox then highlightBox.Adornee = nil end
-			return
-		end
-		if not highlightBox then
-			highlightBox = Instance.new('BoxHandleAdornment')
-			highlightBox.AlwaysOnTop = true
-			highlightBox.ZIndex = 10
-			highlightBox.Transparency = 0.3
-			highlightBox.Parent = gameCamera
-		end
-		highlightBox.Color3 = Color3.fromHSV(BreakerHighlightColor.Hue, BreakerHighlightColor.Sat, BreakerHighlightColor.Value)
-		highlightBox.Size = block.Size + Vector3.new(0.05, 0.05, 0.05)
-		highlightBox.Adornee = block
-	end
-
-	local function clearVisuals()
-		hideParts()
-		setHighlight(nil)
-	end
-
-	local function cleanupAll()
-		plan = nil
-		smartLock = nil
-		table.clear(smartSkip)
-		smartSearchAt = 0
-		table.clear(breakableCache)
-		if highlightBox then
-			pcall(function() highlightBox:Destroy() end)
-			highlightBox = nil
-		end
-		destroyParts()
-		cleanupHealthbar()
-	end
-
-	local function useKitAbilities()
-		if RagnarBreaker.Enabled and store.equippedKit == 'berserker' then
-			pcall(function()
-				if bedwars.AbilityController and bedwars.AbilityController:canUseAbility('berserker_rage') then
-					replicatedStorage:WaitForChild('events-@easy-games/game-core:shared/game-core-networking@getEvents.Events'):WaitForChild('useAbility'):FireServer('berserker_rage')
-				end
-			end)
-		end
-		if YetiBreaker.Enabled and store.equippedKit == 'yeti' and tick() - lastYetiUse > 1 then
-			lastYetiUse = tick()
-			task.spawn(function()
-				pcall(function()
-					if bedwars.AbilityController and bedwars.AbilityController:canUseAbility('yeti_glacial_roar') then
-						replicatedStorage:WaitForChild('events-@easy-games/game-core:shared/game-core-networking@getEvents.Events'):WaitForChild('useAbility'):FireServer('yeti_glacial_roar')
-					end
+			return nil
+		end,
+	})
+	local bX = {
+		Controllers = J({
+			ClientScript = bedwars.Client,
+			GameQueryUtil = bedwars.QueryUtil,
+			ClientDamageBlock = bedwars.ClientDamageBlock,
+			BlockController = bedwars.BlockController,
+			AnimationUtil = bedwars.AnimationUtil,
+			Store = bedwars.Store,
+		}, {
+			__index = function(_, key)
+				local ok, controller = B(function()
+					return bedwars[key]
 				end)
-			end)
-		end
-	end
-
-	local function holdingCorrectTool(block)
-		if AutoTool.Enabled and not LimitTool.Enabled then return true end
-		local breakType = getBreakType(block)
-		local correct = breakType and store.tools[breakType]
-		if not correct then return true end
-		local hand = store.hand and store.hand.tool
-		return hand ~= nil and hand.Name == correct.tool.Name
-	end
-
-	local function faceNormal(cell, origin)
-		local d = origin - cell
-		local ax, ay, az = math.abs(d.X), math.abs(d.Y), math.abs(d.Z)
-		if ay >= ax and ay >= az then
-			return Vector3.new(0, d.Y >= 0 and 1 or -1, 0)
-		elseif ax >= az then
-			return Vector3.new(d.X >= 0 and 1 or -1, 0, 0)
-		end
-		return Vector3.new(0, 0, d.Z >= 0 and 1 or -1)
-	end
-
-	local function hitCell(cell, block, origin)
-		if tick() < switchWait then return end
-		local blockPos = bedwars.BlockController:getBlockPosition(cell)
-		local breakType = getBreakType(block)
-		local hand = store.hand and store.hand.tool
-		local hitType = hand and hand.Name
-		if AutoTool.Enabled and holdingBreakTool() and (workspace:GetServerTimeNow() - (bedwars.SwordController.lastAttack or 0)) > 0.4 then
-			local tool = breakType and store.tools[breakType]
-			if tool and tool.itemType ~= hitType then
-				for i, v in store.inventory.hotbar or {} do
-					if v.item and v.item.itemType == tool.itemType then
-						hotbarSwitch(i - 1)
-						hitType = tool.itemType
-						switchWait = tick() + (SwitchDelay and SwitchDelay:GetRandomValue() or 0)
-						break
+				return ok and controller or nil
+			end,
+		}),
+		Instances = J({}, {
+			__index = function(_, key)
+				if key == "Items" then
+					return bedwars.ItemMeta
+				elseif key == "SyncEvents" then
+					return bedwars.ClientSyncEvents
+				elseif key == "BlackMarketeerBalance" then
+					if not bedwars.BlackMarketeerBalance then
+						local ok, balance = B(function()
+							return require(replicatedStorage.TS.balance["black-marketeer-balance"]).BlackMarketeerBalance
+						end)
+						bedwars.BlackMarketeerBalance = ok and y(balance) == "table" and balance
+							or { FURY_POTION_ATTACK_SPEED_MULTIPLIER = 1.5 }
 					end
+					return bedwars.BlackMarketeerBalance
+				end
+				return nil
+			end,
+		}),
+		Storage = J({}, {
+			__index = function(_, key)
+				if key == "Hand" then
+					local hand = store.hand or {}
+					return { Tool = hand.tool, Type = hand.toolType }
+				elseif key == "Tools" then
+					return store.tools
+				elseif key == "Inventory" then
+					return store.inventory
+				elseif key == "Attacking" then
+					return store.attacking
+				elseif key == "Map" then
+					return workspace:FindFirstChild("Map")
+				elseif key == "SwordDistance" then
+					return 14.4
+				end
+				return nil
+			end,
+		}),
+		Events = {
+			InventoryChanged = vapeEvents.InventoryChanged.Event,
+			EntityDamageEvent = vapeEvents.EntityDamageEvent.Event,
+		},
+	}
+
+	local aS = (function()
+		local aS = K.Services
+		return function(aT, aU, aX)
+			local aY = {}
+			local a_ = {}
+			aU:Clean(aS.CollectionService:GetInstanceAddedSignal(aT):Connect(function(a0)
+				if not a_[a0] and (not aX or aX(a0)) then
+					b.insert(aY, a0)
+					a_[a0] = #aY
+				end
+			end))
+			aU:Clean(aS.CollectionService:GetInstanceRemovedSignal(aT):Connect(function(a0)
+				local a1 = a_[a0]
+				if a1 then
+					local a2 = aY[#aY]
+					aY[a1] = a2
+					a_[a2] = a1
+					b.remove(aY)
+					a_[a0] = nil
+				end
+			end))
+			for a0, a1 in aS.CollectionService:GetTagged(aT) do
+				if not a_[a1] and (not aX or aX(a1)) then
+					b.insert(aY, a1)
+					a_[a1] = #aY
 				end
 			end
+			return aY
 		end
-		if Animation.Enabled and tick() - (store.lastBreakerAnimation or 0) >= 0.18 then
-			store.lastBreakerAnimation = tick()
-			task.spawn(function()
-				local animation
-				pcall(function()
-					animation = bedwars.AnimationUtil:playAnimation(lplr, bedwars.BlockController:getAnimationController():getAssetId(1))
+	end)()
+
+	K.Ping2 = { Median = 0, Jitter = 0, Limit = nil, Pending = nil, Samples = {}, Streak = 0, Began = 0, Back = 0 }
+	K.Sample = (function()
+		local a_ = K.Services
+		local a0 = K.Ping2
+		return function()
+			repeat
+				a0.Pending = e.clock()
+				local a1 = B(function()
+					a_.RobloxReplicatedStorage.GetServerVersion:InvokeServer()
 				end)
-				pcall(function()
-					bedwars.ViewmodelController:playAnimation(15)
-				end)
-				task.wait(0.3)
-				if animation then
-					pcall(function()
-						animation:Stop()
-						animation:Destroy()
-					end)
+				local a2 = e.clock() - a0.Pending
+				if a1 and a0.Pending > a0.Began then
+					a0.Began, a0.Back = a0.Pending, e.clock()
 				end
-			end)
-		end
-		local before = blockHealth(block, blockPos)
-		local dmg = toolDamage(hitType, breakType)
-		bedwars.ClientDamageBlock:Get('DamageBlock'):CallServerAsync({
-			blockRef = {blockPosition = blockPos},
-			hitPosition = cell,
-			hitNormal = faceNormal(cell, origin)
-		}):andThen(function(result)
-			if result == 'cancelled' then
-				if BreakSpeed.Value <= 0 then
-					nukerFailUntil = tick() + 4.5
-				end
-				plan = nil
-				if smartLock then
-					smartLock.cancels = (smartLock.cancels or 0) + 1
-					if smartLock.cancels >= 4 then
-						smartSkip[smartLock.cell] = tick() + 3
-						smartLock = nil
-					end
-				end
-				return
-			end
-			if smartLock and smartLock.block == block then
-				smartLock.cancels = 0
-			end
-			if result == 'destroyed' then
-				lastDestroy = tick()
-			end
-			if not Effect.Enabled then return end
-			local predicted = math.max(before - dmg, 0)
-			local after = result == 'destroyed' and 0 or math.min(blockHealth(block, blockPos) or predicted, predicted)
-			local meta = bedwars.ItemMeta[block.Name]
-			local maxHealth = block:GetAttribute('MaxHealth') or (meta and meta.block and meta.block.health) or math.max(before, 1)
-			local show = CustomHealth.Enabled and customHealthbar or bedwars.BlockBreaker.updateHealthbar
-			pcall(show, bedwars.BlockBreaker, {blockPosition = blockPos}, before, maxHealth, math.max(before - after, 0), block)
-			pcall(function()
-				if after <= 0 then
-					bedwars.BlockBreaker.breakEffect:playBreak(block.Name, blockPos, lplr)
-				else
-					bedwars.BlockBreaker.breakEffect:playHit(block.Name, blockPos, lplr)
-				end
-			end)
-		end)
-	end
-
-	local function smartRadiusOk(cell, originCell, radius)
-		local d = cell - originCell
-		return math.max(math.abs(d.X), math.abs(d.Y), math.abs(d.Z)) <= radius
-	end
-
-	local function smartReachableAir(origin, radius)
-		local originCell = bedwars.BlockController:getBlockPosition(origin) * 3
-		local air, queue, head = {}, {}, 1
-		for _, start in {originCell - Vector3.new(0, 3, 0), originCell, originCell + Vector3.new(0, 3, 0)} do
-			if not air[start] and not getPlacedBlock(start) then
-				air[start] = true
-				table.insert(queue, start)
-			end
-		end
-		while queue[head] do
-			local cell = queue[head]
-			head += 1
-			for _, f in FACES do
-				local nxt = cell + f
-				if not air[nxt] and smartRadiusOk(nxt, originCell, radius) and not getPlacedBlock(nxt) then
-					air[nxt] = true
-					table.insert(queue, nxt)
-				end
-			end
-		end
-		return air, originCell
-	end
-
-	local function smartHasFace(cell, air)
-		for _, f in FACES do
-			local nxt = cell + f
-			if air and air[nxt] or (not air and not getPlacedBlock(nxt)) then
-				return true
-			end
-		end
-		return false
-	end
-
-	local function smartFindBlock(bed, origin)
-		local radius = math.ceil(Range.Value / 3) * 3 + 3
-		local air, originCell = smartReachableAir(origin, radius)
-		local visited, layer = {}, {}
-		for _, cell in containedCells(bed) do
-			if (cell - origin).Magnitude < Range.Value and smartHasFace(cell, air) then
-				return cell, bed
-			end
-			visited[cell] = true
-			table.insert(layer, cell)
-		end
-		for _ = 1, 64 do
-			local nextLayer, best, bestBlock, bestDist = {}
-			local i = 1
-			while layer[i] do
-				local cell = layer[i]
-				i += 1
-				for _, f in FACES do
-					local nxt = cell + f
-					if visited[nxt] or not smartRadiusOk(nxt, originCell, radius) then continue end
-					visited[nxt] = true
-					local blk = getPlacedBlock(nxt)
-					if not blk then
-						if not air[nxt] then
-							table.insert(layer, nxt)
+				a0.Pending = nil
+				if a1 then
+					if a0.Limit and a2 > a0.Limit then
+						a0.Streak += 1
+						if a0.Streak >= 10 then
+							b.clear(a0.Samples)
+							a0.Streak, a0.Limit = 0, nil
 						end
-						continue
+					else
+						a0.Streak = 0
+						b.insert(a0.Samples, a2)
+						if #a0.Samples > 60 then
+							b.remove(a0.Samples, 1)
+						end
 					end
-					if blk == bed or not blockAllowed(blk) or not isBreakable(blk) or (smartSkip[nxt] or 0) > tick() then continue end
-					local d = (nxt - origin).Magnitude
-					if d >= Range.Value then continue end
-					table.insert(nextLayer, nxt)
-					if smartHasFace(nxt, air) and (not bestDist or d < bestDist) then
-						best, bestBlock, bestDist = nxt, blk, d
+					local a3 = b.clone(a0.Samples)
+					b.sort(a3)
+					if #a3 > 0 then
+						a0.Median = a3[(#a3 + 1) // 2]
+						a0.Jitter = a3[a.ceil(#a3 * 0.9)] - a0.Median
+						a0.Limit = #a3 >= 20 and a0.Median + a.max(0.03, a0.Jitter * 3) or nil
 					end
 				end
-			end
-			if best then
-				return best, bestBlock
-			end
-			if #nextLayer == 0 then break end
-			layer = nextLayer
+				d.wait(a1 and a.max(0.1 - a2, 0) or 1)
+			until false
 		end
-	end
+	end)()
+	local a_ = (function()
+		local a_ = K.Ping2
+		a_.Witness = (function()
+			local a0 = K.Services
+			local a1 = K.Ping2
+			return function()
+				local a2 = e.clock()
+				local a3 = B(function()
+					a0.RobloxReplicatedStorage.GetServerVersion:InvokeServer()
+				end)
+				if a3 and a2 > a1.Began then
+					a1.Began, a1.Back = a2, e.clock()
+				end
+			end
+		end)()
+		a_.Get = (function()
+			local a0 = K.Ping2
+			return function()
+				local a1 = a0.Pending and e.clock() - a0.Pending or 0
+				local a2 = a0.Limit ~= nil and a1 > a0.Limit
+				return a.max(a0.Median, a1), a2
+			end
+		end)()
+		local SampleThread = d.spawn(K.Sample)
+		av.Cat:Clean(function()
+			B(d.cancel, SampleThread)
+		end)
+		return a_
+	end)()
+	store.roundTrip = a_.Get
+	av.Cat:Clean(function()
+		if store.roundTrip == a_.Get then
+			store.roundTrip = nil
+		end
+	end)
 
-	-- smartFindBlock judges candidates against air that is reachable from anywhere
-	-- around the bed, so it can pick a block that is only open through an interior
-	-- gap. Walk the line from the player to the pick: the first breakable block on
-	-- it is the exterior block actually hiding the bed from this side and is what
-	-- gets dug. If the pick is already in view the pick is kept.
-	local function smartResolvePick(cell, blk, origin)
-		local delta = cell - origin
-		local dist = delta.Magnitude
-		if dist <= 2.5 then return cell, blk end
-		local unit = delta / dist
-		local lastB
-		for i = 0, math.floor(dist / 0.75) do
-			local t = math.min(i * 0.75, dist - 1.5)
-			local b, rounded = getPlacedBlock(origin + unit * t)
-			if b and b ~= lastB then
-				lastB = b
-				if b == blk or not blockAllowed(b) or not isBreakable(b) then
+	K.SlotController2 = {
+		Calls = {},
+		Owner = nil,
+		Expires = 0,
+		Confirmed = 0,
+		Answered = nil,
+		SwitchSeq = 0,
+		InventoryRemote = nil,
+		Frame = 0,
+		Changed = 0,
+		Retry = 0,
+		Held = nil,
+		Denied = false,
+		Warm = false,
+		Pending = nil,
+	}
+	K.Observe2 = (function()
+		local a4 = K.SlotController2
+		local a5
+		local a6
+		return function()
+			if not aR.Alive then
+				a5, a6 = nil, nil
+				return nil
+			end
+			local a7 = aR.Character
+			if not a7 then
+				a5, a6 = nil, nil
+				return nil
+			end
+			local a8 = a6
+			if a7 ~= a5 or not a8 or a8.Parent ~= a7 then
+				a5 = a7
+				a8 = (a7:FindFirstChild("HandInvItem"))
+				a6 = a8
+			end
+			if a8 and a8.Value ~= a4.Held then
+				a4.Held, a4.Changed = a8.Value, a4.Frame
+			end
+			return a8
+		end
+	end)()
+	K.Settled = (function()
+		local a4 = K.SlotController2
+		local a5 = K.Observe2
+		return function(a6)
+			local a7 = a5()
+			if not a7 or a4.Denied then
+				return true
+			end
+			return a7.Value == a6 and a4.Frame >= a4.Changed + 2
+		end
+	end)()
+
+	K.Constants6 = {
+		Stock = 0.3,
+		Tolerance = 0.019,
+		Margin = 0.03,
+		Correction = (0.017999999225139618 / 10) + 0.013412,
+		Budget = 0.2,
+		Floors = { Arrival = 0.2747, Gap = 0.2915, Hit = 0.285 },
+		Safe = { Spacing = 0.296, Floor = 0.296 },
+		High = { Spacing = 0.2925, Floor = 0.2925 },
+		Weapons = { [0.21] = 0.229, [0.25] = 0.249, [0.35] = 0.345, [0.4] = 0.341, [0.6] = 0.63 },
+		Fixed = { frosty_hammer = 0.3 },
+		Lock = {
+			Tick = 1 / 60,
+			Drift = 0.004,
+			Nudge = 0.001,
+			Phase = 0.0085,
+			Edge = 0.0035,
+			Floor = 0.25,
+			Ghost = 0.3,
+			Ping = 0.2,
+			Stride = 17,
+		},
+		Anchor = {
+			Tick = 1 / 60,
+			Stride = 17,
+			Wait = 2,
+			Lost = 1.5,
+			Ping = 0.4,
+			Margin = 0.004,
+			Quantile = 0.85,
+			Fast = 0.003,
+			Cold = 0,
+			Even = 0.5,
+			Step = 0.0008,
+			Bump = 0.001,
+			Cap = 0.005,
+			Floor = 0.4,
+			Guard = 0.0035,
+			Lead = 0.0025,
+			Fury = { Floor = 0.4, Guard = 0.0035, Lead = 0.0025 },
+			Spread = 0.008,
+			Reach = 0.011,
+			Raise = 0.003,
+			Ceiling = 0.01,
+			Decay = 0.0005,
+			Settle = 20,
+			Drop = 0.005,
+			Fine = 1 / 45,
+			Learn = 1 / 18,
+			Ring = 6,
+			Wide = 0.008,
+			Wider = 0.012,
+			Slow = 1 / 8,
+			Least = 0.005,
+			Baseline = 0.03,
+			Stretch = 0.15,
+			Every = 8,
+			Off = 0.25,
+			Strays = 3,
+			Blend = 0.2,
+			Hold = 20,
+			Near = 0.06,
+			Hand = 0.036,
+			Ease = 0.00025,
+			Far = 0.16,
+			Spikes = 3,
+			Widen = 0.00005,
+			Nudge = 0.0005,
+			Late = 0.005,
+			Room = 0.026,
+			Inch = 0.002,
+			Center = 0.0095,
+			Skew = 0.1,
+			Back = 0.0015,
+		},
+	}
+	K.Spin = function(a4, a5)
+		local a6 = a4.Frame == a4.Frame and a4.Frame or 0
+		local a7 = a6 <= 0.006 and 0.002 or a.min(a6 * 0.5, 0.004)
+		if not (a5 > 0 and a5 < a7) then
+			return a5
+		end
+		local a8 = e.clock() + a5
+		repeat
+		until e.clock() >= a8
+		return 0
+	end
+	local a4 = (function()
+		local a4 = {
+			Anchor = (function()
+				local a4 = {
+					Due = (function()
+						local a4 = K.Services
+						local a5 = K.Constants6
+						local a6 = a_
+						return function(a7, a8, a9)
+							local ba = a5.Anchor
+							local bb = a4.LocalPlayer
+							local bc, bd = false
+							if bb then
+								bc, bd = B(bb.GetNetworkPing, bb)
+							end
+							if bc and y(bd) == "number" and bd == bd and a.abs(bd) < a.huge then
+								local be = a.min(a9 - a7.Checked, ba.Settle)
+								a7.Low = if bd < a7.Low then bd else a7.Low + (bd - a7.Low) * be / ba.Settle
+								a7.Least = bd > 0 and a.min(a7.Least, bd) or a7.Least
+							end
+							a7.Checked = a9
+							local be = a7.Least < 1
+									and a.max((a7.Least - ba.Room) / 2, 0) + a.clamp(
+										(a7.Least - ba.Near) / 4,
+										0,
+										ba.Tick * 1.5
+									)
+								or 0
+							if
+								a7.Mid
+								and a7.Least < 1
+								and a7.Least > ba.Hand + a.max(ba.Hold - a7.Hits, 0) * ba.Ease
+							then
+								a7.Shift, a7.Stage =
+									a.clamp(
+										a7.Mid
+											- ba.Reach
+											+ ba.Guard
+											- ba.Lead
+											- ba.Tick
+											+ (a7.Low > ba.Far and ba.Tick / 2 or ba.Late),
+										0,
+										be
+									),
+									2
+							elseif a7.Shift > be then
+								a7.Shift, a7.Stage, a7.Streak, a7.Slack = be, 0, 0, a.huge
+							end
+							local bf = a7.Pending
+								and a7.Mid ~= nil
+								and a7.Mid < (a7.Pace - 2) * ba.Tick
+								and a7.Phase ~= nil
+								and (a7.Low > ba.Far or a7.Low + a7.Frame > a7.Pace * ba.Tick)
+								and a7.Low < 1
+							if a7.Pending and a7.Proof == 0 and a6.Began >= a7.Sent then
+								a7.Proof = a6.Back
+							end
+							local bg = a7.Pending and a9 - a7.Sent > ba.Lost
+							-- A rejected hit never confirms, and the witness invoke can be slow or unavailable.
+							local ConfirmDeadline =
+								a.clamp(a.max(a6.Median, a7.Low * 2) + 0.12, a7.Stride * ba.Tick, ba.Lost)
+							local bh = a7.Pending
+								and not bg
+								and not bf
+								and (
+									a7.Proof > 0 and a9 > a7.Proof + a.min(a.max(ba.Tick, a7.Frame) * 2, 0.1)
+									or a9 - a7.Sent > ConfirmDeadline
+								)
+							if bg or bh then
+								if y(getgenv) == "function" and getgenv().KaDebug then
+									warn(
+										string.format(
+											"[ka] unconfirmed hit dropped after %.3fs, proof=%s, deadline=%.3f, median=%.3f, low=%.3f",
+											a9 - a7.Sent,
+											tostring(a7.Proof > 0),
+											ConfirmDeadline,
+											a6.Median,
+											a7.Low
+										)
+									)
+								end
+								a7.Pending, a7.Count, a7.Probe = false, 0, true
+								a7.Held = bh and a7.Sent + a7.Pace * ba.Tick + ba.Margin or 0
+								if bh or a9 - a7.Sent < ba.Wait then
+									a7.Stamp = bh and a7.Stamp or a.max(a7.Stamp, a8)
+									local bi = a7.Sends[#a7.Sends]
+									if bi then
+										bi.Lost = true
+									end
+									a7.Lost += 1
+								end
+							end
+							bf = bf and a7.Pending
+							if
+								a7.Pending
+								and a7.Stamp == 0
+								and #a7.Sends == 1
+								and a7.Low + a7.Frame > (a7.Stride + 3) * ba.Tick
+								and a7.Low < 1
+							then
+								return a7.Sent + (a7.Stride + 1) * ba.Tick - a9
+							end
+							if a7.Pending and not bf and not a7.Void then
+								return ba.Lost
+							end
+							if a7.Stamp == 0 then
+								return a.max(-1, a7.Held - a9)
+							end
+							local bi = a7.Server + (a7.Mid or 0)
+							local bj = bf
+									and not a7.Void
+									and a.max(a7.Stamp, bi + (((a7.Phase or 0) - bi * 60) % 1) * ba.Tick)
+								or a7.Stamp
+							a7.Base, a7.Piped = bj, bf
+							a7.Pace = a.max(a7.Stride, a7.Prior)
+							local bk = a7.Pace < ba.Stride and ba.Fury or ba
+							local bl = (a7.Pace - 1) * ba.Tick
+								- a.min(a.max(a7.Low * bk.Floor, a7.Low / 2 - ba.Spread), ba.Reach)
+								+ bk.Guard
+								+ a7.Guard
+								- a7.Shift
+								- (a7.Frame > ba.Slow and 0 or bk.Lead)
+							if a7.Mid then
+								local bm = a.min(a7.Frame * 0.35, 0.004)
+								local bn = a7.Hits <= 2 and 0.55 or 0.8
+								local bo = a7.Low < 1 and a.min(a7.Mid, a7.Low * bn) or a7.Mid
+								local bp = (a7.Pace - 0.45) * ba.Tick - bo + a7.Guard - bm
+								local bq = (a7.Pace - 1) * ba.Tick - a.min(a7.Low * bn + 0.002, 0.16) + a7.Guard
+								a7.Goal = bj + a.max(bp, bq)
+							else
+								a7.Goal = bj + bl
+								if a7.Up then
+									local bm = a.clamp(a7.Up, ba.Least, a.max(a7.Low + ba.Cap, ba.Least))
+									local bn = a7.Pace * ba.Tick
+										- bm
+										- (
+											a7.Frame > ba.Slow and ba.Wide
+											or a7.Probe and 0
+											or a7.Frame > ba.Fine and ba.Wide
+											or ba.Margin
+										)
+									a7.Goal = bj + a.max(bn, bl)
+								end
+							end
+							if a7.Void and a7.Goal < a8 then
+								local bm = a.max(a.ceil((a8 - a7.Goal) / ba.Tick - ba.Skew), 0) * ba.Tick
+								a7.Base, a7.Goal = bj + bm, a7.Goal + bm
+							end
+							return a.max(
+								a7.Goal - a8,
+								a7.Held - a9,
+								bf and not a7.Void and a7.Sent + (a7.Pace - 2) * ba.Tick - a9 or -1
+							)
+						end
+					end)(),
+					Hear = (function()
+						local a4 = K.Services
+						return function(a5, a6, a7)
+							local a8 = a4.LocalPlayer
+							if x(a6) ~= "Instance" or not a8 then
+								return
+							end
+							local a9, ba = a6:GetAttribute("LastDamageTakenTime"), a6:GetAttribute("LastDamagedByUser")
+							local bb = (a5.Up or a5.Low / 2) + 2 / 60
+							if
+								y(a9) == "number"
+								and a9 > a5.Stamp
+								and (
+									ba == nil
+									or ba == a8.UserId
+									or a7 and a5.Pending and a9 >= a5.Server and a9 - a5.Server <= bb
+								)
+							then
+								a5:Settle(a9)
+							end
+							if not a5.Pending or w:GetServerTimeNow() - a5.Server <= (a5.Up or 0.02) + 0.01 then
+								return
+							end
+							local bc = a6:GetAttributeChangedSignal("LastDamageTakenTime"):Once(function()
+								local bc, bd =
+									a6:GetAttribute("LastDamageTakenTime"), a6:GetAttribute("LastDamagedByUser")
+								if
+									y(bc) == "number"
+									and bc > a5.Stamp
+									and (
+										bd == nil
+										or bd == a8.UserId
+										or a7 and a5.Pending and bc >= a5.Server and bc - a5.Server <= bb
+									)
+								then
+									a5:Settle(bc)
+								end
+							end)
+							d.delay(0.15, function()
+								if bc.Connected then
+									bc:Disconnect()
+								end
+							end)
+						end
+					end)(),
+					Mark = (function()
+						local a4 = K.Constants6
+						local a5 = a_
+						return function(a6, a7, a8, a9, ba)
+							local bb = a4.Anchor
+							a6.Free = a7 < -bb.Tick or a6.Stamp == 0 or a6.Held > 0
+							a6.Held = 0
+							if a6.Pending and not a6.Free and not a6.Piped and #a6.Sends > 0 then
+								a6.Sends[#a6.Sends].Lost = true
+								a6.Lost += 1
+							end
+							a6.Sent, a6.Server, a6.Pending, a6.Proof = a9, a8, true, 0
+							a6.Prior = a6.Stride
+							b.insert(a6.Sends, {
+								Server = a8,
+								Base = a6.Base,
+								Free = a6.Free,
+								Slip = a8 - a6.Goal,
+								Stride = a6.Pace,
+								Done = false,
+								Probe = a6.Probe and a6.Frame <= bb.Slow,
+								Lost = false,
+								Loose = ba == true,
+								Piped = a6.Piped,
+								Fix = a6.Void,
+								Early = false,
+							})
+							if #a6.Sends > bb.Ring then
+								b.remove(a6.Sends, 1)
+							end
+							a6.Piped, a6.Void = false, false
+							d.defer(a5.Witness)
+						end
+					end)(),
+					Settle = (function()
+						local a4 = K.Services
+						local a5 = K.Constants6
+						return function(a6, a7)
+							if y(a7) ~= "number" or a7 ~= a7 then
+								return
+							end
+							local a8 = a5.Anchor
+							local a9
+							local ba = 0
+							for bb = #a6.Sends, 1, -1 do
+								local bc = a6.Sends[bb]
+								if
+									bc.Server
+										+ (bc.Fix and (a6.Mid or 0) - a8.Tick / 4 or bc.Piped and (a6.Mid or 0) / 2 or 0)
+									< a7
+								then
+									a9, ba = bc, bb
+									break
+								end
+							end
+							local bb = a4.LocalPlayer
+							local bc, bd = false
+							if bb then
+								bc, bd = B(bb.GetNetworkPing, bb)
+							end
+							local be = if bc
+									and y(bd) == "number"
+									and bd == bd
+									and a.abs(bd) < a.huge
+								then bd
+								elseif a6.Low < a.huge then a6.Low
+								else 0
+							local bf = a9 ~= nil and a9.Lost
+							local bg = 0
+							if a9 and not a9.Done and a7 > a6.Stamp then
+								for bh = 1, ba - 1 do
+									local bi = a6.Sends[bh]
+									if not bi.Done and not bi.Lost and a6.Sends[bh + 1].Piped then
+										bi.Early, bi.Lost, bi.Loose, a6.Lost = not bi.Loose, true, true, a6.Lost + 1
+									end
+								end
+							end
+							for bh, bi in a6.Sends do
+								if bi.Lost and bi.Server < a7 then
+									bi.Lost, a6.Lost = false, a6.Lost - 1
+									if not bf and not bi.Free and bi.Loose and a6.Least > a8.Near and a6.Least < 1 then
+										a6.Guard = a.min(a6.Guard + a8.Decay, a8.Ceiling)
+									end
+									if not bf and not bi.Loose and not bi.Free then
+										local bj = bi.Base + (bi.Stride - 1) * a8.Tick - bi.Server
+										if a6.Top and bj < a6.Top then
+											a6.Top, a6.Bottom = bj, bj - a8.Tick / 2
+										end
+										a6.Guard = a.min(a6.Guard + a8.Raise, a8.Ceiling)
+										a6.Shift, a6.Stage, a6.Streak, a6.Slack = 0, 0, 0, a.huge
+										if a6.Up then
+											a6.Up -= a8.Drop
+										end
+									end
+									bg += (bi.Early and not bf and not bi.Free) and a8.Back or 0
+									bi.Free, bi.Early = true, false
+								end
+							end
+							local bh = a9 and a7 - a9.Server or -1
+							if not a9 or a9.Done or a7 <= a6.Stamp or bh > a8.Wait then
+								a6.Stamp = a.max(a6.Stamp, a7)
+								return
+							end
+							a9.Done = true
+							local bi = a6.Stamp
+							local bj = a6.Phase and (a7 * 60 - a6.Phase + 0.5) % 1 - 0.5 or 0
+							local bk = a.abs(bj) > a8.Off
+							a6.Strays = bk and a6.Strays + 1 or 0
+							if not a6.Phase or a6.Strays > a8.Strays then
+								a6.Phase, a6.Strays, bk = a7 * 60 % 1, 0, false
+							elseif not bk then
+								a6.Phase = (a6.Phase + bj * a8.Blend) % 1
+							end
+							a6.Stamp, a6.Hits = bk and a7 + ((a6.Phase - a7 * 60) % 1) * a8.Tick or a7, a6.Hits + 1
+							if a9.Server == a6.Server then
+								a6.Pending, a6.Void = false, false
+							end
+							a6.Held = 0
+							local bl = a6.Sends[ba + 1]
+							if bl and bl.Piped and not bl.Done then
+								a6.Void = a6.Pending and bl.Server == a6.Server and a6.Stamp - bl.Base > a8.Tick / 2
+								bl.Slip, bl.Free =
+									bl.Slip + bl.Base - a6.Stamp, bl.Free or a6.Stamp - bl.Base > a8.Tick / 2
+								bl.Base = a6.Stamp
+							end
+							local bm = a6.Low > a8.Far and a6.Low < 1
+							local bn = a6.Top and bh - a8.Tick - a6.Top or 0
+							local bo = bm and a8.Nudge or 0
+							a6.Spikes = bn > 0 and a6.Spikes + 1 or 0
+							if not a6.Top or (a6.Spikes > a8.Spikes and (not bm or bn > a8.Tick)) then
+								a6.Top, a6.Bottom, a6.Spikes = bh, bh - a8.Tick, 0
+							elseif bh < a6.Bottom then
+								a6.Top, a6.Bottom = bh, bh - a8.Tick / 2
+							elseif bn > 0 then
+								a6.Top, a6.Bottom = a6.Top + bo, a6.Bottom + bo
+							else
+								a6.Top, a6.Bottom =
+									a.min(a6.Top + (bm and 0 or a8.Widen), bh),
+									a.max(
+										a6.Bottom - (bm and 0 or a8.Widen),
+										bm and a.min(bh - a8.Tick, a6.Bottom + bo) or bh - a8.Tick
+									)
+							end
+							a6.Top, a6.Bottom = a6.Top - bg, a6.Bottom - bg
+							a6.Mid = (a6.Top + a6.Bottom) / 2
+							a6.Guard = a.max(a6.Guard - a8.Decay, 0)
+							if not a6.Up then
+								a6.Up, a6.Count, a6.Probe = a.min(be, a6.Low) + a8.Cap, 0, false
+								return
+							end
+							if a9.Free or bi == 0 then
+								a6.Probe = a6.Count < a8.Cold
+								return
+							end
+							if a6.Stage < 2 and a.abs(a9.Slip) <= a8.Tick / 4 and a6.Frame <= a8.Learn then
+								a6.Streak += 1
+								a6.Slack = a.min(a6.Slack, a.round((a7 - a9.Base) / a8.Tick) - a9.Stride)
+								if a6.Slack <= 0 then
+									if a6.Stage == 1 then
+										a6.Shift, a6.Stage = a6.Shift + a8.Center, 2
+									end
+									a6.Streak, a6.Slack = 0, a.huge
+								elseif a6.Streak >= a8.Hold then
+									a6.Shift += a6.Slack > 1 and (a6.Slack - 1) * a8.Tick or a8.Inch
+									a6.Stage, a6.Streak, a6.Slack = a6.Slack > 1 and 0 or 1, 0, a.huge
+								end
+							end
+							local bp = a7 - a9.Base > (a9.Stride + 0.5) * a8.Tick
+							if a9.Probe then
+								local bq = a6.Count < a8.Cold
+								local br = bq and a8.Fast or a8.Step
+								local bs = bq and a8.Even or a8.Quantile
+								a6.Up += bp and br * bs or -br * (1 - bs)
+								a6.Count += 1
+								a6.Up = a.min(a6.Up, a.min(be, a6.Low) + a8.Cap)
+								a6.Lates = 0
+								if y(getgenv) == "function" then
+									local bt, bu = B(getgenv)
+									if bt and y(bu) == "table" then
+										bu.EnhanceHitregUp = a6.Up
+									end
+								end
+							elseif bp then
+								a6.Lates += 1
+								a6.Up = a.min(a6.Up + a8.Bump, a.min(be, a6.Low) + a8.Cap)
+								a6.Probe = true
+								return
+							else
+								a6.Lates = 0
+							end
+							a6.Probe = a6.Count < a8.Cold or a6.Hits % a8.Every == 0
+						end
+					end)(),
+					Spin = K.Spin,
+				}
+				a4.__index = a4
+				a4.new = function()
+					local a5
+					if y(getgenv) == "function" then
+						local a6, a7 = B(getgenv)
+						if a6 and y(a7) == "table" then
+							a5 = a7.EnhanceHitregUp
+						end
+					end
+					return (
+						J({
+							Frame = 0,
+							Sent = 0,
+							Server = 0,
+							Stamp = 0,
+							Base = 0,
+							Goal = 0,
+							Sends = {},
+							Phase = nil,
+							Strays = 0,
+							Stride = 17,
+							Prior = 0,
+							Pace = 17,
+							Up = y(a5) == "number" and a5 == a5 and a.abs(a5) < a.huge and a5 or nil,
+							Low = a.huge,
+							Least = a.huge,
+							Shift = 0,
+							Stage = 0,
+							Streak = 0,
+							Slack = a.huge,
+							Guard = 0,
+							Checked = e.clock(),
+							Count = 0,
+							Hits = 0,
+							Lates = 0,
+							Lost = 0,
+							Held = 0,
+							Proof = 0,
+							Top = nil,
+							Bottom = 0,
+							Spikes = 0,
+							Mid = nil,
+							Piped = false,
+							Void = false,
+							Pending = false,
+							Probe = true,
+							Free = true,
+						}, a4)
+					)
+				end
+				return a4
+			end)(),
+			Constants = K.Constants6,
+			Delay = (function()
+				local a4 = K.Constants6
+				local a5 = {}
+				a5.Base = function(a6, a7, a8, a9, ba, bb)
+					return a.max(a6, a7, a8 + (a9 * ba - a4.Correction) - bb)
+				end
+				a5.Reach = function(a6, a7, a8, a9)
+					local ba = a.max(a9, 0.001)
+					return a.clamp(a6 * (a.min(a8, ba) / ba), a7, a6)
+				end
+				return a5
+			end)(),
+			Lock = (function()
+				local a4 = {
+					Learn = (function()
+						local a4 = K.Constants6
+						return function(a5, a6)
+							if a6 <= a5.Stamp then
+								return
+							end
+							for a7, a8 in a5.Sends do
+								if a8.Done or a6 < a8.Server - 0.05 or a6 > a8.Server + 0.24 then
+									continue
+								end
+								a8.Done = true
+								local a9 = a5.Sends[a7 - 1]
+								local ba = 0
+								if a9 and a9.Done and a5.Stamp > 0 then
+									ba = a.round((a6 - a5.Stamp) / a4.Lock.Tick)
+										- a.round((a8.Server - a9.Server) / a4.Lock.Tick)
+								end
+								local bb = a6 - a8.Server
+								local bc = a5.Search
+									and ba == 1
+									and a5.Offset ~= nil
+									and (a5.Offset - a4.Lock.Drift + a4.Lock.Tick - bb) > a4.Lock.Edge
+								a5.Offset = bb - (a5.Search and ba > 0 and ba * a4.Lock.Tick or 0)
+								if ba == 1 and a5.Search and not bc then
+									a5.Search = false
+									a5.Space = a4.Lock.Tick * a4.Lock.Stride
+									a5.Target += a4.Lock.Tick - a4.Lock.Drift * 0.5 - a4.Lock.Phase
+								elseif ba >= 1 and ba <= 45 then
+									a5.Target += ba * a4.Lock.Tick - (a5.Search and 0 or a4.Lock.Nudge)
+								end
+								a5.Stamp = a6
+								return
+							end
+						end
+					end)(),
+					Record = function(a4, a5, a6)
+						if a4.Target == 0 or a.abs(a5 - a4.Target) > 0.05 then
+							a4.Target = a5
+						end
+						a4.Target += a4.Space
+						a4.Sent = a5
+						b.insert(a4.Sends, { Server = a6, Done = false })
+						if #a4.Sends > 6 then
+							b.remove(a4.Sends, 1)
+						end
+					end,
+					Remaining = (function()
+						local a4 = K.Constants6
+						return function(a5, a6, a7, a8)
+							local a9 = a5.Sends[#a5.Sends]
+							if a9 and not a9.Done and a8 - a5.Sent > 0.25 + a5.Frame * 2 then
+								a9.Done = true
+								a5.Stamp, a5.Offset, a5.Search = 0, nil, true
+								a5.Space = a4.Lock.Tick * a4.Lock.Stride + a4.Lock.Drift
+								a5.Target = a5.Sent + a4.Lock.Ghost
+							end
+							if a5.Target > 0 and a8 - a5.Target > 0.05 then
+								if a8 - a5.Target < 10 then
+									a5.Target += a.ceil((a8 - a5.Target) / a4.Lock.Tick) * a4.Lock.Tick
+								else
+									a5.Target, a5.Stamp, a5.Search, a5.Offset = 0, 0, true, nil
+									a5.Space = a4.Lock.Tick * a4.Lock.Stride + a4.Lock.Drift
+								end
+							end
+							return a.max(a6 + a4.Lock.Floor - a7, a5.Target - a8)
+						end
+					end)(),
+					Reset = (function()
+						local a4 = K.Constants6
+						return function(a5)
+							a5.Target, a5.Sent, a5.Stamp, a5.Search, a5.Offset = 0, 0, 0, true, nil
+							a5.Space = a4.Lock.Tick * a4.Lock.Stride + a4.Lock.Drift
+							b.clear(a5.Sends)
+						end
+					end)(),
+					Spin = K.Spin,
+				}
+				a4.__index = a4
+				a4.new = function()
+					local a5 = (
+						J(
+							{
+								Sends = {},
+								Frame = 0,
+								Sent = 0,
+								Target = 0,
+								Stamp = 0,
+								Space = 0,
+								Search = true,
+								Offset = nil,
+							},
+							a4
+						)
+					)
+					a5:Reset()
+					return a5
+				end
+				return a4
+			end)(),
+			Spacing = (function()
+				local a4 = K.Constants6
+				return function(a5, a6, a7)
+					local a8 = a5 == a4.Stock
+					local a9 = a7 and a4.High or a4.Safe
+					local ba = (a8 and a9.Spacing or a4.Weapons[a5] or a5 + a4.Margin) * a6
+					return ba, a8 and a9.Floor * a6 or ba, a8
+				end
+			end)(),
+			SwordTiming = (function()
+				local a4 = {
+					SafeSpacing = 0.296,
+					HighSpacing = 0.2925,
+					HitFloor = 0.285,
+					GapFloor = 0.2915,
+					ArrivalFloor = 0.2747,
+					CooldownCorrection = (0.017999999225139618 / 10) + 0.013412,
+				}
+				local a5 = { [0.21] = 0.229, [0.25] = 0.249, [0.35] = 0.345, [0.4] = 0.341, [0.6] = 0.63 }
+				a4.Calculate = function(a6, a7, a8, a9, ba)
+					local bb = a6 == 0.3
+					local bc = a8 and a4.HighSpacing or a4.SafeSpacing
+					local bd = bb and bc or a5[a6] or a6 + 0.03
+					if ba and ba ~= 35 then
+						bd = a.max(bd, 10 / a.max(ba - 1, 1))
+					end
+					bd = a.max(bd * a7, a9)
+					local be = bd / (bb and bc or a4.SafeSpacing)
+					local bf = (be < 1 and a4.GapFloor or a4.HitFloor) * be
+					if bb and a8 then
+						bf = a.max(bf, a4.GapFloor * a7, a9)
+					end
+					return bd, be, bf, a.max(a6 * a7 - a4.CooldownCorrection, 0), bb
+				end
+				return a4
+			end)(),
+			Trail = (function()
+				local a4 = {}
+				a4.__index = a4
+				a4.new = function()
+					return J({ Times = {}, Positions = {}, Head = 1 }, a4)
+				end
+				a4.Track = function(a5, a6, a7)
+					local a8 = a5.Times
+					local a9 = a5.Positions
+					local ba = (a5).Head or 1
+					local bb = #a8
+					if bb >= ba and a7 - a8[bb] > 0.25 then
+						b.clear(a8)
+						b.clear(a9)
+						ba, bb = 1, 0
+					end
+					bb += 1
+					a8[bb] = a7
+					a9[bb] = a6
+					while bb - ba >= 2 and a7 - a8[ba + 1] >= 0.3 do
+						ba += 1
+					end
+					if ba > 64 then
+						local bc = bb - ba + 1
+						b.move(a8, ba, bb, 1)
+						b.move(a9, ba, bb, 1)
+						for bd = bc + 1, bb do
+							a8[bd] = nil
+							a9[bd] = nil
+						end
+						ba = 1
+					end
+					(a5).Head = ba
+				end
+				a4.At = function(a5, a6, a7)
+					local a8 = a5.Times
+					local a9 = a5.Positions
+					local ba = (a5).Head or 1
+					local bb = #a8
+					if bb < ba then
+						return a7
+					end
+					if a6 <= a8[ba] then
+						return a9[ba]
+					end
+					for bc = ba + 1, bb do
+						if a8[bc] >= a6 then
+							local bd = a8[bc] - a8[bc - 1]
+							return a9[bc - 1]:Lerp(a9[bc], bd > 0 and (a6 - a8[bc - 1]) / bd or 1)
+						end
+					end
+					return a9[bb]
+				end
+				return a4
+			end)(),
+		}
+		a4.Shared = a4.Anchor.new()
+		return a4
+	end)()
+
+	K.Constants10 = (function()
+		local bO = {}
+		for bP, bQ in q.NormalId:GetEnumItems() do
+			b.insert(bO, k.FromNormalId(bQ) * 3)
+		end
+		local bP = {}
+		for bQ = -1, 1 do
+			for bR = -1, 1 do
+				for bS = -1, 1 do
+					b.insert(bP, k.new(bQ, bR, bS) * 1.05)
+				end
+			end
+		end
+		local bQ = {}
+		for bR = -1, 1 do
+			for bS, bT in { -1.05, -0.5, 0 } do
+				for bU = -1, 1 do
+					b.insert(bQ, k.new(bR * 0.85, bT, bU * 0.85))
+				end
+			end
+		end
+		for bR = -1, 1 do
+			for bS = -1, 1 do
+				if bR ~= 0 or bS ~= 0 then
+					b.insert(bQ, k.new(bR * 1.25, -0.5, bS * 1.25))
+				end
+			end
+		end
+		return { Sides = bO, AimOffsets = bP, BedAimOffsets = bQ }
+	end)()
+	local bO = (function()
+		local bO = K.Constants10
+		return function(bP, bQ)
+			if bP.Routes[bQ] ~= nil then
+				return bP.Routes[bQ]
+			end
+			local bR, bS, bT = { bQ }, { [bQ] = true }, true
+			for bU = 1, 400 do
+				local bV = b.remove(bR)
+				if not bV then
+					bT = false
 					break
 				end
-				local wpos = bedwars.BlockController:getWorldPosition(rounded)
-				return wpos or cell, b
-			end
-		end
-		return cell, blk
-	end
-
-	local function smartStep(beds, origin)
-		if smartLock then
-			local blk = getPlacedBlock(smartLock.cell)
-			local inRange = (smartLock.cell - origin).Magnitude < Range.Value
-			if inRange then
-				smartLock.outAt = nil
-			elseif not smartLock.outAt then
-				smartLock.outAt = tick()
-			end
-			if blk ~= smartLock.block
-				or not smartLock.bed.Parent
-				or (smartLock.bed:GetAttribute('BedShieldEndTime') or 0) > workspace:GetServerTimeNow()
-				or not smartHasFace(smartLock.cell)
-				or (smartLock.outAt and tick() - smartLock.outAt > 1)
-			then
-				smartLock = nil
-			end
-		end
-		if not smartLock then
-			if tick() - smartSearchAt < 0.2 then return true end
-			smartSearchAt = tick()
-			local bed, bedDist
-			for _, v in beds do
-				if v.Parent and (v:GetAttribute('BedShieldEndTime') or 0) <= workspace:GetServerTimeNow() and blockAllowed(v) and isBreakable(v) then
-					local d = nearestCellDistance(v, origin)
-					if d < Range.Value and (not bedDist or d < bedDist) then
-						bed, bedDist = v, d
-					end
+				if (bV - bP.BlockPosition).Magnitude > 15 then
+					break
 				end
-			end
-			if not bed then return false end
-			local cell, blk = smartFindBlock(bed, origin)
-			if not cell then return false end
-			cell, blk = smartResolvePick(cell, blk, origin)
-			smartLock = {cell = cell, block = blk, bed = bed}
-		end
-		plan = nil
-		drawRoute({smartLock.cell}, smartLock.cell)
-		setHighlight(smartLock.block)
-		local gap = BreakSpeed.Value
-		if BedCheck.Enabled and smartLock.block == smartLock.bed then
-			gap = math.max(gap, 0.3)
-		end
-		if (smartLock.cell - origin).Magnitude <= BreakRange.Value and tick() - lastHit >= gap and tick() - lastDestroy >= BreakDelay.Value and tick() >= nukerFailUntil and not smartLock.outAt and holdingCorrectTool(smartLock.block) then
-			lastHit = tick()
-			useKitAbilities()
-			hitCell(smartLock.cell, smartLock.block, origin)
-		end
-		return true
-	end
-
-	local ignoreList = {}
-	local cursorParams = RaycastParams.new()
-	cursorParams.FilterType = Enum.RaycastFilterType.Exclude
-	local function cursorBlock()
-		local point = inputService.TouchEnabled and gameCamera.ViewportSize / 2 or inputService:GetMouseLocation()
-		local unit = gameCamera:ViewportPointToRay(point.X, point.Y, 0)
-		table.clear(ignoreList)
-		for _, plr in playersService:GetPlayers() do
-			if plr.Character then
-				table.insert(ignoreList, plr.Character)
-			end
-		end
-		cursorParams.FilterDescendantsInstances = ignoreList
-		local result = workspace:Raycast(unit.Origin, unit.Direction * 999, cursorParams)
-		return result and result.Instance, result and result.Position
-	end
-
-	Nuker = vape.Categories.Minigames:CreateModule({
-		Name = 'Nuker',
-		Function = function(callback)
-			if callback then
-				local beds = {}
-				local function bedAdd(obj)
-					if obj.Name == 'bed' and obj:IsA('BasePart') and not table.find(beds, obj) then
-						table.insert(beds, obj)
-					end
-				end
-				local function bedRemove(obj)
-					local i = table.find(beds, obj)
-					if i then table.remove(beds, i) end
-				end
-				for _, obj in workspace:GetChildren() do
-					bedAdd(obj)
-				end
-				Nuker:Clean(workspace.ChildAdded:Connect(bedAdd))
-				Nuker:Clean(workspace.ChildRemoved:Connect(bedRemove))
-				local luckyblock = collection('LuckyBlock', Nuker)
-				local ironores = collection('iron_ore_mesh_block', Nuker)
-				local tracked = {tesla_trap = {}, beehive = {}, pinata = {}, carrot = {}, melon = {}, pumpkin = {}, snow_pile = {}}
-				local function trackAdd(obj)
-					local t = tracked[obj.Name]
-					if not t then return end
-					local part = obj:IsA('BasePart') and obj or obj:IsA('Model') and (obj.PrimaryPart or obj:FindFirstChildWhichIsA('BasePart'))
-					if part and not table.find(t, part) then
-						table.insert(t, part)
-					end
-				end
-				local function trackRemove(obj)
-					local t = tracked[obj.Name]
-					if not t then return end
-					local part = obj:IsA('Model') and (obj.PrimaryPart or obj:FindFirstChildWhichIsA('BasePart')) or obj
-					local i = part and table.find(t, part)
-					if i then table.remove(t, i) end
-					breakableCache[obj] = nil
-				end
-				ensureParts(24)
-				scanDescendants(workspace, trackAdd, Nuker)
-				Nuker:Clean(workspace.DescendantAdded:Connect(trackAdd))
-				Nuker:Clean(workspace.DescendantRemoving:Connect(trackRemove))
-
-				local function candidateLists()
-					local lists = {}
-					if Bed.Enabled then table.insert(lists, beds) end
-					if Tesla.Enabled then table.insert(lists, tracked.tesla_trap) end
-					if Hive.Enabled then table.insert(lists, tracked.beehive) end
-					if LuckyBlock.Enabled then table.insert(lists, luckyblock) end
-					if IronOre.Enabled then table.insert(lists, ironores) end
-					if Snow.Enabled then table.insert(lists, tracked.snow_pile) end
-					if Pinata.Enabled then table.insert(lists, tracked.pinata) end
-					if Crops.Enabled then
-						table.insert(lists, tracked.carrot)
-						table.insert(lists, tracked.melon)
-						table.insert(lists, tracked.pumpkin)
-					end
-					return lists
-				end
-
-				local function valid(v, origin)
-					if not v or not v.Parent then return false end
-					if (v:GetAttribute('BedShieldEndTime') or 0) > workspace:GetServerTimeNow() then return false end
-					if nearestCellDistance(v, origin) >= Range.Value then return false end
-					return blockAllowed(v) and isBreakable(v)
-				end
-
-				local function pickTarget(origin)
-					if plan and plan.blatant and valid(plan.target, origin) then
-						return plan.target
-					end
-					local customSet
-					if CustomBlocks then
-						for _, name in CustomBlocks.ListEnabled do
-							customSet = customSet or {}
-							customSet[name] = true
-						end
-					end
-					local camPos = gameCamera.CFrame.Position
-					local camLook = gameCamera.CFrame.LookVector
-					local best, bestValue
-					local byHealth = Mode.Value ~= 'Legit' and TargetMode.Value == 'Health' and not ClosestBreak.Enabled
-					local function consider(v)
-						if not valid(v, origin) then return end
-						local value
-						if ClosestCrosshair.Enabled then
-							local dir = v.Position - camPos
-							value = dir.Magnitude > 0.001 and -camLook:Dot(dir.Unit) or math.huge
-						else
-							value = byHealth and (v:GetAttribute('Health') or 0) or nearestCellDistance(v, origin)
-						end
-						if not bestValue or value < bestValue then
-							best, bestValue = v, value
-						end
-					end
-					for _, list in candidateLists() do
-						for _, v in list do
-							consider(v)
-						end
-					end
-					if customSet then
-						for _, v in store.blocks or {} do
-							if customSet[v.Name] then
-								consider(v)
-							end
-						end
-					end
-					return best
-				end
-
-				repeat
-					task.wait(1 / UpdateRate.Value)
-					if not Nuker.Enabled then break end
-					refreshHealthbar()
-					local root = entitylib.isAlive and entitylib.character.RootPart
-					local blocked = not root
-						or (MouseDown.Enabled and not inputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton1))
-						or (LimitItem.Enabled and not holdingBreakTool())
-						or enemyNear(root.Position)
-						or lplr:GetAttribute('DenyBlockBreak')
-					if blocked then
-						clearVisuals()
+				for bW, bX in bO.Sides do
+					local bY = bV + bX
+					if bS[bY] or bP.Placed[bY] then
 						continue
 					end
-					local ok = pcall(function()
-						local origin = root.Position
-						if SmartNuke.Enabled and Bed.Enabled and Mode.Value ~= 'Legit' and smartStep(beds, origin) then
-							return
+					bS[bY] = true
+					b.insert(bR, bY)
+				end
+			end
+			for bU in bS do
+				bP.Routes[bU] = bT
+			end
+			return bT
+		end
+	end)()
+	K.TraceVisit = function(bP, bQ)
+		local bR = bP.Placed[bQ]
+		if bR == bP.Target and bP.Target.Name == "bed" then
+			if (bQ - bP.Origin).Magnitude > 30 then
+				return true
+			end
+			if bQ ~= bP.BlockPosition then
+				b.insert(bP.TraceBuffer, bQ)
+			end
+			bP.TraceFound = true
+			return true
+		elseif bQ == bP.BlockPosition then
+			bP.TraceFound = (bQ - bP.Origin).Magnitude <= 30
+			return true
+		else
+			if bR then
+				local bS = bP.Counts[bQ]
+				if not bS then
+					return true
+				end
+				bP.TraceCost += bS
+				b.insert(bP.TraceBuffer, bQ)
+			end
+			return false
+		end
+	end
+	K.Push = function(bP, bQ)
+		local bR = #bP + 1
+		bP[bR] = bQ
+		repeat
+			local bS = bR // 2
+			if bS < 1 or bP[bS][1] <= bQ[1] then
+				break
+			end
+			bP[bR], bP[bS] = bP[bS], bQ
+			bR = bS
+		until false
+	end
+	K.Pop = function(bP)
+		local bQ = bP[1]
+		local bR = b.remove(bP)
+		if #bP > 0 then
+			bP[1] = bR
+			local bS = 1
+			repeat
+				local bT = bS * 2
+				if bT > #bP then
+					break
+				end
+				if bT < #bP and bP[bT + 1][1] < bP[bT][1] then
+					bT += 1
+				end
+				if bP[bS][1] <= bP[bT][1] then
+					break
+				end
+				bP[bS], bP[bT] = bP[bT], bP[bS]
+				bS = bT
+			until false
+		end
+		return bQ
+	end
+
+	K.Equip = (function()
+		local b7 = K.SlotController2
+		local b8 = K.Observe2
+		local b9 = K.Settled
+		return function(ca)
+			local cb = b8()
+			local cc = bX.Storage.Inventory.hotbarSlot
+			local cd = b7.Pending ~= nil
+				and b7.Pending.Tool == ca
+				and b7.Pending.Slot == cc
+				and e.clock() - b7.Pending.Sent < 1
+			if cb and ca.Parent and not cd and (cb.Value ~= ca or b7.Denied) then
+				if b7.Frame > b7.Changed and e.clock() >= b7.Retry then
+					local ce = { Tool = ca, Slot = cc, Sent = e.clock() }
+					b7.Pending, cb.Value = ce, ca
+					b7.Held, b7.Changed = ca, b7.Frame
+					b.insert(b7.Calls, e.clock())
+					d.spawn(function()
+						b7.InventoryRemote = b7.InventoryRemote or bX.Controllers.ClientScript:Get("SetInvItem")
+						if b7.InventoryRemote then
+							local cf, cg, ch = B(function()
+								return b7.InventoryRemote:CallServerAsync({ hand = ca }):await()
+							end)
+							b7.Denied = cf and cg == true and ch == nil
+							b7.Retry = b7.Denied and e.clock() + 1 or 0
 						end
-						smartLock = nil
-						local target = pickTarget(origin)
-						if not target then
-							plan = nil
-							clearVisuals()
-							return
-						end
-						local cursorMode = Mode.Value == 'Legit'
-						local nearFirst = cursorMode or TargetMode.Value == 'Distance'
-						local blatant = not cursorMode and nearFirst and BreakType.Value == 'Blatant'
-						local stale = not plan or plan.target ~= target or plan.blatant ~= blatant
-						if not stale and not blatant and ((plan.anchor - origin).Magnitude > 3 or tick() - plan.time > 1) then
-							stale = true
-						end
-						local front, frontBlock
-						if not stale then
-							front, frontBlock = frontOf(plan)
-							stale = front == nil
-						end
-						if stale then
-							local route = planRoute(target, origin, nearFirst)
-							if not route then
-								plan = nil
-								clearVisuals()
-								return
-							end
-							plan = {target = target, route = route, anchor = origin, time = tick(), blatant = blatant}
-							front, frontBlock = frontOf(plan)
-							if not front then
-								plan = nil
-								clearVisuals()
-								return
-							end
-						end
-						drawRoute(plan.route, front)
-						if cursorMode then
-							local raw, hitPos = cursorBlock()
-							local aimed = raw and (raw == frontBlock or raw:IsDescendantOf(frontBlock)) or (hitPos and (hitPos - front).Magnitude <= 2.6)
-							if not aimed then
-								setHighlight(nil)
-								return
-							end
-						end
-						setHighlight(frontBlock)
-						local gap = BreakSpeed.Value
-						if BedCheck.Enabled and frontBlock == target and target.Name == 'bed' then
-							gap = math.max(gap, 0.3)
-						end
-						if (front - origin).Magnitude <= BreakRange.Value and tick() - lastHit >= gap and tick() - lastDestroy >= BreakDelay.Value and tick() >= nukerFailUntil and holdingCorrectTool(frontBlock) then
-							lastHit = tick()
-							useKitAbilities()
-							hitCell(front, frontBlock, origin)
+						if b7.Pending == ce then
+							b7.Pending = nil
 						end
 					end)
-					if not ok then
-						plan = nil
-						smartLock = nil
-						table.clear(breakableCache)
+				end
+				return b7.Denied
+			end
+			return b7.Denied or cd and b7.Frame >= b7.Changed + 2 or b9(ca)
+		end
+	end)()
+	K.Switch = (function()
+		local b7 = K.SlotController2
+		return function(b8, b9, ca)
+			local cb = aR.Alive and aR.Character and (aR.Character:FindFirstChild("HandInvItem")) or nil
+			if not cb or (not ca and cb.Value == b8) or not b8.Parent then
+				return false
+			end
+			b7.SwitchSeq += 1
+			local cc = b7.SwitchSeq
+			b.insert(b7.Calls, e.clock())
+			d.spawn(function()
+				b7.InventoryRemote = b7.InventoryRemote or bX.Controllers.ClientScript:Get("SetInvItem")
+				if b7.InventoryRemote then
+					local cd, ce, cf = B(function()
+						return b7.InventoryRemote:CallServerAsync({ hand = b8 }):await()
+					end)
+					if cd and ce and cf and b7.SwitchSeq == cc then
+						b7.Confirmed, b7.Answered = e.clock(), b8
 					end
-				until not Nuker.Enabled
+				end
+			end)
+			cb.Value = b8
+			if (b9 or 0.05) > 0 then
+				d.wait(b9 or 0.05)
+			end
+			return true
+		end
+	end)()
+	K.Select = (function()
+		local b7 = K.SlotController2
+		return function(b8, b9)
+			for ca, cb in (bX.Storage.Inventory.hotbar or {}) do
+				if cb.item and cb.item.tool == b8 then
+					if not b9 and bX.Storage.Inventory.hotbarSlot == ca - 1 then
+						return false
+					end
+					b.insert(b7.Calls, e.clock())
+					bX.Controllers.Store:dispatch({ type = "InventorySelectHotbarSlot", slot = ca - 1 })
+					return true
+				end
+			end
+			return false
+		end
+	end)()
+	local b7 = (function()
+		local b7 = av.Cat
+		local b8 = K.Services
+		local b9 = K.SlotController2
+		local ca = K.Observe2
+		local cb = 0
+		b7:Clean(b8.RunService.Heartbeat:Connect(function(cc)
+			cb += cc
+			if cb < (1 / 60) then
+				return
+			end
+			cb = 0
+			b9.Frame += 1
+			ca()
+			local cd = b9.Calls[1]
+			if cd and e.clock() - cd > 60 then
+				b.remove(b9.Calls, 1)
+			end
+			if not b9.Warm and bX.Controllers.ClientScript then
+				b9.Warm = true
+				b9.InventoryRemote = b9.InventoryRemote or bX.Controllers.ClientScript:Get("SetInvItem")
+			end
+		end))
+		b9.Settled = K.Settled
+		b9.Equip = K.Equip
+		b9.Switch = K.Switch
+		b9.Select = K.Select
+		return b9
+	end)()
+
+	K.Health2 = function(cg, ch)
+		local ci = bX.Controllers.BlockController:getStore()
+		local cj = ci:getBlockData(ch)
+		local ck = cj and (cj:GetAttribute("1") or cj:GetAttribute("Health"))
+		if ck == nil and cg:IsA("BasePart") then
+			local cl = ci:getBlockData(bX.Controllers.BlockController:getBlockPosition(cg.Position))
+			ck = cl and (cl:GetAttribute("1") or cl:GetAttribute("Health"))
+		end
+		local cl = ck or cg:GetAttribute("Health")
+		local cm = cg:GetAttribute("MaxHealth")
+		local cn = y(cl) == "number" and cl or 0
+		local co = y(cm) == "number" and cm or 0
+		if co <= 0 then
+			return cn, 0
+		end
+		local cp = cg:GetAttribute("BedPlatingExpireTime")
+		local cq = y(cp) == "number" and cp <= w:GetServerTimeNow()
+		local cr = cg:GetAttribute("BedPlatingTotal")
+		local cs = cg:GetAttribute("BedPlatingAmount")
+		local cu = not cq and cg:GetAttribute("BedPlating") == true and y(cr) == "number" and cr > 0
+		local cv = cu and cr or 0
+		local cw = cu and a.max(y(cs) == "number" and cs or cv, 0) or 0
+		return cn + cw, co + cv
+	end
+	local cg = (function()
+		local cg = K.Health2
+		return function(ch, ci)
+			if not ch then
+				return 0
+			end
+			local cj = bX.Instances.Items[ch.Name]
+			local ck = cj and cj.block and cj.block.breakType
+			local cl = ck and bX.Storage.Tools[ck]
+			local cm = cl and bX.Instances.Items[cl.itemType]
+			local cn = ck and cm and cm.breakBlock and cm.breakBlock[ck] or 2
+			local co = cg(ch, bX.Controllers.BlockController:getBlockPosition(ci))
+			return co / cn
+		end
+	end)()
+	K.Distance2 = (function()
+		local ch = K.Services
+		local ci = ch.Players.LocalPlayer
+		return function(cj, ck)
+			local cl = aR.Alive and ((ci.Character and ci.Character.PrimaryPart) or aR.RootPart) or nil
+			local cm = cl and (cl.Position - k.new(0, 1, 0)) or k.zero
+			return (cm - k.new(cj.Position.X, cm.Y, cj.Position.Z)).Magnitude + cg(cj, ck) * 0.01
+		end
+	end)()
+	local ch = function(ch, ci, cj, ck)
+		local cl = bX.Controllers.BlockController:getBlockPosition(ch)
+		local cm = ci - ch
+		local cn, co, cp = cl.X, cl.Y, cl.Z
+		local cq, cr, cs = 0, a.huge, a.huge
+		local cu, cv, cw = 0, a.huge, a.huge
+		local cx, cy, cz = 0, a.huge, a.huge
+		if cm.X ~= 0 then
+			cq = cm.X > 0 and 1 or -1
+			cr = (((cn + (cq * 0.5)) * 3) - ch.X) / cm.X
+			cs = 3 / a.abs(cm.X)
+		end
+		if cm.Y ~= 0 then
+			cu = cm.Y > 0 and 1 or -1
+			cv = (((co + (cu * 0.5)) * 3) - ch.Y) / cm.Y
+			cw = 3 / a.abs(cm.Y)
+		end
+		if cm.Z ~= 0 then
+			cx = cm.Z > 0 and 1 or -1
+			cy = (((cp + (cx * 0.5)) * 3) - ch.Z) / cm.Z
+			cz = 3 / a.abs(cm.Z)
+		end
+		for cA = 1, 100 do
+			if cj(ck, k.new(cn, co, cp) * 3) then
+				return true
+			elseif cr > 1 and cv > 1 and cy > 1 then
+				return false
+			elseif cr <= cv and cr <= cy then
+				cn += cq
+				cr += cs
+			elseif cv <= cy then
+				co += cu
+				cv += cw
 			else
-				cleanupAll()
-			end
-		end,
-		Tooltip = 'breaks beds and other stuff around u for u'
-	})
-	vape:Clean(cleanupAll)
-	Mode = Nuker:CreateDropdown({
-		Name = 'Mode',
-		List = {'Normal', 'Legit'},
-		Default = 'Normal',
-		Tooltip = 'normal digs to the block on its own, legit only breaks what ur cursor is on',
-		Function = function(val)
-			if TargetMode and TargetMode.Object then
-				TargetMode.Object.Visible = val ~= 'Legit'
-			end
-			if BreakType and BreakType.Object and TargetMode then
-				BreakType.Object.Visible = val ~= 'Legit' and TargetMode.Value == 'Distance'
-			end
-			plan = nil
-		end
-	})
-	TargetMode = Nuker:CreateDropdown({
-		Name = 'Sort by',
-		List = {'Distance', 'Health'},
-		Default = 'Health',
-		Tooltip = 'distance digs in from the side closest to u, health digs thru the weakest blocks',
-		Function = function(val)
-			if BreakType and BreakType.Object then
-				BreakType.Object.Visible = val == 'Distance' and (not Mode or Mode.Value ~= 'Legit')
-			end
-			plan = nil
-		end
-	})
-	BreakType = Nuker:CreateDropdown({
-		Name = 'Break Type',
-		List = {'Legit', 'Blatant'},
-		Default = 'Legit',
-		Darker = true,
-		Tooltip = 'legit picks the best path near u and changes it as u move, blatant picks it once and sticks to it',
-		Function = function()
-			plan = nil
-		end
-	})
-	Range = Nuker:CreateSlider({
-		Name = 'Range',
-		Min = 1,
-		Max = 30,
-		Default = 30,
-		Tooltip = 'how far away it looks for blocks'
-	})
-	BreakRange = Nuker:CreateSlider({
-		Name = 'Break range',
-		Min = 1,
-		Max = 30,
-		Default = 9,
-		Tooltip = 'how far away u can actually swing at a block'
-	})
-	BreakerAngle = Nuker:CreateSlider({
-		Name = 'View angle',
-		Min = 0,
-		Max = 360,
-		Default = 60,
-		Tooltip = 'only digs thru blocks inside this cone in front of ur cam'
-	})
-	BreakSpeed = Nuker:CreateSlider({
-		Name = 'Break speed',
-		Min = 0,
-		Max = 0.3,
-		Default = 0.25,
-		Decimal = 100,
-		Tooltip = 'wait between each hit, lower is faster'
-	})
-	BreakDelay = Nuker:CreateSlider({
-		Name = 'Break delay',
-		Min = 0,
-		Max = 1,
-		Default = 0.27,
-		Decimal = 100,
-		Tooltip = 'wait after a block breaks before hittin the next one'
-	})
-	UpdateRate = Nuker:CreateSlider({
-		Name = 'Update rate',
-		Min = 1,
-		Max = 120,
-		Default = 120,
-		Tooltip = 'how often it checks for blocks'
-	})
-	Bed = Nuker:CreateToggle({
-		Name = 'Beds',
-		Default = true,
-		Function = function(callback)
-			if BedCheck and BedCheck.Object then
-				BedCheck.Object.Visible = callback
+				cp += cx
+				cy += cz
 			end
 		end
-	})
-	BedCheck = Nuker:CreateToggle({
-		Name = 'Bed Check',
-		Darker = true,
-		Tooltip = 'slows down to normal speed once ur actually hittin the bed'
-	})
-	SmartNuke = Nuker:CreateToggle({
-		Name = 'Smart Nuke',
-		Darker = true,
-		Tooltip = 'goes for the bed only: breaks the block covering it thats closest to u first, stays locked on that block till its gone, and only hits the bed once u can actually reach it (gaps sealed by another block dont count)',
-		Function = function()
-			smartLock = nil
-			plan = nil
-		end
-	})
-	LuckyBlock = Nuker:CreateToggle({
-		Name = 'Lucky blocks',
-		Default = true
-	})
-	IronOre = Nuker:CreateToggle({
-		Name = 'Iron ore',
-		Default = true
-	})
-	Snow = Nuker:CreateToggle({
-		Name = 'Break Snow'
-	})
-	Tesla = Nuker:CreateToggle({
-		Name = 'Tesla traps',
-		Default = true
-	})
-	Hive = Nuker:CreateToggle({
-		Name = 'Beehives',
-		Default = true
-	})
-	Pinata = Nuker:CreateToggle({
-		Name = 'Break Pinata'
-	})
-	Crops = Nuker:CreateToggle({
-		Name = 'Break Crops',
-		Tooltip = 'breaks farmer cletus crops (carrot and etc)'
-	})
-	Effect = Nuker:CreateToggle({
-		Name = 'Show Healthbar & Effects',
-		Default = true,
-		Function = function(callback)
-			if CustomHealth and CustomHealth.Object then
-				CustomHealth.Object.Visible = callback
+		return false
+	end
+	K.Path = (function()
+		local ci = K.Services
+		local cj = ci.Players.LocalPlayer
+		local ck = K.Break2
+		local cl = K.Constants10
+		local cm = K.Distance2
+		local cn = K.TraceVisit
+		local co = K.Push
+		local cp = K.Pop
+		local cq = s.new()
+		cq.FilterType = q.RaycastFilterType.Exclude
+		return function(cr, cs, cu, cv)
+			local cw = (cj.Character and cj.Character.PrimaryPart) or aR.RootPart
+			local cx = aR.Character and (aR.Character:FindFirstChild("Head"))
+			if not cw or not cx then
+				return nil
+			end
+			local cy = cw.Position
+			local cz = bX.Controllers.BlockController:getBlockPosition(cy)
+			local cA = cx.Position
+			local cB = w.CurrentCamera
+			local cC = cB and cB.CFrame.Position or cA
+			local cD = cB and cB.CFrame.LookVector or cw.CFrame.LookVector
+			local cE = `{cs.X},{cs.Y},{cs.Z}|{cu and 1 or 0}|{cv == cm and 1 or 0}`
+			local cF = e.clock()
+			local cG = ck.PathCache[cE]
+			if cG and cG.Cell == cz and (cu or cG.Head == cA) and cF - cG.Clock < 0.25 then
+				return cG.Position, cG.Cost, cG.Path
+			else
+				if cF - ck.LastPrune >= 5 then
+					ck.LastPrune = cF
+					for cH, cI in ck.PathCache do
+						if cF - cI.Clock >= 0.25 then
+							ck.PathCache[cH] = nil
+						end
+					end
+				end
+				local cH = bX.Controllers.BlockController:getStore()
+				local cI = (
+					J({}, {
+						__index = function(cI, cJ)
+							local cK = cH:getBlockAt(bX.Controllers.BlockController:getBlockPosition(cJ)) or false
+							rawset(cI, cJ, cK)
+							return cK
+						end,
+					})
+				)
+				local cJ = (
+					J({}, {
+						__index = function(cJ, cK)
+							local cL = cI[cK]
+							local cM = cL
+								and (cK - cy).Magnitude <= 30
+								and not cL:GetAttribute("NoBreak")
+								and bX.Controllers.BlockController:isBlockBreakable(
+									{ blockPosition = bX.Controllers.BlockController:getBlockPosition(cK) },
+									cj
+								)
+								and a.max(a.ceil(cg(cL, cK)), 1)
+							rawset(cJ, cK, cM)
+							return cM
+						end,
+					})
+				)
+				local cK = { Placed = cI, Counts = cJ, Routes = {}, BlockPosition = cs, Origin = cy, Target = cr }
+				if not cu then
+					local cL = cr.Name == "bed" and cl.BedAimOffsets or cl.AimOffsets
+					local cM = { cy, cA, cy - k.new(0, 1.5, 0) }
+					if cB and (cs - cC).Magnitude <= 30 then
+						b.insert(cM, cC)
+					end
+					if (cs - cy).Magnitude <= 30 then
+						cq.FilterDescendantsInstances = cB and { aR.Character, cB } or { aR.Character }
+						for cN, cO in cM do
+							for cP, cQ in cL do
+								local cR = cs + cQ - cO
+								if cR.Magnitude <= 0.001 then
+									continue
+								end
+								local cS =
+									bX.Controllers.GameQueryUtil:raycast(cO, cR.Unit * (cR.Magnitude + 3), cq)
+								if cS and (cS.Instance == cr or cS.Instance:IsDescendantOf(cr)) then
+									local cT = {}
+									ck.PathCache[cE] = {
+										Cell = cz,
+										Camera = cC,
+										Head = cA,
+										Clock = e.clock(),
+										Position = cs,
+										Cost = 0,
+										Path = cT,
+									}
+									return cs, 0, cT
+								end
+							end
+						end
+					end
+					local cN = cv == cm
+					local cO = ck.Target
+					local cP, cQ, cR, cS, cT, cU
+					local cV = {}
+					local cW = {}
+					cK.TraceBuffer = cW
+					cK.TraceCost, cK.TraceFound = 0, false
+					for cX, cY in { cy, cA } do
+						for cZ, c_ in cL do
+							b.clear(cW)
+							cK.TraceCost, cK.TraceFound = 0, false
+							ch(cY, cs + c_, cn, cK)
+							if cK.TraceFound then
+								local c0 = cW[1] or cs
+								local c1 = c0 - cy
+								local c2 = c1.Magnitude
+								if c2 <= 30 then
+									local c3 = c2 > 0 and c1:Dot(cD) / c2 or 1
+									local c4 = cI[c0] == cr
+									local c5 = cN and cK.TraceCost + c2 / 6 - (c0 == cO and 1.5 or 0)
+										or cK.TraceCost
+									local c6 = not cR or c4 and not cU or c4 == cU and c5 < cR
+									if cR and c4 == cU and c5 == cR then
+										if not cN and cO and (c0 == cO) ~= (cP == cO) then
+											c6 = c0 == cO
+										elseif c2 ~= cS then
+											c6 = c2 < cS
+										else
+											c6 = c3 > cT
+										end
+									end
+									if c6 then
+										cP, cQ, cR, cS, cT, cU = c0, cK.TraceCost, c5, c2, c3, c4
+										b.clear(cV)
+										for c7, c8 in cW do
+											cV[c8] = cW[c7 + 1] or cs
+										end
+									end
+								end
+							end
+						end
+					end
+					ck.PathCache[cE] = {
+						Cell = cz,
+						Camera = cC,
+						Head = cA,
+						Clock = e.clock(),
+						Position = cP,
+						Cost = cQ,
+						Path = cV,
+					}
+					return cP, cQ, cV
+				else
+					if (cs - cy).Magnitude <= 30 then
+						if cI[cs] then
+							for cL, cM in cl.Sides do
+								local cN = cs + cM
+								if not cI[cN] and bO(cK, cN) then
+									local cO = {}
+									ck.PathCache[cE] = {
+										Cell = cz,
+										Camera = cC,
+										Head = cA,
+										Clock = e.clock(),
+										Position = cs,
+										Cost = 0,
+										Path = cO,
+									}
+									return cs, 0, cO
+								end
+							end
+						end
+						local cL, cM, cN = {}, { { 0, cs } }, { [cs] = 0 }
+						local cO, cP = {}, {}
+						for cQ = 1, 10000 do
+							local cR = cp(cM)
+							if not cR then
+								break
+							end
+							if cL[cR[2]] then
+								continue
+							end
+							cL[cR[2]] = true
+							for cS, cT in cl.Sides do
+								local cU = cR[2] + cT
+								if not cL[cU] then
+									local cV = cI[cU]
+									local cW = cV and cV ~= cr and cJ[cU]
+									if not cV then
+										if cI[cR[2]] then
+											local cX = cO[cR[2]]
+											if cX then
+												b.insert(cX, cU)
+											else
+												cO[cR[2]] = { cU }
+											end
+										end
+										cW = not bO(cK, cU) and 0
+									end
+									if cW then
+										local cX = cR[1] + cW
+										if cX < (cN[cU] or a.huge) then
+											cN[cU] = cX
+											cP[cU] = cR[2]
+											co(cM, { cX, cU })
+										end
+									end
+								end
+							end
+						end
+						local cQ = cv == cm
+						local cR = ck.Target
+						local cS = {}
+						for cT, cU in cO do
+							local cV = cT - cy
+							local cW = cV.Magnitude
+							if cW <= 30 then
+								local cX = cW > 0 and cV:Dot(cD) / cW or 1
+								b.insert(
+									cS,
+									{ cN[cT], cT, cU, cW, cX, cN[cT] + (cW / 6) - (cT == cR and 1.5 or 0) }
+								)
+							end
+						end
+						b.sort(cS, function(cT, cU)
+							if cQ then
+								if cT[6] ~= cU[6] then
+									return cT[6] < cU[6]
+								end
+							else
+								if cT[1] ~= cU[1] then
+									return cT[1] < cU[1]
+								end
+								if cR and (cT[2] == cR) ~= (cU[2] == cR) then
+									return cT[2] == cR
+								end
+							end
+							if cT[4] ~= cU[4] then
+								return cT[4] < cU[4]
+							end
+							return cT[5] > cU[5]
+						end)
+						local cT, cU
+						for cV, cW in cS do
+							for cX, cY in cW[3] do
+								if bO(cK, cY) then
+									cT, cU = cW[2], cW[1]
+									break
+								end
+							end
+							if cT then
+								break
+							end
+						end
+						ck.PathCache[cE] = {
+							Cell = cz,
+							Camera = cC,
+							Head = cA,
+							Clock = e.clock(),
+							Position = cT,
+							Cost = cU,
+							Path = cP,
+						}
+						return cT, cU, cP
+					end
+				end
 			end
 		end
-	})
-	CustomHealth = Nuker:CreateToggle({
-		Name = 'Custom Healthbar',
-		Default = true,
-		Darker = true
-	})
-	Animation = Nuker:CreateToggle({
-		Name = 'Animation',
-		Tooltip = 'plays the swing animation while u dig'
-	})
-	SelfBreak = Nuker:CreateToggle({
-		Name = 'Self Break',
-		Tooltip = 'lets it break ur own bed and blocks u or ur team placed',
-		Function = function()
-			table.clear(breakableCache)
-			plan = nil
+	end)()
+	K.Visit = function(ci, cj)
+		if cj == ci.Position then
+			ci.Reached = true
+			return true
 		end
-	})
-	AutoTool = Nuker:CreateToggle({
-		Name = 'Auto Tool',
-		Default = true,
-		Tooltip = 'swaps to the right tool while ur holdin a tool, off means it waits till ur holdin the right one'
-	})
-	LimitItem = Nuker:CreateToggle({
-		Name = 'Limit to items',
-		Tooltip = 'only works while ur holdin sum that can break blocks'
-	})
-	MouseDown = Nuker:CreateToggle({
-		Name = 'Require Mouse Down',
-		Tooltip = 'only digs while u hold left click'
-	})
-	YetiBreaker = Nuker:CreateToggle({
-		Name = 'Yeti Breaker',
-		Tooltip = 'pops the yeti roar whenever ur nuking'
-	})
-	RagnarBreaker = Nuker:CreateToggle({
-		Name = 'Ragnar',
-		Tooltip = 'pops the ragnar rage whenever ur nuking'
-	})
-	ShowPath = Nuker:CreateToggle({
-		Name = 'Show Path',
-		Default = true,
-		Tooltip = 'shows u the blocks its diggin thru'
-	})
-	BlockHighlight = Nuker:CreateToggle({
-		Name = 'Target box',
-		Default = true,
-		Function = function(callback)
-			if BreakerHighlightColor and BreakerHighlightColor.Object then
-				BreakerHighlightColor.Object.Visible = callback
-			end
-			if not callback and highlightBox then
-				highlightBox.Adornee = nil
-			end
-		end,
-		Tooltip = 'boxes the block its hittin rn'
-	})
-	BreakerHighlightColor = Nuker:CreateColorSlider({
-		Name = 'Highlight Color',
-		DefaultHue = 0.16,
-		Darker = true,
-		Visible = false
-	})
-	OwnBlocks = Nuker:CreateToggle({
-		Name = 'Own blocks',
-		Tooltip = 'lets it break blocks u or ur team placed (beds still need self break)',
-		Function = function()
-			table.clear(breakableCache)
-			plan = nil
+		local ck = ci.Checked[cj]
+		if ck == nil then
+			ck = ci.Store:getBlockAt(bX.Controllers.BlockController:getBlockPosition(cj)) ~= nil
+			ci.Checked[cj] = ck
 		end
-	})
-	PlayerCheck = Nuker:CreateToggle({
-		Name = 'Player check',
-		Tooltip = 'pauses nuking while an enemy is inside range'
-	})
-	ClosestBreak = Nuker:CreateToggle({
-		Name = 'Closest break',
-		Tooltip = 'always picks the nearest block instead of sorting by health'
-	})
-	ClosestCrosshair = Nuker:CreateToggle({
-		Name = 'Closest to crosshair',
-		Tooltip = 'picks the block nearest to where ur lookin'
-	})
-	LimitTool = Nuker:CreateToggle({
-		Name = 'Limit to tools',
-		Tooltip = 'only breaks while the correct tool type is in ur hand'
-	})
-	CustomBlocks = Nuker:CreateTextList({
-		Name = 'Custom blocks',
-		Placeholder = 'block name',
-		Tooltip = 'extra block names to break'
-	})
-	SwitchDelay = Nuker:CreateTwoSlider({
-		Name = 'Switch delay',
-		Min = 0,
-		Max = 1,
-		DefaultMin = 0,
-		DefaultMax = 0,
-		Decimal = 100,
-		Tooltip = 'wait after auto tool swaps before hittin'
-	})
-	task.defer(function()
-		CustomHealth.Object.Visible = Effect.Enabled
-		BedCheck.Object.Visible = Bed.Enabled
-		BreakerHighlightColor.Object.Visible = BlockHighlight.Enabled
-		TargetMode.Object.Visible = Mode.Value ~= 'Legit'
-		BreakType.Object.Visible = Mode.Value ~= 'Legit' and TargetMode.Value == 'Distance'
-	end)
+		return ck
+	end
+	K.Aim2 = (function()
+		local ci = K.Constants10
+		local cj = K.Visit
+		local ck = s.new()
+		ck.FilterType = q.RaycastFilterType.Exclude
+		return function(cl, cm)
+			local cn = aR.Character and aR.Character.PrimaryPart or aR.RootPart
+			local co = aR.Character and (aR.Character:FindFirstChild("Head"))
+			if not cn and not co then
+				return false
+			end
+			local cp = w.CurrentCamera
+			local cq = {}
+			if cn then
+				b.insert(cq, cn.Position)
+			end
+			if co then
+				b.insert(cq, co.Position)
+			end
+			if cn then
+				b.insert(cq, cn.Position - k.new(0, 1.5, 0))
+			end
+			if cp and (cl - cp.CFrame.Position).Magnitude <= 30 then
+				b.insert(cq, cp.CFrame.Position)
+			end
+			local cr = bX.Controllers.BlockController:getStore()
+			local cs = { Position = cl, Checked = {}, Store = cr, Reached = false }
+			local cu = cm and ci.BedAimOffsets or ci.AimOffsets
+			for cv, cw in cq do
+				for cx, cy in cu do
+					cs.Reached = false
+					ch(cw, cl + cy, cj, cs)
+					if cs.Reached then
+						return true
+					end
+				end
+			end
+			local cv = cr:getBlockAt(bX.Controllers.BlockController:getBlockPosition(cl))
+			if not cv then
+				return false
+			end
+			ck.FilterDescendantsInstances = cp and { aR.Character, cp } or { aR.Character }
+			for cw, cx in cq do
+				for cy, cz in cu do
+					local cA = cl + cz - cx
+					if cA.Magnitude <= 0.001 then
+						continue
+					end
+					local cB = bX.Controllers.GameQueryUtil:raycast(cx, cA.Unit * (cA.Magnitude + 3), ck)
+					if cB and (cB.Instance == cv or cB.Instance:IsDescendantOf(cv)) then
+						return true
+					end
+				end
+			end
+			return false
+		end
+	end)()
+	K.Block = (function()
+		local ci = K.Services
+		local cj = ci.Players.LocalPlayer
+		local ck = K.Break2
+		local cl = K.Constants10
+		local cm = K.Health2
+		local cn = K.Path
+		local co = K.Aim2
+		local function IsExposed(cp)
+			local cq = bX.Controllers.BlockController:getStore()
+			local cr = (
+				J({}, {
+					__index = function(cr, cs)
+						local cu = cq:getBlockAt(bX.Controllers.BlockController:getBlockPosition(cs)) or false
+						rawset(cr, cs, cu)
+						return cu
+					end,
+				})
+			)
+			local cs = { Placed = cr, Routes = {}, BlockPosition = cp }
+			for cu, cv in cl.Sides do
+				local cw = cp + cv
+				if not cr[cw] and bO(cs, cw) then
+					return true
+				end
+			end
+			return false
+		end
+		return function(cp, cq, cr, cs, cu, cv, cw, cx, cy, cz, cA, cB)
+			if
+				not cj:GetAttribute("DenyBlockBreak")
+				and aR.Alive
+				and not bX.Storage.Desyncing
+				and (not cz or not cz.Cancelled)
+			then
+				local cC = a.max(1, cj:GetNetworkPing() * 4 + 0.5)
+				for cD = #ck.Requests, 1, -1 do
+					local cE = ck.Requests[cD]
+					local cF = if cv then co(cE.Position, cE.Hit.Name == "bed") else IsExposed(cE.Position)
+					if
+						F() - cE.Sent >= cC
+						or bX.Controllers.BlockController
+							:getStore()
+							:getBlockAt(bX.Controllers.BlockController:getBlockPosition(cE.Position)) ~= cE.Hit
+						or not cF
+					then
+						b.remove(ck.Requests, cD)
+					end
+				end
+				ck.Latest = ck.Requests[#ck.Requests]
+				if ck.Latest and (not cy or #ck.Requests >= 4) then
+					return ck.Latest.Position, ck.Latest.Path, ck.Latest.Target, false
+				else
+					local cD = bX.Controllers.BlockController:getHandlerRegistry():getHandler(cp.Name)
+					local cE = (cj.Character and cj.Character.PrimaryPart) or aR.RootPart
+					if not cE then
+						return nil
+					end
+					local cF = cE.Position
+					local cG, cH, cI, cJ = a.huge
+					local cK = false
+					if ck.Focus then
+						local cL = bX.Controllers.BlockController:getBlockPosition(ck.Focus.Position)
+						local cM = bX.Controllers.BlockController:getStore():getBlockAt(cL)
+						local cN = false
+						if not ck.Focus.Direct and cz and ck.Focus.Session == cz and ck.Focus.Block == cp then
+							for cO, cP in
+								(cD and cD:getContainedPositions(cp) or {
+									bX.Controllers.BlockController:getBlockPosition(cp.Position),
+								})
+							do
+								local cQ = cP * 3
+								if
+									(cF - cQ).Magnitude <= 30
+									and (if cv then co(cQ, cp.Name == "bed") else IsExposed(cQ))
+								then
+									cN = true
+									break
+								end
+							end
+						end
+						if
+							not cN
+							and cz
+							and ck.Focus.Session == cz
+							and ck.Focus.Block == cp
+							and cM
+							and not cM:GetAttribute("NoBreak")
+							and cM.Name == ck.Focus.Name
+							and (cF - ck.Focus.Position).Magnitude <= 30
+							and bX.Controllers.BlockController:isBlockBreakable({ blockPosition = cL }, cj)
+							and (
+								if cv then co(ck.Focus.Position, cM.Name == "bed") else IsExposed(ck.Focus.Position)
+							)
+						then
+							cH, cI, cJ, cK = ck.Focus.Position, ck.Focus.Target, ck.Focus.Path, ck.Focus.Direct
+						else
+							ck.Focus = nil
+						end
+					end
+					if not cH then
+						for cL, cM in
+							(cD and cD:getContainedPositions(cp) or {
+								bX.Controllers.BlockController:getBlockPosition(cp.Position),
+							})
+						do
+							local cN, cO, cP = cn(cp, cM * 3, not cv, cw or nil)
+							local cQ = cN and (cF - cN).Magnitude or a.huge
+							local cR = cN ~= nil
+								and bX.Controllers.BlockController
+										:getStore()
+										:getBlockAt(bX.Controllers.BlockController:getBlockPosition(cN))
+									== cp
+							if
+								cN
+								and (
+									cR and not cK
+									or cR == cK
+										and (cO < cG or (cO == cG and cH ~= ck.Target and (cN == ck.Target or cQ < (
+											cF - cH
+										).Magnitude)))
+								)
+							then
+								cG, cH, cI, cJ, cK = cO, cN, cM * 3, cP, cR
+							end
+						end
+					end
+					if not cx or cK then
+						ck.Target = cH
+						if cH and (cE.Position - cH).Magnitude <= 30 then
+							local cL = bX.Controllers.BlockController:getBlockPosition(cH)
+							local cM = bX.Controllers.BlockController:getStore():getBlockAt(cL)
+							if cM then
+								if ck.Latest and (ck.Latest.Hit ~= cM or ck.Latest.Position ~= cH) then
+									return ck.Latest.Position, ck.Latest.Path, ck.Latest.Target, false
+								else
+									if cB then
+										cB(cH, cJ, cI)
+									end
+									local cN = bX.Storage.AntiHit
+									if cN and (not cN.Down or e.clock() < cN.ReadyAt) then
+										return cH, cJ, cI, false
+									end
+									local cO = bX.Controllers.SwordController
+											and bX.Controllers.SwordController.lastAttack
+										or 0
+									if not cN and not bX.Storage.Attacking and w:GetServerTimeNow() - cO > 0.4 then
+										local cP = bX.Instances.Items[cM.Name]
+										local cQ = cP and cP.block and cP.block.breakType
+										local cR = (cQ and bX.Storage.Tools[cQ]) or bX.Storage.Tools.stone
+										if cR and cR.tool then
+											local cS = cj.Character and (cj.Character:FindFirstChild("HandInvItem"))
+											local cT = not ck.Tool
+												or ck.Tool.Tool ~= cR.tool
+												or not cS
+												or cS.Value ~= cR.tool
+											if cT and cA and cA > 0 then
+												d.wait(cA)
+												local cU = bX.Controllers.SwordController
+														and bX.Controllers.SwordController.lastAttack
+													or 0
+												if
+													not aR.Alive
+													or cz and cz.Cancelled
+													or bX.Storage.AntiHit
+													or bX.Storage.Attacking
+													or bX.Controllers.BlockController:getStore():getBlockAt(
+														bX.Controllers.BlockController:getBlockPosition(cH)
+													) ~= cM
+													or (w:GetServerTimeNow() - cU) <= 0.4
+												then
+													return cH, cJ, cI, false
+												end
+											end
+											if not b7.Owner or b7.Owner == "Break" or F() >= b7.Expires then
+												b7.Owner, b7.Expires = "Break", F() + 1
+												local cU = { Tool = cR.tool, Expires = F() + cC, Session = cz }
+												ck.Tool = cU
+												if cu then
+													local cV = false
+													local cW = bX.Events.InventoryChanged:Once(function()
+														cV = true
+													end)
+													if b7.Select(cR.tool) then
+														local cX = F() + cC
+														repeat
+															if not cV then
+																d.wait()
+															end
+														until cV
+															or not aR.Alive
+															or (cz and cz.Cancelled)
+															or F() >= cX
+													end
+													if cW.Connected then
+														cW:Disconnect()
+													end
+													if not aR.Alive or (cz and cz.Cancelled) then
+														return cH, cJ, cI, false
+													end
+												end
+												if cT then
+													ck.InventoryRemote = ck.InventoryRemote
+														or bX.Controllers.ClientScript:Get("SetInvItem")
+													if not ck.InventoryRemote then
+														return cH, cJ, cI, false
+													end
+													local cV, cW, cX = B(function()
+														return ck.InventoryRemote
+															:CallServerAsync({ hand = cR.tool })
+															:await()
+													end)
+													if
+														not cV
+														or not cW
+														or cX == false
+														or not aR.Alive
+														or cz and cz.Cancelled
+														or not cS
+														or not cS.Parent
+													then
+														return cH, cJ, cI, false
+													end
+													cS.Value = cR.tool
+												end
+												cU.Expires = F() + 0.5
+											end
+										end
+									end
+									cN = bX.Storage.AntiHit
+									if cN and (not cN.Down or e.clock() < cN.ReadyAt) then
+										return cH, cJ, cI, false
+									end
+									if ck.Healthbar.Health == -1 or cL ~= ck.Healthbar.Position then
+										local cP, cQ = cm(cM, cL)
+										ck.Healthbar.Health = cP
+										ck.Healthbar.MaxHealth = cQ
+										ck.Healthbar.Position = cL
+									end
+									if
+										not aR.Alive
+										or cz and cz.Cancelled
+										or bX.Controllers.BlockController
+											:getStore()
+											:getBlockAt(bX.Controllers.BlockController:getBlockPosition(cH)) ~= cM
+										or not bX.Controllers.BlockController:isBlockBreakable(
+											{ blockPosition = cL },
+											cj
+										)
+										or not (if cv then co(cH, cM.Name == "bed") else IsExposed(cH))
+									then
+										if ck.Focus and ck.Focus.Session == cz then
+											ck.Focus = nil
+										end
+										b.clear(ck.PathCache)
+										return nil, nil, nil, false
+									else
+										local cP, cQ = cm(cM, cL)
+										if cz and not ck.Focus then
+											ck.Focus = {
+												Block = cp,
+												Position = cH,
+												Target = cI,
+												Path = cJ,
+												Name = cM.Name,
+												Direct = cK,
+												Session = cz,
+											}
+										end
+										ck.DamageRemote = ck.DamageRemote
+											or bX.Controllers.ClientDamageBlock:Get("DamageBlock")
+										if not ck.DamageRemote then
+											return cH, cJ, cI, false
+										end
+										local cR = {
+											Position = cH,
+											Target = cI,
+											Path = cJ,
+											Hit = cM,
+											Sent = F(),
+											Focus = ck.Focus,
+										}
+										b.insert(ck.Requests, cR)
+										ck.Latest = cR
+										ck.DamageRemote
+											:CallServerAsync({
+												blockRef = { blockPosition = cL },
+												hitPosition = cH,
+												hitNormal = k.FromNormalId(q.NormalId.Top),
+											})
+											:andThen(function(cS)
+												local cT = b.find(ck.Requests, cR)
+												if cT then
+													b.remove(ck.Requests, cT)
+												end
+												ck.Latest = ck.Requests[#ck.Requests]
+												if
+													(not cS or cS == "cancelled" or cS == "destroyed")
+													and ck.Focus == cR.Focus
+												then
+													ck.Focus = nil
+												end
+												if cS then
+													if cS == "cancelled" then
+														b.clear(ck.PathCache)
+														ck.Failed = F() + 0.1
+													else
+														if cq and ck.Target == cH then
+															local cU, cV = cm(cM, cL)
+															local cW = cS == "destroyed" and 0 or cU
+															local cX = a.max(cP - cW, 0)
+															ck.Healthbar.MaxHealth = cL == ck.Healthbar.Position
+																	and a.max(ck.Healthbar.MaxHealth, cQ, cV)
+																or a.max(cQ, cV)
+															ck.Healthbar.Health = cP
+															ck.Healthbar.Position = cL
+															local cY = bX.Controllers.BlockBreakController
+																and bX.Controllers.BlockBreakController.blockBreaker
+															local cZ = cs or (cY and cY.updateHealthbar)
+															if cZ then
+																cZ(
+																	cY,
+																	{ blockPosition = cL },
+																	ck.Healthbar.Health,
+																	ck.Healthbar.MaxHealth,
+																	cX,
+																	cM
+																)
+															end
+															ck.Healthbar.Health = a.max(ck.Healthbar.Health - cX, 0)
+															if ck.Healthbar.Health <= 0 then
+																if cY and cY.breakEffect then
+																	cY.breakEffect:playBreak(cM.Name, cL, cj)
+																end
+																if cY and cY.blockHealthbar then
+																	cY.blockHealthbar:destroy()
+																end
+																ck.Healthbar.MaxHealth = 0
+																ck.Healthbar.Position = k.zero
+															elseif cY and cY.breakEffect then
+																cY.breakEffect:playHit(cM.Name, cL, cj)
+															end
+														end
+														if cr then
+															local cU
+															if
+																cr ~= "Minimal"
+																or u.new(e.clock() * 1.2):NextInteger(0, 1) == 1
+															then
+																cU = bX.Controllers.AnimationUtil:playAnimation(
+																	cj,
+																	bX.Controllers.BlockController
+																		:getAnimationController()
+																		:getAssetId(1)
+																)
+															end
+															if bX.Controllers.ViewmodelController then
+																bX.Controllers.ViewmodelController:playAnimation(15)
+															end
+															d.wait(cr == "Minimal" and 0.01 or 0.3)
+															if cU then
+																cU:Stop()
+																cU:Destroy()
+															end
+														end
+													end
+												end
+												if cS == "destroyed" then
+													b.clear(ck.PathCache)
+												end
+											end)
+											:catch(function()
+												local cS = b.find(ck.Requests, cR)
+												if cS then
+													b.remove(ck.Requests, cS)
+												end
+												ck.Latest = ck.Requests[#ck.Requests]
+												if ck.Focus == cR.Focus then
+													ck.Focus = nil
+												end
+												b.clear(ck.PathCache)
+											end)
+										if cN then
+											cN.HitAt = e.clock()
+										end
+										return cH, cJ, cI, true
+									end
+								end
+							end
+						end
+					end
+				end
+			end
+		end
+	end)()
+	local ci = (function()
+		local ci = K.Break2
+		ci.Constants = K.Constants10
+		ci.Health = K.Health2
+		ci.Hits = cg
+		ci.Methods = { Health = ci.Hits, Distance = K.Distance2 }
+		ci.Path = K.Path
+		ci.Aim = K.Aim2
+		ci.Block = K.Block
+		return ci
+	end)()
+
+	do
+		local ce, cf = B(function()
+			local ce = av.Cat
+			local cf = K.Services
+			local cg = cf.Players.LocalPlayer
+			local ch = a4
+			local ci = ch.Constants
+			local cj
+			local ck
+			local cl = 0
+			local cm = ch.Shared
+			cj = ce.Categories.Combat:CreateModule({
+				Name = "HitregAdjuster",
+				Function = function(cn)
+					if cn then
+						local co = bX.Controllers.SwordController
+						if not co or y(co.sendServerRequest) ~= "function" then
+							ce:CreateNotification(
+								"HitregAdjuster",
+								"Your executor cannot run this module",
+								8,
+								"warning"
+							)
+							d.defer(function()
+								if cj.Enabled then
+									cj:Toggle(false)
+								end
+							end)
+							return
+						end
+						local cp = ci.Stock
+						local cq, cr = 0, ci.Stock
+						local cs = bX.Instances.SyncEvents.SwordSwing:setPriority(150):connect(function(cs)
+							cp = cs.attackSpeed
+							local cu = cg.Character and cg.Character:GetAttribute("StatusEffect_fury_potion")
+							local cv = 1
+								- (bX.Instances.BlackMarketeerBalance.FURY_POTION_ATTACK_SPEED_MULTIPLIER - 1)
+							local cw = (A(cu) or 0) - w:GetServerTimeNow() > 0.3 and cv or 1
+							local cx = cp / (cu and cv or 1)
+							local cy = bX.Instances.Items[cs.swordType]
+							local cz = cy and cy.sword and cy.sword.attackSpeed
+							if cz and a.abs(cx - cz) < 0.000001 then
+								cx = cz
+							end
+							cm.Stride = a.max(a.ceil((cx * cw - ci.Tolerance) * 60 - 0.001), 1)
+							if ck.Value >= 35 then
+								cr, cs.attackSpeed = ci.Lock.Floor * cw, 0
+								return
+							end
+							local cA = cx == ci.Stock
+							local cB = ck.Value >= 35 and ci.High or ci.Safe
+							local cC = cA and cB.Spacing or ci.Weapons[cx] or cx + ci.Margin
+							if ck.Value ~= 35 then
+								cC = a.max(cC, 10 / a.max(ck.Value - 1, 1))
+							end
+							cC = a.max(cC * cw, ci.Budget)
+							cr, cs.attackSpeed = a.max(cC, a.max(cx * cw - ci.Correction, 0)), 0
+						end)
+						local cu = bX.Instances.SyncEvents.SwordSwing:setPriority(300):connect(function(cu)
+							cu.attackSpeed = cp
+						end)
+						local cv = bX.Instances.SyncEvents.SwordSwing:setPriority(500):connect(function(cv)
+							if not cv:isCancelled() then
+								cq = e.clock()
+							end
+						end)
+						local cw = co.sendServerRequest
+						local cx = true
+						local cy = bX.Controllers.ClientScript:Get("SwordHit")
+						local cz = ch.Trail.new()
+						local cA, cB = 0
+						local function Ready(cC)
+							local cD = cC and cC:GetAttribute("LastDamageTakenTime")
+							if cC and y(cD) == "number" and cD > cm.Stamp then
+								if cm.Stamp == 0 and not cm.Pending then
+									cm.Stamp = cD
+								elseif cm.Pending and cC:GetAttribute("LastDamagedByUser") == cg.UserId then
+									cm:Settle(cD)
+								end
+							end
+							local cE = cm:Due(w:GetServerTimeNow(), e.clock())
+							if ck.Value < 35 then
+								cE = a.max(cE, cm.Sent + 10 / a.max(ck.Value - 1, 1) - e.clock())
+							end
+							local cF = co:getHandItem()
+							local cG = cF and cF.tool
+							if cG and not b7.Settled(cG) then
+								return false, cE
+							end
+							return cm:Spin(cE) <= 0, cE
+						end
+						local function Send(cC, cD)
+							local cE = cC[2]
+							local cF = cE and cE.getInstance and cE:getInstance()
+							local cG = cF and cF.PrimaryPart
+							local cH = cF and cF:FindFirstChildOfClass("Humanoid")
+							local cI = co:getHandItem()
+							local cJ = cI and cI.tool
+							local cK = cJ and bX.Instances.Items[cJ.Name]
+							if
+								not cG
+								or not cG:IsDescendantOf(w)
+								or cH and cH.Health <= 0
+								or not cJ
+								or not cK
+								or not cK.sword
+								or not aR.Alive
+								or co.disableSwingState
+							then
+								return false
+							end
+							local cL = aR.RootPart
+							local cM = e.clock()
+							local cN = cK.sword.attackRange or bX.Storage.SwordDistance
+							local cO, cP = cz:At(cM - 0.07, cL.Position), cz:At(cM - 0.11, cL.Position)
+							local cQ = 0.01 + (cm.Low < 1 and a.min(cm.Low * 1.35, 0.45) or 0)
+							local cR = cG.AssemblyLinearVelocity * k.new(1, 0, 1) * cQ
+							local cS = cG.Position + (cR.Magnitude > 8 and cR.Unit * 8 or cR)
+							local cT = a.max((cG.Position - cO).Magnitude, (cG.Position - cP).Magnitude)
+							local cU = a.max((cS - cO).Magnitude, (cS - cP).Magnitude, cT - 3)
+							if cU > cN + 3.4 then
+								return false
+							end
+							local cV = cG.AssemblyLinearVelocity * 0.05
+							local cW = cG.Position - (cV.Magnitude > 2 and cV.Unit * 2 or cV)
+							local cX = cW - cz:At(cM - 0.09, cL.Position)
+							local cY = cX.Magnitude > 0.001 and cX.Unit or k.new(0, -1, 0)
+							local cZ = cW - cY * a.min(cX.Magnitude, cN - 1)
+							cm:Mark(
+								cD,
+								w:GetServerTimeNow(),
+								e.clock(),
+								cU > cN + 0.4
+									or cG.AssemblyLinearVelocity.Magnitude > 21
+									or a.abs(cG.AssemblyLinearVelocity.Y) > 1
+									or a.abs(cL.AssemblyLinearVelocity.Y) > 1
+							)
+							cy:SendToServer({
+								weapon = cJ,
+								chargedAttack = { chargeRatio = cC[3] or 0 },
+								entityInstance = cF,
+								validate = {
+									raycast = { cameraPosition = { value = cZ }, cursorDirection = { value = cY } },
+									targetPosition = { value = cW },
+									selfPosition = { value = cZ },
+								},
+							})
+							return true
+						end
+						local function Hook(...)
+							if not cx then
+								return cw(...)
+							end
+							if bX.Storage.Attacking then
+								return nil
+							end
+							local cC = cB ~= nil
+							cB, cA = b.pack(...), e.clock() + a.max(0.2, cm.Stride * ci.Anchor.Tick) + cm.Frame
+							if not cC then
+								d.spawn(function()
+									repeat
+										local cD = (cB)[2]
+										local cE, cF, cG = B(Ready, cD and cD.getInstance and cD:getInstance())
+										local cH = false
+										if cE and cF then
+											cE, cH = B(Send, cB, cG)
+										end
+										if not cE or cH then
+											cB = nil
+										else
+											cf.RunService.Heartbeat:Wait()
+											if
+												e.clock() >= cA
+												or not cx
+												or not cj.Enabled
+												or bX.Storage.Attacking
+											then
+												cB = nil
+											end
+										end
+									until not cB
+								end)
+							end
+							return nil
+						end
+						co.sendServerRequest = Hook
+						cj:Clean(cf.RunService.Heartbeat:Connect(function(cC)
+							cm.Frame = a.min(cC * 2, a.max(cC, 0.01))
+							if aR.Alive then
+								cz:Track(aR.RootPart.Position, e.clock())
+							end
+						end))
+						cj:Clean(bX.Events.EntityDamageEvent:Connect(function(cC)
+							if cC.fromEntity ~= cg.Character or cC.damageType ~= 0 or not cC.entityInstance then
+								return
+							end
+							cm:Hear(cC.entityInstance, true)
+						end))
+						local cC = cf.UserInputService.TouchEnabled
+						local cD = y(co.isHoldAutoSwingDisabled) == "function"
+							and y(co.disableHoldAutoSwing) == "function"
+							and y(co.enableHoldAutoSwing) == "function"
+						local cE = if cD then co:isHoldAutoSwingDisabled() else true
+						if not cC and cD then
+							co:disableHoldAutoSwing()
+						end
+						cj:Clean(cf.UserInputService.InputBegan:Connect(function(cF)
+							if
+								cC
+								or cF.UserInputType ~= q.UserInputType.Gamepad1
+								or cF.KeyCode ~= q.KeyCode.ButtonR2
+							then
+								return
+							end
+							cl += 1
+							local cG = cl
+							d.spawn(function()
+								repeat
+									if
+										e.clock() - cq >= cr
+										and bX.Storage.Hand.Type == "sword"
+										and not co.disableSwingState
+									then
+										co:swingSwordAtMouse()
+									end
+									cf.RunService.Heartbeat:Wait()
+								until cl ~= cG
+									or not cf.UserInputService:IsGamepadButtonDown(cF.UserInputType, cF.KeyCode)
+							end)
+						end))
+						cj:Clean(function()
+							cx = false
+							if co.sendServerRequest == Hook then
+								co.sendServerRequest = cw
+							end
+							cB = nil
+							cs:Destroy()
+							cu:Destroy()
+							cv:Destroy()
+							cl += 1
+							if not cE and not cC then
+								co:enableHoldAutoSwing()
+							end
+						end)
+					end
+				end,
+				Tooltip = "Swaps the games attack cooldown for a hit count of your own",
+			})
+			ck = cj:CreateSlider({
+				Name = "Hitreg",
+				Min = 1,
+				Max = 36,
+				Default = 35,
+				Suffix = function(cn)
+					return cn == 1 and "hit / 10s" or "hits / 10s"
+				end,
+				Tooltip = [[35 and 36 time every hit to the server hit window like Killaura, lower values space your hits out (fury potion still speeds it up)]],
+			})
+		end)
+		if ce then
+			K.HitregAdjuster = cf
+		else
+			G([[[enhancement] games/bedwars/main/options/Combat/HitregAdjuster failed to load: ]] .. z(cf))
+		end
+	end
+
+	do
+		local cj, ck = B(function()
+			local cj = av.Cat
+			local ck = K.Services
+			local cl = ck.Players.LocalPlayer
+			local cm
+			local cn, co, cp, cq, cr, cs
+			local cu, cv, cw, cx, cy, cz, cA, cB, cC, cD
+			local cE, cF, cG, cH, cI, cJ, cK
+			local cL = {}
+			local cM = {}
+			local cN = s.new()
+			cN.FilterType = q.RaycastFilterType.Exclude
+			local cO = s.new()
+			cO.FilterType = q.RaycastFilterType.Include
+			local cP
+			local cQ
+			local cR
+			local cS
+			local cT = 0
+			local cW = 0
+			local cX = 0
+			local cY = 0
+			local cZ = 0
+			local c_
+			local c0
+			local c1, c2 = k.zero, k.zero
+			local c3 = 0
+			local c4 = false
+			local c5 = { Expires = 0 }
+			local function CustomHealthbar(c6, c7, c8, c9, da, db)
+				if not cm.Enabled or c9 <= 0 or db:GetAttribute("NoHealthbar") then
+					return
+				end
+				if c5.Position ~= c7.blockPosition or not c5.Part then
+					if c5.Part then
+						c5.Part:Destroy()
+					end
+					c5.Part, c5.Bar, c5.Position = nil, nil, nil
+					local dc = a.clamp(c8 / c9, 0, 1)
+					local dd = p.new("Part")
+					dd.Size = k.one
+					dd.CFrame = l.new(c7.blockPosition * 3)
+					dd.Transparency = 1
+					dd.Anchored = true
+					dd.CanCollide = false
+					dd.Parent = w
+					bX.Controllers.GameQueryUtil:setQueryIgnored(dd, true)
+					local de = p.new("BillboardGui")
+					de.Size = o.fromOffset(249, 102)
+					de.StudsOffset = k.new(0, 2.5, 0)
+					de.MaxDistance = 40
+					de.AlwaysOnTop = true
+					de.Adornee = dd
+					de.Parent = dd
+					local df = p.new("Frame")
+					df.Size = o.fromOffset(160, 50)
+					df.Position = o.fromOffset(44, 32)
+					df.BackgroundColor3 = m.new()
+					df.BackgroundTransparency = 0.5
+					df.Parent = de
+					local dg = p.new("ImageLabel")
+					dg.Size = o.new(1, 89, 1, 52)
+					dg.Position = o.fromOffset(-48, -31)
+					dg.BackgroundTransparency = 1
+					dg.Image = getcustomasset("NYX/assets/new/blur.png")
+					dg.ScaleType = q.ScaleType.Slice
+					dg.SliceCenter = Rect.new(52, 31, 261, 502)
+					dg.Parent = df
+					local dh = p.new("TextLabel")
+					dh.Size = o.fromOffset(145, 14)
+					dh.Position = o.fromOffset(12, 11)
+					dh.BackgroundTransparency = 1
+					dh.Text = bX.Instances.Items[db.Name] and bX.Instances.Items[db.Name].displayName or db.Name
+					dh.TextXAlignment = q.TextXAlignment.Left
+					dh.TextYAlignment = q.TextYAlignment.Top
+					dh.TextColor3 = m.new(1, 1, 1)
+					dh.TextScaled = true
+					dh.Font = q.Font.Arial
+					dh.Parent = df
+					local di = p.new("Frame")
+					di.Size = o.fromOffset(138, 4)
+					di.Position = o.fromOffset(12, 32)
+					di.BackgroundColor3 = m.fromRGB(26, 25, 26)
+					di.Parent = df
+					local dj = p.new("Frame")
+					dj.Size = o.fromScale(dc, 1)
+					dj.BackgroundColor3 = m.fromHSV(a.clamp(dc / 2.5, 0, 1), 0.89, 0.75)
+					dj.Parent = di
+					for dk, dl in { df, di, dj } do
+						local dm = p.new("UICorner")
+						dm.CornerRadius = dl == df and n.new(0, 5) or n.new(1, 0)
+						dm.Parent = dl
+					end
+					c5.Part, c5.Bar, c5.Position = dd, dj, c7.blockPosition
+				end
+				c5.Expires = F() + 5
+				d.delay(5, function()
+					if F() >= c5.Expires then
+						if c5.Part then
+							c5.Part:Destroy()
+						end
+						c5.Part, c5.Bar, c5.Position = nil, nil, nil
+					end
+				end)
+				local dc = a.clamp((c8 - da) / c9, 0, 1)
+				ck.TweenService
+					:Create(
+						c5.Bar,
+						t.new(0.3),
+						{
+							Size = o.fromScale(dc, 1),
+							BackgroundColor3 = m.fromHSV(a.clamp(dc / 2.5, 0, 1), 0.89, 0.75),
+						}
+					)
+					:Play()
+			end
+			local function ShowPath(c6, c7, c8)
+				cR = c6
+				if not c6 and not c4 then
+					return
+				end
+				local c9 = c6
+				c4 = c9 ~= nil
+				for da, db in cL do
+					db.Position = c9 or k.zero
+					if c9 then
+						local dc = db:FindFirstChildOfClass("BoxHandleAdornment")
+						if dc then
+							dc.Color3 = c9 == c8 and m.new(1, 0.2, 0.2)
+								or c9 == c6 and m.new(0.2, 0.2, 1)
+								or m.new(0.2, 1, 0.2)
+						end
+					end
+					c9 = c7 and c9 and c7[c9]
+				end
+			end
+			local function Attempt(c6, c7, c8, c9)
+				if c6 and #c6 > 0 then
+					if
+						cJ.Enabled
+						and not (
+							bX.Storage.Hand.Tool
+							and bX.Instances.Items[bX.Storage.Hand.Tool.Name]
+							and bX.Instances.Items[bX.Storage.Hand.Tool.Name].breakBlock
+						)
+					then
+						return false
+					end
+					local da = ck.Workspace.CurrentCamera
+					if not da then
+						return false
+					end
+					local db = aR.Character and (aR.Character:FindFirstChild("Head"))
+					local dc = db and db.Position or c7
+					local dd = da.CFrame.LookVector
+					local de = cl:GetAttribute("Team")
+					local df = `Team{de or -1}NoBreak`
+					local dg = ck.Workspace:GetServerTimeNow()
+					local dh = cp.Value + 6
+					local di = cF.Enabled and not co.Enabled and cG.Value < 180
+					local dj = di and a.cos(a.rad(cG.Value)) or -1
+					local dk = cK.Enabled and db or nil
+					local dl = bX.Controllers.BlockController:getHandlerRegistry()
+					local dm, dn = a.huge
+					for dp, dq in c6 do
+						if not dq:IsA("BasePart") then
+							continue
+						end
+						local dr = dq
+						if (dr.Position - c7).Magnitude > dh then
+							continue
+						end
+						-- Never break your own team's bed, even when the NoBreak tag sits on its model or the team is unknown.
+						if dr:GetAttribute(df) or (dr.Parent and dr.Parent:GetAttribute(df)) or (dr.Name == "bed" and (de == nil or dr:GetAttribute("Team") == de)) then
+							continue
+						end
+						if not cE.Enabled and dr:GetAttribute("PlacedByUserId") == cl.UserId then
+							continue
+						end
+						if c9 then
+							local ds = ck.Players:GetPlayerByUserId(dr:GetAttribute("PlacedByUserId") or 0)
+							if ds and ds:GetAttribute("Team") == de then
+								continue
+							end
+						end
+						if (dr:GetAttribute("BedShieldEndTime") or 0) > dg then
+							continue
+						end
+						local ds = dl:getHandler(dr.Name)
+						local dt = a.huge
+						local du = dr == cQ or not di
+						for dv, dw in
+							(ds and ds:getContainedPositions(dr) or {
+								bX.Controllers.BlockController:getBlockPosition(dr.Position),
+							})
+						do
+							if bX.Controllers.BlockController:isBlockBreakable({ blockPosition = dw }, cl) then
+								local dx = dw * 3
+								dt = a.min(dt, (dx - c7).Magnitude)
+								if not du then
+									local dy = dx - c7
+									local dz = dx - dc
+									if
+										dy.Magnitude <= 0
+										or dy.Unit:Dot(dd) >= dj
+										or dz.Magnitude <= 0
+										or dz.Unit:Dot(dd) >= dj
+									then
+										du = true
+									end
+								end
+							end
+						end
+						if not du then
+							continue
+						end
+						if
+							dt < cp.Value
+							and not (dk and ck.Workspace:Raycast(dk.Position, dr.Position - dk.Position, cO))
+						then
+							if dr == cQ then
+								dn = dr
+								break
+							end
+							if co.Enabled then
+								local dv = 0
+								if dr ~= c0 then
+									local dw = dr.Position - c1
+									local dx = dw:Dot(c2)
+									dv = dx > 0 and (dw - c2 * dx).Magnitude or dw.Magnitude
+								end
+								if dv < dm then
+									dn, dm = dr, dv
+								end
+							else
+								if dt < dm then
+									dn, dm = dr, dt
+								end
+							end
+						end
+					end
+					if dn then
+						cQ = dn
+						if F() >= c3 then
+							local dp = co.Enabled and ci.Methods.Distance or ci.Methods[cn.Value]
+							local dq, dr, ds, dt = ci.Block(
+								dn,
+								cz.Enabled,
+								cC.Value ~= "No Animation" and cC.Value or nil,
+								cA.Enabled and CustomHealthbar or nil,
+								cH.Enabled,
+								cF.Enabled,
+								dp,
+								not c8,
+								true,
+								cP,
+								cI:GetRandomValue(),
+								ShowPath
+							)
+							if dt then
+								c3 = F() + cq.Value
+								cZ, c_ = F(), dq
+							end
+							if cm.Enabled then
+								ShowPath(dq, dr, ds)
+							end
+							return dq ~= nil
+						else
+							return true
+						end
+					end
+				end
+				return false
+			end
+			cm = cj.Categories.World:CreateModule({
+				Name = "Nuker",
+				Function = function(c6)
+					if c6 then
+						local c7 = {}
+						cP, cQ, cR, cS, cT, cW, cX, cY, cZ, c_, c3 = c7, nil, nil, nil, 0, 0, 0, 0, 0, nil, 0
+						local c8
+						local c9
+						local da = 0
+						local db = -1
+						cm:Clean(ck.RunService.Heartbeat:Connect(function()
+							if not cB.Enabled or not aR.Alive or not cR then
+								return
+							end
+							local dc = bX.Controllers.BlockController:getBlockPosition(cR)
+							local dd = bX.Controllers.BlockController:getStore():getBlockAt(dc)
+							local de = (cl.Character and cl.Character.PrimaryPart) or aR.RootPart
+							if not dd or (cR - de.Position).Magnitude > 30 then
+								return
+							end
+							local df, dg = ci.Health(dd, dc)
+							if dg <= 0 then
+								return
+							end
+							local dh = dd == cS
+							local di = dh and a.max(cW, dg) or dg
+							local dj = a.clamp(1 - df / di, 0, 1)
+							local dk = bX.Storage.Hand.Tool
+							if dd ~= c8 or dk ~= c9 then
+								c8, c9 = dd, dk
+								da = ci.Hits(dd, cR)
+							end
+							local dl = da
+							local dm = dl > 0 and a.min((df / dl) / di, 1 - dj) or 0
+							local dn = a.max(cq.Value, 0.05)
+							if not dh then
+								local dp = c_ == cR and cZ > 0
+								cS, cT, cW, cX, cY = dd, dj, di, dj, dp and cZ or 0
+							else
+								cW = di
+								if c_ == cR and cZ ~= cY then
+									cY, cX = cZ, dj
+								end
+								local dp = cY > 0 and a.clamp((F() - cY) / dn, 0, 1) or 0
+								local dq = a.clamp(a.max(dj, cX + dm * dp), 0, 0.99)
+								cT = a.max(cT, dq)
+							end
+							if not dh or a.abs(cT - db) >= 0.005 or cT >= 0.99 then
+								db = cT
+								if cj.UpdateBar then
+							cj:UpdateBar("Nuker", "Breaker", cT, "%")
+						end
+							end
+						end))
+						for dc = 1, 30 do
+							local dd = p.new("Part")
+							dd.Anchored = true
+							dd.CanQuery = false
+							dd.CanCollide = false
+							dd.Transparency = 1
+							local de = p.new("BoxHandleAdornment")
+							de.Size = k.one
+							de.AlwaysOnTop = true
+							de.ZIndex = 1
+							de.Transparency = 0.5
+							de.Visible = cD.Enabled
+							de.Adornee = dd
+							de.Parent = dd
+							dd.Parent = w.CurrentCamera
+							b.insert(cL, dd)
+						end
+						b.clear(cM)
+						for dc, dd in ck.CollectionService:GetTagged("block") do
+							if b.find(cs.ListEnabled, dd.Name) then
+								b.insert(cM, dd)
+							end
+						end
+						local function Invalidate(dc)
+							local dd
+							if dc:IsA("BasePart") then
+								dd = dc.Position
+							elseif dc:IsA("Model") then
+								dd = dc:GetPivot().Position
+							end
+							local de = cR or (ci.Focus and ci.Focus.Position) or ci.Target
+							if dd and de and (dd - de).Magnitude <= 18 then
+								b.clear(ci.PathCache)
+								if ci.Focus and ci.Focus.Session == cP then
+									ci.Focus = nil
+								end
+								for df = #ci.Requests, 1, -1 do
+									local dg = ci.Requests[df]
+									if dg.Hit and dg.Hit.Name == "bed" then
+										b.remove(ci.Requests, df)
+									end
+								end
+								ci.Latest = ci.Requests[#ci.Requests]
+							end
+						end
+						cm:Clean(ck.CollectionService:GetInstanceAddedSignal("block"):Connect(function(dc)
+							if b.find(cs.ListEnabled, dc.Name) then
+								b.insert(cM, dc)
+							end
+							Invalidate(dc)
+						end))
+						local dc
+						local function WatchBlocks()
+							local dd = bX.Storage.Map and bX.Storage.Map:FindFirstChild("Blocks")
+							if dd and dd ~= dc then
+								dc = dd
+								cm:Clean(dd.ChildAdded:Connect(Invalidate))
+								cm:Clean(dd.ChildRemoved:Connect(Invalidate))
+							end
+						end
+						WatchBlocks()
+						cm:Clean(ck.CollectionService:GetInstanceRemovedSignal("block"):Connect(function(dd)
+							local de = b.find(cM, dd)
+							if de then
+								b.remove(cM, de)
+							end
+							Invalidate(dd)
+						end))
+						local dd, de, df, dg, dh =
+							aS("bed", cm),
+							aS("beehive", cm),
+							aS("tesla-trap", cm),
+							aS("iron_ore_mesh_block", cm),
+							aS("LuckyBlock", cm)
+						local di = cl:GetMouse()
+						local dj = {}
+						local dk = {}
+						repeat
+							d.wait(1 / cr.Value)
+							if not cm.Enabled or cP ~= c7 then
+								break
+							end
+							if not dc or not dc.Parent then
+								WatchBlocks()
+							end
+							if aR.Alive then
+								local dl = ((cl.Character and cl.Character.PrimaryPart) or aR.RootPart).Position
+								if co.Enabled then
+									local dm = w.CurrentCamera
+									b.clear(dj)
+									b.insert(dj, aR.Character)
+									if dm then
+										b.insert(dj, dm)
+									end
+									for dn, dp in aR.Entities do
+										if dp.Character then
+											b.insert(dj, dp.Character)
+										end
+									end
+									cN.FilterDescendantsInstances = dj
+									local dn = if ck.UserInputService.MouseEnabled or not dm
+										then di.UnitRay
+										else dm:ViewportPointToRay(
+											dm.ViewportSize.X / 2,
+											dm.ViewportSize.Y / 2
+										)
+									c1, c2 = dn.Origin, dn.Direction
+									local dp = w:Raycast(c1, c2 * 999, cN)
+									c0 = dp and dp.Instance or nil
+								end
+								if cK.Enabled then
+									b.clear(dk)
+									for dm, dn in aR.Entities do
+										if dn.Player and dn.Character and not dn.Self then
+											b.insert(dk, dn.Character)
+										end
+									end
+									cO.FilterDescendantsInstances = dk
+								end
+								local dm = Attempt(cu.Enabled and dd or nil, dl, true)
+									or Attempt(cw.Enabled and de or nil, dl, nil, true)
+									or Attempt(cv.Enabled and df or nil, dl, nil, true)
+									or Attempt(cy.Enabled and dg or nil, dl)
+									or Attempt(cx.Enabled and dh or nil, dl)
+									or Attempt(cM, dl)
+								if not dm then
+									cQ, cR, cS, cT, cW, cX, cY, cZ, c_ = nil, nil, nil, 0, 0, 0, 0, 0, nil
+									if c4 then
+										c4 = false
+										for dn, dp in cL do
+											dp.Position = k.zero
+										end
+									end
+								end
+							end
+						until not cm.Enabled or cP ~= c7
+					else
+						if cP then
+							cP.Cancelled = true
+						end
+						if ci.Tool and ci.Tool.Session == cP then
+							ci.Tool = nil
+						end
+						cQ, cR, cS, cT, cW, cX, cY, cZ, c_, c4 = nil, nil, nil, 0, 0, 0, 0, 0, nil, false
+						if c5.Part then
+							c5.Part:Destroy()
+						end
+						c5.Part, c5.Bar, c5.Position = nil, nil, nil
+						for c7, c8 in cL do
+							c8:Destroy()
+						end
+						b.clear(cL)
+						b.clear(cM)
+					end
+				end,
+				Tooltip = "Break blocks around you automatically",
+			})
+			cu = cm:CreateToggle({ Name = "Beds", Default = true })
+			cv = cm:CreateToggle({ Name = "Tesla traps", Default = true })
+			cw = cm:CreateToggle({ Name = "Beehives", Default = true })
+			cx = cm:CreateToggle({ Name = "Lucky blocks", Default = true })
+			cy = cm:CreateToggle({ Name = "Iron ore", Default = true })
+			cs = cm:CreateTextList({
+				Name = "Custom blocks",
+				Placeholder = "Block name...",
+				Function = function()
+					if not cm.Enabled then
+						return
+					end
+					b.clear(cM)
+					for c6, c7 in ck.CollectionService:GetTagged("block") do
+						if b.find(cs.ListEnabled, c7.Name) then
+							b.insert(cM, c7)
+						end
+					end
+				end,
+				Tooltip = "Extra blocks to break by name, like wool_white",
+			})
+			cp = cm:CreateSlider({
+				Name = "Range",
+				Min = 1,
+				Max = 30,
+				Default = 30,
+				Suffix = function(c6)
+					return c6 == 1 and "stud" or "studs"
+				end,
+			})
+			cq = cm:CreateSlider({
+				Name = "Break delay",
+				Min = 0,
+				Max = 0.3,
+				Default = 0.25,
+				Decimal = 100,
+				Suffix = "seconds",
+				Tooltip = "Wait after each hit before the next one",
+			})
+			cr = cm:CreateSlider({
+				Name = "Update rate",
+				Min = 1,
+				Max = 120,
+				Default = 60,
+				Suffix = "hz",
+				Tooltip = "How many times a second Nuker looks for blocks",
+			})
+			co = cm:CreateToggle({
+				Name = "Closest to crosshair",
+				Function = function(c6)
+					if cn and cn.Object then
+						cn.Object.Visible = not c6
+					end
+				end,
+				Tooltip = [[Ignores the sort and always takes the block nearest your crosshair, seeing straight through players]],
+			})
+			cn = cm:CreateDropdown({
+				Name = "Sort by",
+				List = { "Health", "Distance" },
+				Default = "Health",
+				Darker = true,
+				Visible = not co.Enabled,
+			})
+			cE = cm:CreateToggle({ Name = "Own blocks", Tooltip = "Also breaks blocks you placed yourself" })
+			cK = cm:CreateToggle({
+				Name = "Player check",
+				Tooltip = [[Skips a block while a player stands between you and it, so you dont mine through them]],
+			})
+			cF = cm:CreateToggle({
+				Name = "Legit mode",
+				Default = true,
+				Function = function(c6)
+					if cG and cG.Object then
+						cG.Object.Visible = c6
+					end
+				end,
+				Tooltip = [[Breaks the blocks covering a bed instead of the bed itself,
+	and only breaks what you are actually looking at]],
+			})
+			cG = cm:CreateSlider({
+				Name = "View angle",
+				Min = 5,
+				Max = 180,
+				Default = 60,
+				Suffix = "degrees",
+				Darker = true,
+				Visible = cF.Enabled,
+				Tooltip = [[How far off your crosshair a block can sit in legit mode, 180 breaks anything in range]],
+			})
+			cJ = cm:CreateToggle({ Name = "Limit to tools", Tooltip = "Only breaks while you're holding a tool" })
+			cH = cm:CreateToggle({
+				Name = "Legit switch",
+				Tooltip = "Shows the switch to the right tool on your own screen too",
+			})
+			cI = cm:CreateTwoSlider({
+				Name = "Switch delay",
+				Min = 0,
+				Max = 1,
+				DefaultMin = 0.15,
+				DefaultMax = 0.3,
+				Decimal = 100,
+				Tooltip = [[Random wait in seconds between both ends before swapping to the tool a block needs
+	Only applies when your hand has to change, 0 on both ends swaps instantly]],
+			})
+			cz = cm:CreateToggle({
+				Name = "Healthbar & effects",
+				Default = true,
+				Function = function(c6)
+					if cA and cA.Object then
+						cA.Object.Visible = c6
+					end
+				end,
+			})
+			cA = cm:CreateToggle({ Name = "Custom healthbar", Default = true, Darker = true, Visible = cz.Enabled })
+			cB = cm:CreateToggle({ Name = "Show block breaking" })
+			cD = cm:CreateToggle({
+				Name = "Target box",
+				Default = true,
+				Function = function(c6)
+					for c7, c8 in cL do
+						local c9 = c8:FindFirstChildOfClass("BoxHandleAdornment")
+						if c9 then
+							c9.Visible = c6
+						end
+					end
+				end,
+				Tooltip = [[Draws the red, blue and green boxes on the block being broken and the blocks in the way
+	Turn off to keep them out of recordings]],
+			})
+			cC = cm:CreateDropdown({
+				Name = "Animation",
+				List = { "No Animation", "Minimal", "Full" },
+				Tooltip = [[Minimal plays the tiny stub you get while macroing, Full plays the whole swing]],
+			})
+		end)
+		if cj then
+			K.Nuker = ck
+		else
+			G([[[enhancement] games/bedwars/main/options/World/Nuker failed to load: ]] .. z(ck))
+		end
+	end
 end)
 
 --[[

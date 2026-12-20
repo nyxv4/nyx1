@@ -460,7 +460,8 @@ local function apply_era()
 	if rate >= 0.95 then
 		return
 	end
-	lag_bias = math.clamp(lag_bias + step_dir * step_size, -0.12, 0.12)
+	local cap = math.clamp(get_base_lag(), 0.12, 0.3)
+	lag_bias = math.clamp(lag_bias + step_dir * step_size, -cap, cap)
 end
 
 local function measure_scatter(round)
