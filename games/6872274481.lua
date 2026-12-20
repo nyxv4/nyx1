@@ -8554,11 +8554,14 @@ run(function()
 	                            local Quantized: boolean = false -- frame quantize was stretching 0.285 -> 0.3 at 60fps (33 hits)
 	                            local Variation: number = 0
 	                            local Margin: number = 0
-	                            -- HARD 36: interval must stay at/under 10/35; never let ghost/margin inflate it
+	                            -- HARD 36: interval must stay at/under the rate cap; never let ghost/margin inflate it.
+	                            -- under ~150ms ping chase the real 36 window (10/36 = 0.2778); above that keep
+	                            -- the 35 floor so confirm/retry pacing doesnt feel jittery on high ping
+	                            local Target36: number = LocalPlayer:GetNetworkPing() < 0.15 and 10 / 36 or 10 / 35
 	                            if Stock and HighHitreg.Enabled and Hitreg.Value ~= "Burst" then
-	                                local Target36: number = 10 / 35
 	                                Spacing = math.min(Spacing, Target36)
 	                                GapMin = math.min(math.max(GapMin, AttackSpeed.Value), Target36)
+	                                AttackCooldown = math.min(AttackCooldown, Target36)
 	                                GhostDelay = math.min(GhostDelay, 0.002)
 	                                Margin = 0
 	                            elseif Stock and HighHitreg.Enabled then
@@ -8658,7 +8661,7 @@ run(function()
 	                                end
 	
 	                                local GameCooldown: number = math.max((bedwars.SwordController.lastAttack + AttackCooldown) - workspace:GetServerTimeNow(), 0)
-	                                local HitDelay: number = Hitreg.Value == "Burst" and math.max(GhostDelay, AttackSpeed.Value, BurstWait) or (HighHitreg.Enabled and math.max(math.min(Spacing, 10/35), AttackSpeed.Value, GameCooldown) or math.max(HitBudget, Spacing + GhostDelay + Margin, AttackSpeed.Value, GameCooldown))
+	                                local HitDelay: number = Hitreg.Value == "Burst" and math.max(GhostDelay, AttackSpeed.Value, BurstWait) or (HighHitreg.Enabled and math.max(math.min(Spacing, Target36), AttackSpeed.Value, GameCooldown) or math.max(HitBudget, Spacing + GhostDelay + Margin, AttackSpeed.Value, GameCooldown))
 	                                local Deadline: number = math.max(SwingCooldown + HitDelay, LastHit + GapMin, tick() + GameCooldown)
 	                                local Tracked: boolean = Hitreg.Value ~= "Burst" and type(v.Character:GetAttribute("LastDamageTakenTime")) == "number"
 	                                local PingNow: number = LocalPlayer:GetNetworkPing()
@@ -8740,7 +8743,7 @@ run(function()
 	                                    LastAttack = tick()
 	                                    store.attackReach = (Delta.Magnitude * 100) // 1 / 100
 	                                    store.attackReachUpdate = tick() + 1
-	                                    SwingCooldown = Retry and SwingCooldown or math.max(SwingCooldown + HitDelay, tick() - (Stock and HighHitreg.Enabled and Hitreg.Value ~= "Burst" and math.min(FrameTime, HitDelay - HitFloor * SpeedScale) or 0))
+	                                    SwingCooldown = Retry and SwingCooldown or math.max(SwingCooldown + HitDelay, tick() - (Stock and HighHitreg.Enabled and Hitreg.Value ~= "Burst" and math.min(FrameTime, HitDelay - math.min(HitFloor, Target36) * SpeedScale) or 0))
 	                                    LastHit = tick()
 	                                    if Hitreg.Value == "Burst" then
 	                                        BurstShots += 1
@@ -8905,7 +8908,7 @@ run(function()
 	                            if GhostCount > (Recovery and 0 or 1) and tick() > GhostStep then
 	                                GhostStep = tick() + 1
 	                                GhostHold = tick() + (Recovery and HitregTiming.MarginHold or HighHitreg.Enabled and 2 or 10)
-	                                GhostDelay = math.min(GhostDelay + (Recovery and HitregTiming.RecoveryStep or HighHitreg.Enabled and 0.001 or 0.003), Recovery and HitregTiming.RecoveryCap or HighHitreg.Enabled and (10 / 35 - CleanFloor) or 0.1)
+	                                GhostDelay = math.min(GhostDelay + (Recovery and HitregTiming.RecoveryStep or HighHitreg.Enabled and 0.001 or 0.003), Recovery and HitregTiming.RecoveryCap or HighHitreg.Enabled and (10 / 36 - CleanFloor) or 0.1)
 	                            end
 	                        elseif GhostDelay > 0 and tick() > GhostHold then
 	                            GhostHold = tick() + (Recovery and HitregTiming.MarginHold or HighHitreg.Enabled and 2 or 10)
@@ -23296,6 +23299,15 @@ run(function()
 	local BreakerHighlightColor
 	local BreakerAngle
 	local SmartNuke
+	local BreakRange
+	local BreakDelay
+	local ClosestBreak
+	local ClosestCrosshair
+	local PlayerCheck
+	local OwnBlocks
+	local LimitTool
+	local CustomBlocks
+	local SwitchDelay
 	local smartLock
 	local smartSkip = {}
 	local smartSearchAt = 0
@@ -23304,6 +23316,8 @@ run(function()
 	local highlightBox
 	local plan
 	local lastHit = 0
+	local lastDestroy = 0
+	local switchWait = 0
 	local nukerFailUntil = 0
 	local lastYetiUse = 0
 	local breakableCache = setmetatable({}, {__mode = 'k'})
@@ -23477,7 +23491,13 @@ run(function()
 		if mine and v:GetAttribute('Team'..tostring(mine)..'NoBreak') then
 			return false
 		end
-		return SelfBreak.Enabled or not isOwnTeamBlock(v)
+		if isOwnTeamBlock(v) then
+			if v.Name == 'bed' then
+				return SelfBreak.Enabled
+			end
+			return SelfBreak.Enabled or OwnBlocks.Enabled
+		end
+		return true
 	end
 
 	local function isBreakable(v)
@@ -23496,6 +23516,21 @@ run(function()
 		local hand = store.hand and store.hand.tool
 		local meta = hand and bedwars.ItemMeta[hand.Name]
 		return meta ~= nil and meta.breakBlock ~= nil
+	end
+
+	local function enemyNear(origin)
+		if not PlayerCheck.Enabled then return false end
+		local myTeam = lplr:GetAttribute('Team')
+		for _, ent in entitylib.List do
+			local plr = ent.Player
+			if plr and plr ~= lplr and ent.RootPart and entitylib.isVulnerable(ent)
+				and (not myTeam or plr:GetAttribute('Team') ~= myTeam)
+				and (ent.RootPart.Position - origin).Magnitude <= Range.Value
+			then
+				return true
+			end
+		end
+		return false
 	end
 
 	local function getBreakType(block)
@@ -23687,7 +23722,7 @@ run(function()
 	end
 
 	local function holdingCorrectTool(block)
-		if AutoTool.Enabled then return true end
+		if AutoTool.Enabled and not LimitTool.Enabled then return true end
 		local breakType = getBreakType(block)
 		local correct = breakType and store.tools[breakType]
 		if not correct then return true end
@@ -23707,6 +23742,7 @@ run(function()
 	end
 
 	local function hitCell(cell, block, origin)
+		if tick() < switchWait then return end
 		local blockPos = bedwars.BlockController:getBlockPosition(cell)
 		local breakType = getBreakType(block)
 		local hand = store.hand and store.hand.tool
@@ -23718,6 +23754,7 @@ run(function()
 					if v.item and v.item.itemType == tool.itemType then
 						hotbarSwitch(i - 1)
 						hitType = tool.itemType
+						switchWait = tick() + (SwitchDelay and SwitchDelay:GetRandomValue() or 0)
 						break
 					end
 				end
@@ -23765,6 +23802,9 @@ run(function()
 			end
 			if smartLock and smartLock.block == block then
 				smartLock.cancels = 0
+			end
+			if result == 'destroyed' then
+				lastDestroy = tick()
 			end
 			if not Effect.Enabled then return end
 			local predicted = math.max(before - dmg, 0)
@@ -23935,7 +23975,7 @@ run(function()
 		if BedCheck.Enabled and smartLock.block == smartLock.bed then
 			gap = math.max(gap, 0.3)
 		end
-		if tick() - lastHit >= gap and tick() >= nukerFailUntil and not smartLock.outAt and holdingCorrectTool(smartLock.block) then
+		if (smartLock.cell - origin).Magnitude <= BreakRange.Value and tick() - lastHit >= gap and tick() - lastDestroy >= BreakDelay.Value and tick() >= nukerFailUntil and not smartLock.outAt and holdingCorrectTool(smartLock.block) then
 			lastHit = tick()
 			useKitAbilities()
 			hitCell(smartLock.cell, smartLock.block, origin)
@@ -24031,15 +24071,39 @@ run(function()
 					if plan and plan.blatant and valid(plan.target, origin) then
 						return plan.target
 					end
+					local customSet
+					if CustomBlocks then
+						for _, name in CustomBlocks.ListEnabled do
+							customSet = customSet or {}
+							customSet[name] = true
+						end
+					end
+					local camPos = gameCamera.CFrame.Position
+					local camLook = gameCamera.CFrame.LookVector
 					local best, bestValue
-					local byHealth = Mode.Value ~= 'Legit' and TargetMode.Value == 'Health'
+					local byHealth = Mode.Value ~= 'Legit' and TargetMode.Value == 'Health' and not ClosestBreak.Enabled
+					local function consider(v)
+						if not valid(v, origin) then return end
+						local value
+						if ClosestCrosshair.Enabled then
+							local dir = v.Position - camPos
+							value = dir.Magnitude > 0.001 and -camLook:Dot(dir.Unit) or math.huge
+						else
+							value = byHealth and (v:GetAttribute('Health') or 0) or nearestCellDistance(v, origin)
+						end
+						if not bestValue or value < bestValue then
+							best, bestValue = v, value
+						end
+					end
 					for _, list in candidateLists() do
 						for _, v in list do
-							if valid(v, origin) then
-								local value = byHealth and (v:GetAttribute('Health') or 0) or nearestCellDistance(v, origin)
-								if not bestValue or value < bestValue then
-									best, bestValue = v, value
-								end
+							consider(v)
+						end
+					end
+					if customSet then
+						for _, v in store.blocks or {} do
+							if customSet[v.Name] then
+								consider(v)
 							end
 						end
 					end
@@ -24054,6 +24118,7 @@ run(function()
 					local blocked = not root
 						or (MouseDown.Enabled and not inputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton1))
 						or (LimitItem.Enabled and not holdingBreakTool())
+						or enemyNear(root.Position)
 						or lplr:GetAttribute('DenyBlockBreak')
 					if blocked then
 						clearVisuals()
@@ -24098,11 +24163,6 @@ run(function()
 								return
 							end
 						end
-						if (front - origin).Magnitude > 30 then
-							plan = nil
-							clearVisuals()
-							return
-						end
 						drawRoute(plan.route, front)
 						if cursorMode then
 							local raw, hitPos = cursorBlock()
@@ -24117,7 +24177,7 @@ run(function()
 						if BedCheck.Enabled and frontBlock == target and target.Name == 'bed' then
 							gap = math.max(gap, 0.3)
 						end
-						if tick() - lastHit >= gap and tick() >= nukerFailUntil and holdingCorrectTool(frontBlock) then
+						if (front - origin).Magnitude <= BreakRange.Value and tick() - lastHit >= gap and tick() - lastDestroy >= BreakDelay.Value and tick() >= nukerFailUntil and holdingCorrectTool(frontBlock) then
 							lastHit = tick()
 							useKitAbilities()
 							hitCell(front, frontBlock, origin)
@@ -24152,9 +24212,9 @@ run(function()
 		end
 	})
 	TargetMode = Nuker:CreateDropdown({
-		Name = 'Target Mode',
+		Name = 'Sort by',
 		List = {'Distance', 'Health'},
-		Default = 'Distance',
+		Default = 'Health',
 		Tooltip = 'distance digs in from the side closest to u, health digs thru the weakest blocks',
 		Function = function(val)
 			if BreakType and BreakType.Object then
@@ -24174,17 +24234,24 @@ run(function()
 		end
 	})
 	Range = Nuker:CreateSlider({
-		Name = 'Break range',
+		Name = 'Range',
 		Min = 1,
 		Max = 30,
 		Default = 30,
-		Tooltip = 'how far away a block can be for u to hit it'
+		Tooltip = 'how far away it looks for blocks'
+	})
+	BreakRange = Nuker:CreateSlider({
+		Name = 'Break range',
+		Min = 1,
+		Max = 30,
+		Default = 9,
+		Tooltip = 'how far away u can actually swing at a block'
 	})
 	BreakerAngle = Nuker:CreateSlider({
-		Name = 'Break Angle',
+		Name = 'View angle',
 		Min = 0,
 		Max = 360,
-		Default = 360,
+		Default = 60,
 		Tooltip = 'only digs thru blocks inside this cone in front of ur cam'
 	})
 	BreakSpeed = Nuker:CreateSlider({
@@ -24195,15 +24262,23 @@ run(function()
 		Decimal = 100,
 		Tooltip = 'wait between each hit, lower is faster'
 	})
+	BreakDelay = Nuker:CreateSlider({
+		Name = 'Break delay',
+		Min = 0,
+		Max = 1,
+		Default = 0.27,
+		Decimal = 100,
+		Tooltip = 'wait after a block breaks before hittin the next one'
+	})
 	UpdateRate = Nuker:CreateSlider({
 		Name = 'Update rate',
 		Min = 1,
 		Max = 120,
-		Default = 60,
+		Default = 120,
 		Tooltip = 'how often it checks for blocks'
 	})
 	Bed = Nuker:CreateToggle({
-		Name = 'Break Bed',
+		Name = 'Beds',
 		Default = true,
 		Function = function(callback)
 			if BedCheck and BedCheck.Object then
@@ -24226,22 +24301,22 @@ run(function()
 		end
 	})
 	LuckyBlock = Nuker:CreateToggle({
-		Name = 'Break Lucky Block',
+		Name = 'Lucky blocks',
 		Default = true
 	})
 	IronOre = Nuker:CreateToggle({
-		Name = 'Break Iron Ore',
+		Name = 'Iron ore',
 		Default = true
 	})
 	Snow = Nuker:CreateToggle({
 		Name = 'Break Snow'
 	})
 	Tesla = Nuker:CreateToggle({
-		Name = 'Break Tesla',
+		Name = 'Tesla traps',
 		Default = true
 	})
 	Hive = Nuker:CreateToggle({
-		Name = 'Break Hive',
+		Name = 'Beehives',
 		Default = true
 	})
 	Pinata = Nuker:CreateToggle({
@@ -24304,7 +24379,8 @@ run(function()
 		Tooltip = 'shows u the blocks its diggin thru'
 	})
 	BlockHighlight = Nuker:CreateToggle({
-		Name = 'Block Highlight',
+		Name = 'Target box',
+		Default = true,
 		Function = function(callback)
 			if BreakerHighlightColor and BreakerHighlightColor.Object then
 				BreakerHighlightColor.Object.Visible = callback
@@ -24320,6 +24396,44 @@ run(function()
 		DefaultHue = 0.16,
 		Darker = true,
 		Visible = false
+	})
+	OwnBlocks = Nuker:CreateToggle({
+		Name = 'Own blocks',
+		Tooltip = 'lets it break blocks u or ur team placed (beds still need self break)',
+		Function = function()
+			table.clear(breakableCache)
+			plan = nil
+		end
+	})
+	PlayerCheck = Nuker:CreateToggle({
+		Name = 'Player check',
+		Tooltip = 'pauses nuking while an enemy is inside range'
+	})
+	ClosestBreak = Nuker:CreateToggle({
+		Name = 'Closest break',
+		Tooltip = 'always picks the nearest block instead of sorting by health'
+	})
+	ClosestCrosshair = Nuker:CreateToggle({
+		Name = 'Closest to crosshair',
+		Tooltip = 'picks the block nearest to where ur lookin'
+	})
+	LimitTool = Nuker:CreateToggle({
+		Name = 'Limit to tools',
+		Tooltip = 'only breaks while the correct tool type is in ur hand'
+	})
+	CustomBlocks = Nuker:CreateTextList({
+		Name = 'Custom blocks',
+		Placeholder = 'block name',
+		Tooltip = 'extra block names to break'
+	})
+	SwitchDelay = Nuker:CreateTwoSlider({
+		Name = 'Switch delay',
+		Min = 0,
+		Max = 1,
+		DefaultMin = 0,
+		DefaultMax = 0,
+		Decimal = 100,
+		Tooltip = 'wait after auto tool swaps before hittin'
 	})
 	task.defer(function()
 		CustomHealth.Object.Visible = Effect.Enabled
