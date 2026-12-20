@@ -7933,6 +7933,7 @@ run(function()
 	local HitBudget, HitFloor, GapFloor = 0.2, SwordTiming.HitFloor, SwordTiming.GapFloor
 	local CleanFloor: number = SwordTiming.HighSpacing
 	local TargetLag: number = 0.12
+	local SmoothedPing: number = 0
 	local SelfLag: number = 0.09
 	local SelfLagLow: number = 0.07
 	local SelfLagHigh: number = 0.11
@@ -8515,12 +8516,14 @@ run(function()
 	                    if Sword and RemotesReady then
 	                        local Root: BasePart = LocalPlayer.Character and LocalPlayer.Character.PrimaryPart or Entity.character.RootPart
 	                        TrackTrail((store.rootpart or Root).Position, os.clock())
-	                        local PingEstimate: number = LocalPlayer:GetNetworkPing()
-	                        TargetLag = math.clamp(0.06 + PingEstimate * 0.5, 0.12, 0.4)
-	                        SelfLag = math.clamp(0.05 + PingEstimate * 0.4, 0.09, 0.3)
+	                        local RawPing: number = LocalPlayer:GetNetworkPing()
+	                        SmoothedPing = SmoothedPing > 0 and SmoothedPing + (RawPing - SmoothedPing) * 0.2 or RawPing
+	                        local PingEstimate: number = SmoothedPing
+	                        TargetLag = math.clamp(0.06 + PingEstimate * 0.6, 0.12, 0.5)
+	                        SelfLag = math.clamp(0.05 + PingEstimate * 0.5, 0.09, 0.35)
 	                        SelfLagLow = math.clamp(SelfLag - 0.02, 0.05, SelfLag)
-	                        SelfLagHigh = math.clamp(SelfLag + 0.02, SelfLag, 0.35)
-	                        ClaimLag = math.clamp(0.03 + PingEstimate * 0.3, 0.05, 0.25)
+	                        SelfLagHigh = math.clamp(SelfLag + 0.02, SelfLag, 0.4)
+	                        ClaimLag = math.clamp(0.03 + PingEstimate * 0.35, 0.05, 0.3)
 	                        if not Entity.isAlive or (os.clock() - ScanClock) >= ScanInterval then
 	                            Entities = Entity.AllPosition({
 	                                Origin = Root.Position,
@@ -8555,9 +8558,9 @@ run(function()
 	                            local Variation: number = 0
 	                            local Margin: number = 0
 	                            -- HARD 36: interval must stay at/under the rate cap; never let ghost/margin inflate it.
-	                            -- under ~150ms ping chase the real 36 window (10/36 = 0.2778); above that keep
-	                            -- the 35 floor so confirm/retry pacing doesnt feel jittery on high ping
-	                            local Target36: number = LocalPlayer:GetNetworkPing() < 0.15 and 10 / 36 or 10 / 35
+	                            -- the server window is ping-independent (arrivals keep send spacing), so chase
+	                            -- the real 36 (10/36 = 0.2778) at every ping; retries recover jitter ghosts
+	                            local Target36: number = 10 / 36
 	                            if Stock and HighHitreg.Enabled and Hitreg.Value ~= "Burst" then
 	                                Spacing = math.min(Spacing, Target36)
 	                                GapMin = math.min(math.max(GapMin, AttackSpeed.Value), Target36)
@@ -8664,10 +8667,13 @@ run(function()
 	                                local HitDelay: number = Hitreg.Value == "Burst" and math.max(GhostDelay, AttackSpeed.Value, BurstWait) or (HighHitreg.Enabled and math.max(math.min(Spacing, Target36), AttackSpeed.Value, GameCooldown) or math.max(HitBudget, Spacing + GhostDelay + Margin, AttackSpeed.Value, GameCooldown))
 	                                local Deadline: number = math.max(SwingCooldown + HitDelay, LastHit + GapMin, tick() + GameCooldown)
 	                                local Tracked: boolean = Hitreg.Value ~= "Burst" and type(v.Character:GetAttribute("LastDamageTakenTime")) == "number"
-	                                local PingNow: number = LocalPlayer:GetNetworkPing()
+	                                local PingNow: number = PingEstimate
 	                                local LatencyGuard, Waiting = Tracked and PingNow >= 0.12 and (PingNow >= 0.2 or (Stock and HighHitreg.Enabled)), false
 	                                if Tracked then
-	                                    Deadline = math.max(Deadline, math.min(HitDeadline, LastHit + HitDelay + HitregTiming.HoldCap))
+	                                    -- high ping: never serialize sends on confirms - transit time just
+	                                    -- delays registration, holding drops the window to ~20/10s
+	                                    local HoldCap: number = PingNow >= 0.15 and 0 or HitregTiming.HoldCap
+	                                    Deadline = math.max(Deadline, math.min(HitDeadline, LastHit + HitDelay + HoldCap))
 	                                end
 	                                local Locked: boolean = Stock and HighHitreg.Enabled and Hitreg.Value ~= "Burst" and LocalPlayer:GetNetworkPing() < HitregTiming.LockPing
 	                                if Locked then
@@ -8802,7 +8808,8 @@ run(function()
 	                                        RetryAt = 0
 	                                        if Tracked and not Retry and Stock and HighHitreg.Enabled and ConfirmMin and tick() < RetryUntil then
 	                                            local RetryWait: number = ConfirmMin + HitregTiming.Spread + HitregTiming.RetryMargin
-	                                            RetryAt = RetryWait <= HitregTiming.RetryCap and tick() + RetryWait or 0
+	                                            -- high ping: ghosts are transit misses, re-firing recovers the slot
+	                                            RetryAt = (RetryWait <= HitregTiming.RetryCap or PingNow >= 0.15) and tick() + math.min(RetryWait, 0.45) or 0
 	                                        end
 	                                        if FastHits.Enabled and not FastHitPending and tick() > LastShot then
 	                                            local Projectiles = GetShots()
