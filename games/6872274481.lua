@@ -7938,7 +7938,7 @@ run(function()
 	local SelfLagLow: number = 0.07
 	local SelfLagHigh: number = 0.11
 	local ClaimLag: number = 0.05
-	local ServerReach: number = 3.6
+	local ServerReach: number = 10
 	local RangeMargin: number = 0.4
 	local ClaimMargin: number = 1
 	local LagCap: number = 8
@@ -8519,11 +8519,9 @@ run(function()
 	                        local RawPing: number = LocalPlayer:GetNetworkPing()
 	                        SmoothedPing = SmoothedPing > 0 and SmoothedPing + (RawPing - SmoothedPing) * 0.2 or RawPing
 	                        local PingEstimate: number = SmoothedPing
-	                        TargetLag = math.clamp(0.06 + PingEstimate * 0.6, 0.12, 0.5)
-	                        SelfLag = math.clamp(0.05 + PingEstimate * 0.5, 0.09, 0.35)
-	                        SelfLagLow = math.clamp(SelfLag - 0.02, 0.05, SelfLag)
-	                        SelfLagHigh = math.clamp(SelfLag + 0.02, SelfLag, 0.4)
-	                        ClaimLag = math.clamp(0.03 + PingEstimate * 0.35, 0.05, 0.3)
+	                        -- lag values stay at the proven engine constants: ping-scaling them
+	                        -- inflated the ServerDistance envelope ~10 studs at high ping and the
+	                        -- tightened RangeLimit rejected genuinely hittable moving targets
 	                        if not Entity.isAlive or (os.clock() - ScanClock) >= ScanInterval then
 	                            Entities = Entity.AllPosition({
 	                                Origin = Root.Position,
@@ -8712,7 +8710,7 @@ run(function()
 	                                end
 	                                if LatencyGuard then
 	                                    local Pending = HitPending[#HitPending]
-	                                    if Pending and #HitPending < 3 and ConfirmMin and (ConfirmMin + FrameTime) < HitDelay and Pending.sent == LastHit then
+	                                    if Pending and #HitPending < 3 and PingNow < 0.15 and ConfirmMin and (ConfirmMin + FrameTime) < HitDelay and Pending.sent == LastHit then
 	                                        Deadline = math.max(Deadline, LastHit + HitDelay + 0.04)
 	                                        Waiting = true
 	                                    end
