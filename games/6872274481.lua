@@ -7654,12 +7654,17 @@ run(function()
 							if not remote then
 								error('remote "'..tostring(remoteName)..'" is unavailable', 0)
 							end
-							local call = method and remote[method]
-							if not method then
-								call = remote.CallServer or remote.CallServerAsync or remote.SendToServer
+							local call = (method and remote[method]) or remote.CallServer or remote.CallServerAsync or remote.SendToServer
+							if not call and remote.instance then
+								local inst = remote.instance
+								if inst:IsA('RemoteFunction') then
+									call = function(_, ...) return inst:InvokeServer(...) end
+								elseif inst:IsA('RemoteEvent') then
+									call = function(_, ...) inst:FireServer(...) end
+								end
 							end
 							if not call then
-								error('remote "'..tostring(remoteName)..'" has no '..tostring(method), 0)
+								error('remote "'..tostring(remoteName)..'" has no '..tostring(method or 'callable method'), 0)
 							end
 							if remoteName ~= 'SwordHit' then
 								return call(remote, ...)
@@ -8452,6 +8457,7 @@ run(function()
 	            local SwingCooldown, LastHit, ProjectileIndex = 0, 0, 1
 	            (function()
 	                repeat
+	                    local loopOk, loopErr = pcall(function()
 	                    if vape.ThreadFix then
 	                        setthreadidentity(8)
 	                    end
@@ -8962,7 +8968,11 @@ run(function()
 	                        local FlatPosition: Vector3 = Attacked[1].Entity.RootPart.Position * FlatScale
 	                        Facing.CFrame = CFrame.lookAt(Facing.Position, Vector3.new(FlatPosition.X, Facing.Position.Y + 0.001, FlatPosition.Z))
 	                    end
-	
+	                    end)
+	                    if not loopOk then
+	                        DebugWhy = 'loop: ' .. tostring(loopErr)
+	                    end
+
 	                    task.wait()
 	                until not Killaura.Enabled or Session ~= Current
 	            end)()
@@ -9758,12 +9768,17 @@ run(function()
 							if not remote then
 								error('remote "'..tostring(remoteName)..'" is unavailable', 0)
 							end
-							local call = method and remote[method]
-							if not method then
-								call = remote.CallServer or remote.CallServerAsync or remote.SendToServer
+							local call = (method and remote[method]) or remote.CallServer or remote.CallServerAsync or remote.SendToServer
+							if not call and remote.instance then
+								local inst = remote.instance
+								if inst:IsA('RemoteFunction') then
+									call = function(_, ...) return inst:InvokeServer(...) end
+								elseif inst:IsA('RemoteEvent') then
+									call = function(_, ...) inst:FireServer(...) end
+								end
 							end
 							if not call then
-								error('remote "'..tostring(remoteName)..'" has no '..tostring(method), 0)
+								error('remote "'..tostring(remoteName)..'" has no '..tostring(method or 'callable method'), 0)
 							end
 							if remoteName ~= 'SwordHit' then
 								return call(remote, ...)
