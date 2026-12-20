@@ -12230,6 +12230,12 @@ run(function()
 			nametag.FontFace = fontFace
 			nametag.Parent = Folder
 
+			-- register early: if a decoration below errors out mid-build the
+			-- tag still tracks + renders instead of staying invisible forever
+			Reference[ent] = nametag
+			charCache[ent] = ent.Character
+			lastUpdate[ent] = 0
+
 			if KitTracker and KitTracker.Enabled and ent.Player then
 			  pcall(function()
 				local vkRoman = {'I','II','III','IV','V'}
@@ -13257,19 +13263,9 @@ run(function()
 
 			for ent, nametag in Reference do
 				if not ent.RootPart or (ent.Health ~= nil and ent.Health <= 0) then
-					if not nametag:GetAttribute('DeadHidden') then
-						nametag:SetAttribute('DeadHidden', true)
-						for _, child in nametag:GetChildren() do
-							if child:IsA('GuiObject') then child.Visible = false end
-						end
-					end
+					nametag.Text.Visible = false
+					nametag.BG.Visible = false
 					continue
-				end
-				if nametag:GetAttribute('DeadHidden') then
-					nametag:SetAttribute('DeadHidden', nil)
-					for _, child in nametag:GetChildren() do
-						if child:IsA('GuiObject') then child.Visible = true end
-					end
 				end
 				if DistanceCheck.Enabled then
 					local distance = entitylib.isAlive and (entitylib.character.RootPart.Position - ent.RootPart.Position).Magnitude or math_huge
