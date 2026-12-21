@@ -10643,6 +10643,38 @@ run(function()
 end)
 
 run(function()
+    local FastPlace
+    local CPS
+
+    local old = bedwars.SharedConstants.BLOCK_PLACE_CPS
+
+    FastPlace = vape.Categories.World:CreateModule({
+    	Name = 'Fast Place',
+    	Function = function(call)
+    		bedwars.SharedConstants.BLOCK_PLACE_CPS = call and CPS.Value or old
+    	end,
+        Tooltip = 'Changes place delay'
+    })
+    CPS = FastPlace:CreateSlider({
+    	Name = 'Cps',
+    	Min = 1,
+    	Max = 100,
+    	Default = 13,
+    	Function = function(val)
+    		if FastPlace.Enabled then
+    			bedwars.SharedConstants.BLOCK_PLACE_CPS = val
+    		end
+    	end,
+    })
+    FastPlace:CreateButton({
+    	Name = 'Reset to bedwars cps',
+    	Function = function()
+    		CPS:SetValue(12)
+    	end,
+    })
+end)
+
+run(function()
 	local Value
 	local CameraDir
 	local start
