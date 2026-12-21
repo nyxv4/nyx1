@@ -5237,6 +5237,9 @@ end
 						local args = table.pack(select(2, ...))
 						local sent = redirectShot(args)
 						reportShot(sent)
+						if store.captureShot and not (checkcaller and checkcaller()) then
+							pcall(store.captureShot, args)
+						end
 
 						local invoke = self[method] or self.InvokeServer
 						return invoke(self, table.unpack(args, 1, args.n))
@@ -7281,7 +7284,14 @@ run(function()
 	local Targets
 	local Expand
 	local Visible
+	local HitWatch
+	local PingComp
 	local objects = {}
+	local watchers = {}
+	local hitArmed = false
+	local skipShots = {telepearl = true, fisherman_bobber = true, grappling_hook_projectile = true}
+	local mapParams = RaycastParams.new()
+	mapParams.FilterType = Enum.RaycastFilterType.Include
 
 	local hitboxSize = Vector3.new(3, 6, 3)
 	local hitboxColor = Color3.fromRGB(255, 60, 180)
@@ -7370,9 +7380,139 @@ run(function()
 		end
 	end
 
+	local function segmentDistance(p1, q1, p2, q2)
+		local d1, d2, r = q1 - p1, q2 - p2, p1 - p2
+		local a, e, f = d1:Dot(d1), d2:Dot(d2), d2:Dot(r)
+		local sc, tc
+		if a <= 1e-9 and e <= 1e-9 then
+			return r.Magnitude
+		end
+		if a <= 1e-9 then
+			sc, tc = 0, math.clamp(f / e, 0, 1)
+		else
+			local c = d1:Dot(r)
+			if e <= 1e-9 then
+				sc, tc = math.clamp(-c / a, 0, 1), 0
+			else
+				local b = d1:Dot(d2)
+				local denom = a * e - b * b
+				sc = denom > 1e-9 and math.clamp((b * f - c * e) / denom, 0, 1) or 0
+				tc = (b * sc + f) / e
+				if tc < 0 then
+					sc, tc = math.clamp(-c / a, 0, 1), 0
+				elseif tc > 1 then
+					sc, tc = math.clamp((b - c) / a, 0, 1), 1
+				end
+			end
+		end
+		return ((p1 + d1 * sc) - (p2 + d2 * tc)).Magnitude
+	end
+
+	-- Our own shots get followed along the exact launch the server received; the first enemy whose
+	-- (expanded, latency-led) body the path crosses is reported through ProjectileHit, the same packet
+	-- the game sends when its local projectile touches someone.
+	local function findHit(from, to, lead)
+		local reach = 1.5 + (Expand and Expand.Value or 0) / 10
+		local best, bestDist
+		for _, ent in entitylib.List do
+			local root = ent.RootPart
+			if wanted(ent) and root and root.Parent and ent.Character and entitylib.isVulnerable(ent) then
+				local center = root.Position + (lead > 0 and root.AssemblyLinearVelocity * lead or Vector3.zero)
+				local feet = center - Vector3.new(0, ent.HipHeight or 3, 0)
+				local head = center + Vector3.new(0, 2, 0)
+				local dist = segmentDistance(from, to, feet, head)
+				if dist <= reach and (not bestDist or dist < bestDist) then
+					best, bestDist = ent, dist
+				end
+			end
+		end
+		return best
+	end
+
+	local function watchShot(id, origin, velocity, gravity, lifetime)
+		local count = 0
+		for conn in watchers do
+			if conn.Connected then count += 1 else watchers[conn] = nil end
+		end
+		if count >= 24 then return end
+		local started = os.clock()
+		local last = origin
+		local conn
+		conn = runService.Heartbeat:Connect(function()
+			local elapsed = os.clock() - started
+			if not hitArmed or elapsed > lifetime then
+				conn:Disconnect()
+				watchers[conn] = nil
+				return
+			end
+			local position = origin + velocity * elapsed - Vector3.new(0, 0.5 * gravity * elapsed * elapsed, 0)
+			local map = workspace:FindFirstChild('Map')
+			if map ~= mapParams.FilterDescendantsInstances[1] then
+				mapParams.FilterDescendantsInstances = map and {map} or {}
+			end
+			local wall = map and workspace:Raycast(last, position - last, mapParams)
+			local stop = wall and wall.Position or position
+			local lead = PingComp and PingComp.Enabled and math.clamp(lplr:GetNetworkPing(), 0, 0.25) or 0
+			local ok, ent = pcall(findHit, last, stop, lead)
+			if ok and ent then
+				conn:Disconnect()
+				watchers[conn] = nil
+				pcall(function()
+					bedwars.Handler:Get('ProjectileHit'):Fire('SendToServer', id, ent.Character)
+				end)
+				return
+			end
+			if wall then
+				conn:Disconnect()
+				watchers[conn] = nil
+				return
+			end
+			last = position
+		end)
+		watchers[conn] = true
+	end
+
+	local function captureShot(args)
+		local projType, origin, velocity, id = args[3], args[4], args[6], args[7]
+		if type(projType) ~= 'string' or skipShots[projType] or typeof(origin) ~= 'Vector3' or typeof(velocity) ~= 'Vector3' then return end
+		if id == nil or id == '' or velocity.Magnitude <= 0 then return end
+		local meta = bedwars.ProjectileMeta and bedwars.ProjectileMeta[projType]
+		if not meta then return end
+		local gravity = tonumber(meta.gravitationalAcceleration) or 196.2
+		if gravity < 1 then gravity = 0 end
+		watchShot(id, origin, velocity, gravity, math.min(tonumber(meta.lifetimeSec) or 3, 6))
+	end
+
+	-- Installed at load so it sits beneath SilentAim / ProjectileAimbot's packet hooks and sees the
+	-- velocity they finally send. Shots our own modules fire (checkcaller) already have watchers.
+	if hookmetamethod and getnamecallmethod then
+		pcall(function()
+			local oldNamecall
+			oldNamecall = hookmetamethod(game, '__namecall', (newcclosure or function(f) return f end)(function(self, ...)
+				if hitArmed and getnamecallmethod() == 'InvokeServer' and not (checkcaller and checkcaller())
+					and typeof(self) == 'Instance' and self.Name == 'ProjectileFire' then
+					pcall(captureShot, table.pack(...))
+				end
+				return oldNamecall(self, ...)
+			end))
+		end)
+	end
+	-- SilentAim calls the remote directly after redirecting, which skips this hook, so it hands
+	-- the final packet over here instead.
+	store.captureShot = function(args)
+		if hitArmed then
+			captureShot(args)
+		end
+	end
+	vape:Clean(function()
+		hitArmed = false
+		store.captureShot = nil
+	end)
+
 	ProjectileHitbox = vape.Categories.Blatant:CreateModule({
 		Name = 'Projectile Hitbox',
 		Function = function(callback)
+			hitArmed = callback and HitWatch ~= nil and HitWatch.Enabled
 			if callback then
 				if Expand then updateSize(Expand.Value) end
 				local frame = 0
@@ -7384,7 +7524,7 @@ run(function()
 						return
 					end
 					for ent, part in pairs(objects) do
-						if not ent.Character or not ent.Character.Parent or not ent.RootPart then
+						if not ent.Character or not ent.Character.Parent or not ent.RootPart or not wanted(ent) or behindWall(ent) then
 							part:Destroy()
 							objects[ent] = nil
 						else
@@ -7434,6 +7574,23 @@ run(function()
 				part.LocalTransparencyModifier = localMod
 			end
 		end
+	})
+
+	HitWatch = ProjectileHitbox:CreateToggle({
+		Name = 'Hit Watch',
+		Default = true,
+		Tooltip = 'follows every shot u fire along the path the server got and reports the hit when it crosses an enemy inside the expanded hitbox',
+		Function = function(callback)
+			hitArmed = ProjectileHitbox.Enabled and callback
+			if PingComp and PingComp.Object then PingComp.Object.Visible = callback end
+		end
+	})
+
+	PingComp = ProjectileHitbox:CreateToggle({
+		Name = 'Ping Compensation',
+		Default = true,
+		Darker = true,
+		Tooltip = 'leads enemy bodies by ur ping so hits still register on high ping'
 	})
 end)
 
@@ -24330,6 +24487,19 @@ run(function()
 		return a4
 	end)()
 
+	K.Break2 = {
+		Tool = nil,
+		Target = nil,
+		Failed = 0,
+		PathCache = {},
+		LastPrune = 0,
+		Requests = {},
+		Latest = nil,
+		Focus = nil,
+		Healthbar = { Health = -1, MaxHealth = 0, Position = k.zero },
+		DamageRemote = nil,
+		InventoryRemote = nil,
+	}
 	K.Constants10 = (function()
 		local bO = {}
 		for bP, bQ in q.NormalId:GetEnumItems() do
