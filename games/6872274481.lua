@@ -1671,6 +1671,15 @@ run(function()
 				instance = call.instance,
 				SendToServer = function(_, attackTable, ...)
 					if (store.KillauraTarget or tick() - (store.kaTargetAt or 0) < 0.2) and not store.kaSending then
+						-- the eaten swing still stamps lastAttack, which makes the aura wait out a cooldown the server never saw
+						pcall(function()
+							bedwars.SwordController.lastAttack = 0
+						end)
+						task.defer(function()
+							pcall(function()
+								bedwars.SwordController.lastAttack = 0
+							end)
+						end)
 						return
 					end
 					local suc, plr = pcall(function()
@@ -8079,7 +8088,7 @@ run(function()
 	    LockEdge = 0.0035,
 	    LockFloor = 0.25,
 	    LockGhost = 0.12,
-	    LockPing = 0.2
+	    LockPing = 0.35
 	}
 	local FixedSpeeds: {[string]: number} = {
 	    frosty_hammer = 0.3
@@ -8397,7 +8406,7 @@ run(function()
 	                    local Stamp: any = DamageTable.entityInstance:GetAttribute("LastDamageTakenTime")
 	                    if type(Stamp) == "number" and Stamp > LockStamp then
 	                        for Index: number, Send in LockSends do
-	                            if not Send.Done and Stamp >= Send.Srv - 0.05 and Stamp <= Send.Srv + 0.24 then
+	                            if not Send.Done and Stamp >= Send.Srv - 0.05 and Stamp <= Send.Srv + math.max(0.24, SmoothedPing) then
 	                                Send.Done = true
 	                                local Previous = LockSends[Index - 1]
 	                                local Extra: number = 0
@@ -8691,7 +8700,7 @@ run(function()
 	                    end
 	
 	                    setAttacking(false)
-	                    store.KillauraTarget = nil; store.kaTargetAt = tick()
+	                    store.KillauraTarget = nil
 	                    if Sword and RemotesReady then
 	                        local Root: BasePart = LocalPlayer.Character and LocalPlayer.Character.PrimaryPart or Entity.character.RootPart
 	                        TrackTrail((store.rootpart or Root).Position, os.clock())
@@ -8855,7 +8864,7 @@ run(function()
 	                                local Locked: boolean = Stock and HighHitreg.Enabled and Hitreg.Value ~= "Burst" and LocalPlayer:GetNetworkPing() < HitregTiming.LockPing
 	                                if Locked then
 	                                    local Latest = LockSends[#LockSends]
-	                                    if Latest and not Latest.Done and os.clock() - LockSent > 0.25 + LockFrame * 2 then
+	                                    if Latest and not Latest.Done and os.clock() - LockSent > math.max(0.25 + LockFrame * 2, SmoothedPing + 0.15) then
 	                                        Latest.Done = true
 	                                        LockStamp = 0
 	                                        LockOffset = nil
@@ -25595,7 +25604,10 @@ run(function()
 						end
 						local cp = ci.Stock
 						local cq, cr = 0, ci.Stock
-						local cs = bX.Instances.SyncEvents.SwordSwing:setPriority(150):connect(function(cs)
+						local cs, cu, cv
+						local swordSwing = bX.Instances.SyncEvents and bX.Instances.SyncEvents.SwordSwing
+						local swingEvents = swordSwing and y(swordSwing.setPriority) == "function" and B(function()
+							cs = swordSwing:setPriority(150):connect(function(cs)
 							cp = cs.attackSpeed
 							local cu = cg.Character and cg.Character:GetAttribute("StatusEffect_fury_potion")
 							local cv = 1
@@ -25621,14 +25633,28 @@ run(function()
 							cC = a.max(cC * cw, ci.Budget)
 							cr, cs.attackSpeed = a.max(cC, a.max(cx * cw - ci.Correction, 0)), 0
 						end)
-						local cu = bX.Instances.SyncEvents.SwordSwing:setPriority(300):connect(function(cu)
-							cu.attackSpeed = cp
-						end)
-						local cv = bX.Instances.SyncEvents.SwordSwing:setPriority(500):connect(function(cv)
-							if not cv:isCancelled() then
-								cq = e.clock()
-							end
-						end)
+								cu = swordSwing:setPriority(300):connect(function(cu)
+									cu.attackSpeed = cp
+								end)
+								cv = swordSwing:setPriority(500):connect(function(cv)
+									if not cv:isCancelled() then
+										cq = e.clock()
+									end
+								end)
+								return true
+							end)
+						if not swingEvents then
+							if cs then cs:Destroy() end
+							if cu then cu:Destroy() end
+							if cv then cv:Destroy() end
+							cs, cu, cv = nil, nil, nil
+							ce:CreateNotification(
+								"HitregAdjuster",
+								"Sword swing events unavailable - running at the default pace",
+								6,
+								"warning"
+							)
+						end
 						local cw = co.sendServerRequest
 						local cx = true
 						local cy = bX.Controllers.ClientScript:Get("SwordHit")
@@ -25799,9 +25825,9 @@ run(function()
 								co.sendServerRequest = cw
 							end
 							cB = nil
-							cs:Destroy()
-							cu:Destroy()
-							cv:Destroy()
+							if cs then cs:Destroy() end
+							if cu then cu:Destroy() end
+							if cv then cv:Destroy() end
 							cl += 1
 							if not cE and not cC then
 								co:enableHoldAutoSwing()
