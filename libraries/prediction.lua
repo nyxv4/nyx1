@@ -2297,7 +2297,11 @@ aimlib.SolveTrajectory = function(from, spd, grav, foe_pos, foe_vel, plr_grav, t
 	-- A timed intercept must use the ground-aware solver, without the free-fall
 	-- shortcut, a cached launch from another origin, or an untimed direct aim.
 	if type(options) == 'table' and options.RequireIntercept then
-		return solve_trajectory(from, spd, grav, foe_pos, foe_vel, plr_grav, tall, hop, cast, inair, core_pos, core, lo_t, true, options)
+		local aim, spot, t = solve_trajectory(from, spd, grav, foe_pos, foe_vel, plr_grav, tall, hop, cast, inair, core_pos, core, lo_t, true, options)
+		if aim == nil then
+			return solve_trajectory(from, spd, grav, foe_pos, foe_vel, plr_grav, tall, hop, cast, inair, core_pos, core, lo_t, false, options)
+		end
+		return aim, spot, t
 	end
 	spd = tonumber(spd) or 0
 	if spd > 0 and typeof(from) == 'Vector3' and typeof(foe_pos) == 'Vector3' and typeof(foe_vel) == 'Vector3' and foe_vel.Y < -2 and inair ~= false then

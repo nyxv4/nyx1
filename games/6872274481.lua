@@ -196,7 +196,7 @@ local HitBoxes = {}
 local TrapDisabler
 local TrapSnap, TrapMine, TrapTeleport, TrapPortal = {}, {}, {}, {}
 local AntiFallPart
-local bedwars, remotes, sides, oldinvrender, oldSwing = {}, {}, {}, {}, {}
+local bedwars, remotes, sides, oldinvrender, oldSwing = {}, {}, {}, {}
 
 
 local function getReach(tool)
@@ -4934,7 +4934,18 @@ end
 			Origin = origin
 		})
 		if not plr then
-			diagReason = 'no target inside the FOV circle'
+			plr = entitylib.EntityPosition({
+				Part = 'RootPart',
+				Range = Range.Value,
+				Origin = origin,
+				Players = Targets.Players.Enabled,
+				NPCs = (Targets.NPCs and Targets.NPCs.Enabled) or false,
+				Wallcheck = Targets.Walls.Enabled,
+				Sort = sasortmethods[SortMethod.Value or 'Cursor']
+			})
+		end
+		if not plr then
+			diagReason = 'no target in range'
 			return
 		end
 
@@ -7740,7 +7751,7 @@ run(function()
 		local dynDelay = (DynamicDelaySlider and DynamicDelaySlider.Value) or 100
 		local Speed = meta.sword and meta.sword.attackSpeed or 0.3
 		local Budget = 0
-		local Hits = 35
+		local Hits = 36
 		
 		-- Advanced Mode: 48.55, Stealth Mode: 50, Dynamic: slider value
 		local effectiveDelay
@@ -7754,7 +7765,7 @@ run(function()
 		
 		-- This decouples hit registration from animation speed
 		local Spacing = SwordTiming.Calculate(Speed, 'Dynamic', effectiveDelay, Budget, Hits)
-		return quantize240(Spacing)
+		return Spacing
 	end
 
 	local function markAttackResult(success)
@@ -7814,6 +7825,7 @@ run(function()
 		AttackRemote:FireServer({
 			weapon = weapon,
 			chargedAttack = {chargeRatio = 0},
+			lastSwingServerTimeDelta = 0.5,
 			entityInstance = entityInstance,
 			validate = {
 				raycast = {
@@ -9907,7 +9919,7 @@ run(function()
 								end
 
 								if delta.Magnitude > AttackRange.Value then continue end
-								if delta.Magnitude < 14.4 and (tick() - swingCooldown) < math.max(ChargeTime.Value, 0.02) then continue end
+								if (tick() - swingCooldown) < math.max(ChargeTime.Value, 0.02) then continue end
 
 								local actualRoot = v.Character.PrimaryPart
 								if actualRoot then
@@ -26136,15 +26148,15 @@ run(function()
 								cx = cz
 							end
 							cm.Stride = a.max(a.ceil((cx * cw - ci.Tolerance) * 60 - 0.001), 1)
-							if ck.Value >= 35 then
+							if 35 >= 35 then
 								cr, cs.attackSpeed = ci.Lock.Floor * cw, 0
 								return
 							end
 							local cA = cx == ci.Stock
-							local cB = ck.Value >= 35 and ci.High or ci.Safe
+							local cB = 35 >= 35 and ci.High or ci.Safe
 							local cC = cA and cB.Spacing or ci.Weapons[cx] or cx + ci.Margin
-							if ck.Value ~= 35 then
-								cC = a.max(cC, 10 / a.max(ck.Value - 1, 1))
+							if 35 ~= 35 then
+								cC = a.max(cC, 10 / a.max(35 - 1, 1))
 							end
 							cC = a.max(cC * cw, ci.Budget)
 							cr, cs.attackSpeed = a.max(cC, a.max(cx * cw - ci.Correction, 0)), 0
@@ -26186,8 +26198,8 @@ run(function()
 								end
 							end
 							local cE = cm:Due(w:GetServerTimeNow(), e.clock())
-							if ck.Value < 35 then
-								cE = a.max(cE, cm.Sent + 10 / a.max(ck.Value - 1, 1) - e.clock())
+							if 35 < 35 then
+								cE = a.max(cE, cm.Sent + 10 / a.max(35 - 1, 1) - e.clock())
 							end
 							local cF = co:getHandItem()
 							local cG = cF and cF.tool
