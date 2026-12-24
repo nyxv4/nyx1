@@ -1670,24 +1670,12 @@ run(function()
 			return {
 				instance = call.instance,
 				SendToServer = function(_, attackTable, ...)
-					if (store.KillauraTarget or tick() - (store.kaTargetAt or 0) < 0.2) and not store.kaSending then
-						-- the eaten swing still stamps lastAttack, which makes the aura wait out a cooldown the server never saw
-						pcall(function()
-							bedwars.SwordController.lastAttack = 0
-						end)
-						task.defer(function()
-							pcall(function()
-								bedwars.SwordController.lastAttack = 0
-							end)
-						end)
-						return
+					local validate = attackTable and attackTable.validate
+					local selfpos = validate and validate.selfPosition and validate.selfPosition.value
+					local targetpos = validate and validate.targetPosition and validate.targetPosition.value
+					if not selfpos or not targetpos then
+						return call:SendToServer(attackTable, ...)
 					end
-					local suc, plr = pcall(function()
-						return playersService:GetPlayerFromCharacter(attackTable.entityInstance)
-					end)
-
-					local selfpos = attackTable.validate.selfPosition.value
-					local targetpos = attackTable.validate.targetPosition.value
 					store.attackReach = ((selfpos - targetpos).Magnitude * 100) // 1 / 100
 					store.attackReachUpdate = tick() + 1
 
@@ -7615,6 +7603,33 @@ run(function()
 	})
 end)
 
+-- Both auras use the same equipped sword. Let the controller handle hit detection,
+-- swing events and its own timestamps, including swings started by the player.
+local lastAuraSwing, lastAuraWarning = -math.huge, -math.huge
+local function swingAuraSword(sword, meta, distance, requestedDelay)
+	local controller = bedwars.SwordController
+	if not controller or controller.disableSwingState or not controller.swingSwordAtMouse then return false end
+	if not sword.tool or (liveHandTool() or (store.hand and store.hand.tool)) ~= sword.tool then return false end
+	local weapon = meta.sword
+	if distance > (weapon and weapon.attackRange or 14.4) then return false end
+
+	local now = workspace:GetServerTimeNow()
+	local delay = math.max(weapon and weapon.attackSpeed or 0.3, requestedDelay, 0.02)
+	if now - lastAuraSwing < delay or now - (controller.lastAttack or 0) < delay then return false end
+	-- Reserve the slot before the call so a yielding or failed swing cannot be
+	-- retried by another target or the other module on the same frame.
+	lastAuraSwing = now
+	local ok, result = pcall(controller.swingSwordAtMouse, controller)
+	if not ok then
+		if now - lastAuraWarning >= 5 then
+			lastAuraWarning = now
+			warn('[NYX] Sword swing failed: ' .. tostring(result))
+		end
+		return false
+	end
+	return result ~= false
+end
+
 local Attacking
 run(function()
 	local Killaura
@@ -7646,25 +7661,11 @@ run(function()
 	local FireRate
 	local ArrowCharge = 100 -- Default 100% charge (full power)
 	local UseKits
-	local AttackRemote
 	local HitregMode
 	local DynamicDelaySlider
 	local lastAttackTime = 0
 	local lastTargetTime = 0
-	local lastAnimTime = 0 -- Track when last animation was played to prevent doubling
-	local anims, AnimDelay, AnimTween, armC0 = vape.Libraries.auraanims, tick()
-	local FROZEN_THRESHOLD = 10
-	local HIT_PERIOD = 0.296 -- Killaura hit period fallback matching SafeSpacing
-	local SERVER_FLOOR = 0.292
-	local SERVER_REACH = 14.399
-	local NORMAL_SWORD_SWING_SPEED = 0.35 -- Standard in-game sword swing speed, NEVER changes
-	local kaPeriod = HIT_PERIOD
-	local animPeriod = NORMAL_SWORD_SWING_SPEED -- Animation is ALWAYS decoupled from hit timing
-	local kaNextFire = 0
-	local kaSync = 0
-	local kaSyncSrv = 0
-	local kaLastSrv = 0
-	local kaLastSend = 0
+	local anims, AnimTween, armC0 = vape.Libraries.auraanims
 	local lastProjectileTime = 0 -- Track when last projectile was fired
 	local glueRemote = {InvokeServer = function() end}
 	local projectileRemote = {InvokeServer = function() end}
@@ -7710,10 +7711,6 @@ run(function()
 		return Spacing, Scale, Gap, math.max(Speed - SwordTiming.CooldownCorrection, 0), Stock
 	end
 
-	-- 240Hz Quantized Clock
-	local preciseRemainder = 0
-	local preciseTimestamp = tick()
-
 	task.spawn(function()
 		glueRemote = replicatedStorage:WaitForChild('rbxts_include'):WaitForChild('node_modules'):WaitForChild('@rbxts'):WaitForChild('net'):WaitForChild('out'):WaitForChild('_NetManaged'):WaitForChild('ProjectileFire')
 	end)
@@ -7724,9 +7721,6 @@ run(function()
 		pcall(function()
 			projectileRemote = bedwars.Client:Get(_remotes.FireProjectile).instance
 		end)
-		pcall(function()
-			AttackRemote = bedwars.Client:Get(_remotes.AttackEntity).instance
-		end)
 	end)
 
 	local function getKnitControllers()
@@ -7735,18 +7729,6 @@ run(function()
 
 	local function quantize240(value)
 		return math.ceil(value / (1 / 240)) * (1 / 240)
-	end
-
-	local function updatePreciseClock()
-		local now = tick()
-		if now - preciseTimestamp >= 0.25 then
-			preciseRemainder = 0
-			preciseTimestamp = now
-		end
-		local elapsed = now - preciseTimestamp
-		local steps = math.floor(elapsed / (1 / 240))
-		preciseRemainder = math.max(preciseRemainder, steps * (1 / 240))
-		return preciseRemainder
 	end
 
 	local function getAttackDelay(meta)
@@ -7769,10 +7751,6 @@ run(function()
 		-- This decouples hit registration from animation speed
 		local Spacing = SwordTiming.Calculate(Speed, 'Dynamic', effectiveDelay, Budget, Hits)
 		return quantize240(Spacing)
-	end
-
-	local function markAttackResult(success)
-		-- No-op: kept for compatibility
 	end
 
 	-- ONLY supported Use Kits are registered here
@@ -7816,67 +7794,6 @@ run(function()
 		end
 	end
 
-	local function FireAttackRemote(weapon, entityInstance, selfPos, targetPos)
-		if not AttackRemote then
-			pcall(function()
-				AttackRemote = bedwars.Client:Get((getgenv().remotes or remotes).AttackEntity).instance
-			end)
-		end
-		if not AttackRemote then return false end
-
-		local delta = (targetPos - selfPos).Magnitude
-		if delta < 0.01 then return false end
-
-		local dir = CFrame.lookAt(selfPos, targetPos).LookVector
-		local pos = selfPos + dir * math.max(delta - 14.399, 0)
-
-		AttackRemote:FireServer({
-			weapon = weapon,
-			chargedAttack = {chargeRatio = 0},
-			lastSwingServerTimeDelta = 0.5,
-			entityInstance = entityInstance,
-			validate = {
-				raycast = {
-					cameraPosition = {value = pos},
-					cursorDirection = {value = dir}
-				},
-				targetPosition = {value = targetPos},
-				selfPosition = {value = pos}
-			}
-		})
-		return true
-	end
-
-	local function isOnTinker()
-		local ok, mounted = pcall(function()
-			local controllers = getKnitControllers()
-			return controllers and controllers.TinkerKitController and controllers.TinkerKitController.mounted
-		end)
-		return ok and mounted == true
-	end
-
-	local _lastTinkerSwing = 0
-	local function playTinkerSwing()
-		local now = workspace:GetServerTimeNow()
-		if now - _lastTinkerSwing < 0.35 then return end
-		_lastTinkerSwing = now
-		pcall(function()
-			local controllers = getKnitControllers()
-			local controller = controllers and controllers.TinkerKitController
-			if not controller then return end
-			local model = controller.userMap[lplr]
-			if not model then return end
-			local mac = controllers.MountAnimationController
-			if not mac then return end
-			local animId = bedwars.AnimationType and bedwars.AnimationType.TINKER_ATTACK
-			mac:playAnimationInMount(model, animId, 1.85)
-		end)
-	end
-
-	local _adCacheSword = nil
-	local _adCacheMeta = nil
-	local _adCacheTime = 0
-
 	local function isMeleeWeapon(toolName)
 		if not toolName then return false end
 		local lower = toolName:lower()
@@ -7887,8 +7804,8 @@ run(function()
 		return meta and (meta.sword ~= nil or meta.tinkerChainsaw ~= nil or meta.tinkerMech ~= nil)
 	end
 
-	local function computeAttackData()
-		if not entitylib.isAlive then return false end
+	local function getAttackData()
+		if not entitylib.isAlive or not entitylib.character or not entitylib.character.RootPart then return false end
 
 		local casting = lplr:GetAttribute('IsCasting')
 		if casting ~= nil and casting ~= false and casting ~= 0 and casting ~= '' then
@@ -7916,7 +7833,8 @@ run(function()
 
 		local sword = store.hand
 		if not sword or not sword.tool or not isMeleeWeapon(sword.tool.Name) then
-			sword = (Limit and Limit.Enabled) and nil or store.tools.sword
+			if Limit and Limit.Enabled then return false end
+			sword = store.tools.sword
 		end
 		if not sword or not sword.tool then return false end
 
@@ -7935,84 +7853,6 @@ run(function()
 		end
 
 		return sword, meta
-	end
-
-	local function getAttackData()
-		local now = os.clock()
-		if now - _adCacheTime < 0.02 and _adCacheSword then
-			return _adCacheSword, _adCacheMeta
-		end
-		_adCacheTime = now
-		local sword, meta = computeAttackData()
-		_adCacheSword = sword
-		_adCacheMeta = meta
-		return sword, meta
-	end
-
-	local function resetSwordCooldown()
-		if bedwars.SwordController then
-			bedwars.SwordController.lastAttack = 0
-			bedwars.SwordController.lastSwing = 0
-			if bedwars.SwordController.lastChargedAttackTimeMap then
-				for weaponName in pairs(bedwars.SwordController.lastChargedAttackTimeMap) do
-					bedwars.SwordController.lastChargedAttackTimeMap[weaponName] = 0
-				end
-			end
-		end
-	end
-
-	local function getWeaponAttackSpeed(sword, meta)
-		if not sword or not sword.tool then return HIT_PERIOD end
-		local toolName = sword.tool.Name:lower()
-
-		if toolName:find('frosty_hammer') then
-			local speedLvl = lplr:GetAttribute('speed') or sword.tool:GetAttribute('speed') or 0
-			if speedLvl == 3 then
-				return 0.25
-			elseif speedLvl == 2 then
-				return 0.28
-			elseif speedLvl == 1 then
-				return 0.32
-			else
-				return 0.35
-			end
-		end
-
-		if meta and meta.sword and meta.sword.attackSpeed then
-			return meta.sword.attackSpeed
-		end
-
-		return HIT_PERIOD
-	end
-
-	-- Play First-Person & Viewmodel Swing Animation (Supports All Hephaestus Chainsaw Tiers & Standard Swords)
-	local function triggerFirstPersonSwing(meta)
-		pcall(function()
-			local tool = store.hand and store.hand.tool
-			local toolName = tool and tool.Name:lower() or ""
-
-			-- 1. Fire ClientSyncEvent SwordSwing
-			local syncEvents = bedwars.ClientSyncEvents or (bedwars.Client and bedwars.Client:GetNamespace('Default'))
-			if syncEvents and syncEvents:Get('SwordSwing') then
-				syncEvents:Get('SwordSwing'):Fire({
-					player = lplr
-				})
-			end
-
-			-- 2. Play Sword Effect if meta is available (pass false to prevent forcing weapon-speed animation reset)
-			if bedwars.SwordController and meta then
-				bedwars.SwordController:playSwordEffect(meta, false)
-			end
-
-			-- 3. Force Viewmodel & Arm Swing for Wood/Base Chainsaw & All Tiers
-			if bedwars.ViewmodelController and bedwars.ViewmodelController.playAnimation then
-				if toolName:find('chainsaw') or toolName:find('tinker') or toolName:find('wood') then
-					bedwars.ViewmodelController:playAnimation(bedwars.AnimationType.SWORD_SWING or bedwars.AnimationType.FP_USE_ITEM or 15)
-				elseif bedwars.AnimationType and bedwars.AnimationType.SWORD_SWING then
-					bedwars.ViewmodelController:playAnimation(bedwars.AnimationType.SWORD_SWING)
-				end
-			end
-		end)
 	end
 
 	-- REAL-TIME USE KITS ENGINE
@@ -8969,77 +8809,8 @@ run(function()
 		FastHitPending = false
 	end
 
-	local killauraFireLoop
-	local _graceTarget = nil
-	local _graceUntil = 0
-	local _fastAcqTime = 0
-	local _fastAcqRes = nil
-
-	local function withinAngle(v)
-		if not AngleSlider or AngleSlider.Value >= 360 then return true end
-		if not v or not v.RootPart then return false end
-		local root = entitylib.character and entitylib.character.RootPart
-		if not root then return true end
-		local flatLV = root.CFrame.LookVector * Vector3.new(1, 0, 1)
-		local facing = flatLV.Magnitude > 0.001 and flatLV.Unit or root.CFrame.RightVector
-		local flat = (v.RootPart.Position - root.Position) * Vector3.new(1, 0, 1)
-		if flat.Magnitude <= 1 then return true end
-		return math.acos(math.clamp(facing:Dot(flat.Unit), -1, 1)) <= math.rad(AngleSlider.Value) / 2
-	end
-
-	local function inReach(v)
-		local root = entitylib.character and entitylib.character.RootPart
-		if not root or not v or not v.RootPart then return false end
-		return (v.RootPart.Position - root.Position).Magnitude <= (AttackRange.Value + 0)
-	end
-
-	local function aliveTarget(v)
-		if not v or not v.RootPart then return false end
-		local char = v.Character
-		if not char or not char.Parent then return false end
-		if v.Health ~= nil and v.Health <= 0 then return false end
-		return true
-	end
-
-	local function resolveTarget()
-		local v = store.KillauraTarget
-		if aliveTarget(v) and withinAngle(v) and inReach(v) then
-			_graceTarget = v
-			_graceUntil = tick() + 0.4
-			return v
-		end
-		if _graceTarget and tick() < _graceUntil then
-			local g = _graceTarget
-			if aliveTarget(g) and inReach(g) then
-				return g
-			end
-		end
-		local now = tick()
-		if (now - _fastAcqTime) < 0.03 and _fastAcqRes then
-			if not (aliveTarget(_fastAcqRes) and withinAngle(_fastAcqRes) and inReach(_fastAcqRes)) then return nil end
-			return _fastAcqRes
-		end
-		_fastAcqTime = now
-		_fastAcqRes = nil
-		local list = entitylib.AllPosition({
-			Range = AttackRange.Value + 0,
-			Wallcheck = Targets.Walls.Enabled or nil,
-			Part = 'RootPart',
-			Players = Targets.Players.Enabled,
-			NPCs = Targets.NPCs.Enabled,
-			Limit = 5,
-			Sort = sortmethods[Sort.Value] or sortmethods['Distance']
-		})
-		for _, ent in list do
-			if withinAngle(ent) then
-				_fastAcqRes = ent
-				break
-			end
-		end
-		return _fastAcqRes
-	end
-
-	local function attemptFire()
+	local function attemptSwing(v, sword, meta)
+		if LegitAura.Enabled or not v.Character or not v.Character.PrimaryPart then return end
 		if fhBusy and (workspace:GetServerTimeNow() - (store._fhBusySince or 0)) < 0.10 then return false end
 		
 		-- Add small delay after FastHits to prevent ghosting sword hits
@@ -9047,28 +8818,11 @@ run(function()
 			return false
 		end
 		
-		local v = resolveTarget()
-		if not v then return false end
-
-		local sword, meta = getAttackData()
-		if not sword or not meta then return false end
-
-		local weaponInst = sword.tool
-		pcall(function()
-			local inv = replicatedStorage:FindFirstChild('Inventories')
-			local mine = inv and inv:FindFirstChild(lplr.Name)
-			local w = mine and mine:FindFirstChild(sword.tool.Name)
-			if w then weaponInst = w end
-		end)
-
-		local char = lplr.Character
-		if not char or not char.PrimaryPart then return false end
 		local tchar = v.Character
-		if not tchar or not tchar.PrimaryPart then return false end
 		local selfPos = entitylib.character.RootPart.Position
 		local targetPos = tchar.PrimaryPart.Position
 		local dist = (targetPos - selfPos).Magnitude
-		if dist > AttackRange.Value + 0 then return false end
+		if dist > AttackRange.Value then return false end
 
 		if AirHit and AirHit.Enabled and AirHitsChance and AirHitsChance.Value < 100 then
 			local hum = tchar:FindFirstChildOfClass('Humanoid')
@@ -9094,83 +8848,11 @@ run(function()
 			return false
 		end
 
-		if not FireAttackRemote(weaponInst, tchar, selfPos, targetPos) then
-			markAttackResult(false)
-			return false
+		local delay = getAttackDelay(meta)
+		if SwingTime.Enabled then delay = math.max(delay, SwingTimeSlider.Value) end
+		if swingAuraSword(sword, meta, dist, delay) then
+			lastAttackTime = tick()
 		end
-
-		local srvNow = workspace:GetServerTimeNow()
-
-		lastAttackTime = tick()
-		store.attackReach = (dist * 100) // 1 / 100
-		store.attackReachUpdate = tick() + 1
-
-		-- Mark attack as successful for dynamic delay system
-		markAttackResult(true)
-
-		kaLastSend = srvNow
-		if kaLastSrv > 0 then
-			kaLastSrv = kaLastSrv + kaPeriod
-			if kaLastSrv < srvNow then
-				kaLastSrv = srvNow
-			end
-		else
-			kaLastSrv = srvNow
-		end
-		kaNextFire = 0
-
-		if bedwars.SwordController then
-			bedwars.SwordController.lastAttack = srvNow
-		end
-		return true
-	end
-
-	local function startKillauraFireLoop()
-		if killauraFireLoop then return end
-
-		kaPeriod = HIT_PERIOD
-		animPeriod = NORMAL_SWORD_SWING_SPEED
-		kaNextFire = 0
-		kaLastSrv = workspace:GetServerTimeNow() - kaPeriod
-		kaLastSend = 0
-
-		killauraFireLoop = task.spawn(function()
-			while Killaura and Killaura.Enabled do
-				runService.Heartbeat:Wait()
-
-				local sword, meta = getAttackData()
-				if sword and meta then
-					kaPeriod = getAttackDelay(meta)
-					animPeriod = NORMAL_SWORD_SWING_SPEED
-				else
-					kaPeriod = HIT_PERIOD
-					animPeriod = NORMAL_SWORD_SWING_SPEED
-				end
-
-				updatePreciseClock()
-
-				local heartbeatDt = 1 / 60
-				local target = kaPeriod - math.min(heartbeatDt * 0.5, kaPeriod * 0.06)
-				if (workspace:GetServerTimeNow() - kaLastSrv) >= target then
-					pcall(attemptFire)
-				end
-			end
-		end)
-	end
-
-	local function stopKillauraFireLoop()
-		if killauraFireLoop then
-			pcall(task.cancel, killauraFireLoop)
-			killauraFireLoop = nil
-		end
-		_graceTarget = nil
-		_graceUntil = 0
-		_fastAcqTime = 0
-		_fastAcqRes = nil
-		kaNextFire = 0
-			kaSync = 0
-		kaSyncSrv = 0
-		animPeriod = NORMAL_SWORD_SWING_SPEED
 	end
 
 	Killaura = vape.Categories.Blatant:CreateModule({
@@ -9179,10 +8861,6 @@ run(function()
 			if callback then
 				lastAttackTime = 0
 				lastTargetTime = 0
-				lastAnimTime = 0
-				resetSwordCooldown()
-				preciseRemainder = 0
-				preciseTimestamp = tick()
 
 				if inputService.TouchEnabled and not preserveSwordIcon then
 					pcall(function()
@@ -9197,8 +8875,6 @@ run(function()
 				if UseKits and UseKits.Enabled then
 					startUseKitsLoop()
 				end
-
-				startKillauraFireLoop()
 
 				if Animation and Animation.Enabled and not (identifyexecutor and table.find({'Argon', 'Delta'}, ({identifyexecutor()})[1])) then
 					task.spawn(function()
@@ -9261,13 +8937,7 @@ run(function()
 					return swingPlrs, attackPlrs
 				end
 
-				local _cachedSwordType = nil
-				local _cachedIsClaw = false
-
 				repeat
-					-- Update 240Hz precise clock for consistent timing
-					updatePreciseClock()
-
 					if AttackCheck and AttackCheck.Enabled then
 						local triggered = false
 						local stunTime = lplr.Character and lplr.Character:GetAttribute('StunnedUntilTime')
@@ -9282,7 +8952,6 @@ run(function()
 							Attacking = false
 							getgenv().Attacking = false
 							store.KillauraTarget = nil
-							_graceUntil = 0
 							task.wait(0.3)
 							continue
 						end
@@ -9304,14 +8973,6 @@ run(function()
 					end
 
 					if sword then
-						local swordName = sword.tool.Name
-						if swordName ~= _cachedSwordType and not fhBusy then
-							_cachedSwordType = swordName
-							_cachedIsClaw = swordName:find('summoner_claw') ~= nil
-							resetSwordCooldown()
-						end
-						local isClaw = _cachedIsClaw
-
 						local selfpos = entitylib.character.RootPart.Position
 						local flatLV = entitylib.character.RootPart.CFrame.LookVector * Vector3.new(1, 0, 1)
 						local localfacing = flatLV.Magnitude > 0.001 and flatLV.Unit or entitylib.character.RootPart.CFrame.RightVector
@@ -9319,6 +8980,7 @@ run(function()
 						local swingPlrs, attackPlrs = gatherTargets()
 
 						local function passesAngle(v)
+							if not v.RootPart or not v.RootPart.Parent or not entitylib.isVulnerable(v) then return false end
 							if AngleSlider.Value >= 360 then return true end
 							local flat = (v.RootPart.Position - selfpos) * Vector3.new(1, 0, 1)
 							if flat.Magnitude <= 1.0 then return true end
@@ -9348,7 +9010,7 @@ run(function()
 							lastTargetTime = tick()
 						end
 
-						if not hasValidSwingTargets and not hasValidAttackTargets and Attacking then
+						if not chosen and Attacking then
 							Attacking = false
 							getgenv().Attacking = false
 							store.KillauraTarget = nil
@@ -9369,7 +9031,7 @@ run(function()
 									getgenv().Attacking = true
 								end
 								store.KillauraTarget = chosen
-								targetinfo.Targets[chosen] = tick() + 1
+								if targetinfo and targetinfo.Targets then targetinfo.Targets[chosen] = tick() + 1 end
 
 								if vapeTargetInfo and vapeTargetInfo.Targets then
 									vapeTargetInfo.Targets.Killaura = {
@@ -9377,25 +9039,8 @@ run(function()
 										Player = chosen.Player
 									}
 								end
-							end
 
-							if not isClaw and (tick() - lastAnimTime) >= animPeriod then
-								local allowSwingAnim = not (LegitAura and LegitAura.Enabled)
-								if allowSwingAnim then
-									-- Fixed animation period to prevent stuttering/doubling
-									local swingSpeed = (SwingTime and SwingTime.Enabled)
-										and math.max(SwingTimeSlider.Value, 0.11)
-										or animPeriod
-									lastAnimTime = tick()
-									AnimDelay = tick() + swingSpeed
-									if isOnTinker() then
-										playTinkerSwing()
-									end
-									triggerFirstPersonSwing(meta)
-									if vape.ThreadFix and setthreadidentity then
-										pcall(setthreadidentity, 8)
-									end
-								end
+								attemptSwing(chosen, sword, meta)
 							end
 						end
 					end
@@ -9404,7 +9049,6 @@ run(function()
 				until not Killaura.Enabled
 			else
 				stopAutoShootLoop()
-				stopKillauraFireLoop()
 				stopUseKitsLoop()
 				store.KillauraTarget = nil
 				if inputService.TouchEnabled then
@@ -9473,7 +9117,7 @@ run(function()
 				SwingTimeSlider.Object.Visible = callback
 			end
 		end,
-		Tooltip = 'change ur swing time'
+		Tooltip = 'Set a minimum delay between swings. Sword cooldowns still apply.'
 	})
 	SwingTimeSlider = Killaura:CreateSlider({
 		Name = 'Custom Swing Speed',
@@ -9631,7 +9275,7 @@ run(function()
 			Suffix = '%',
 		Darker = true,
 		Visible = false,
-		Tooltip = 'Controls hit spacing dynamically (1-100%) when Dynamic Hitreg Mode is selected'
+		Tooltip = 'Adjust swing spacing in Dynamic mode. Sword cooldowns still apply.'
 	})
 
 	UseKits = Killaura:CreateToggle({
@@ -9782,15 +9426,10 @@ run(function()
 	local Limit
 	local LegitAura = {}
 	local Particles, Boxes = {}, {}
-	local anims, AnimDelay, AnimTween, armC0 = vape.Libraries.auraanims, tick()
-	local AttackRemote = {FireServer = function() end}
-	task.spawn(function()
-		pcall(function()
-			AttackRemote = bedwars.Client:Get(remotes.AttackEntity).instance
-		end)
-	end)
+	local anims, AnimTween, armC0 = vape.Libraries.auraanims
 
 	local function getAttackData()
+		if not entitylib.isAlive or not entitylib.character or not entitylib.character.RootPart then return false end
 		if Mouse.Enabled then
 			if not inputService:IsMouseButtonPressed(0) then return false end
 		end
@@ -9803,12 +9442,14 @@ run(function()
 		if not sword or not sword.tool then return false end
 
 		local meta = bedwars.ItemMeta[sword.tool.Name]
+		if not meta or not meta.sword then return false end
 		if Limit.Enabled then
-			if store.hand.toolType ~= 'sword' or bedwars.DaoController.chargingMaid then return false end
+			if not store.hand or store.hand.toolType ~= 'sword' or (bedwars.DaoController and bedwars.DaoController.chargingMaid) then return false end
 		end
 
 		if LegitAura.Enabled then
-			if (tick() - bedwars.SwordController.lastSwing) > 0.15 then return false end
+			local lastSwing = bedwars.SwordController and bedwars.SwordController.lastSwing
+			if not lastSwing or (tick() - lastSwing) > 0.15 then return false end
 		end
 
 		return sword, meta
@@ -9845,7 +9486,7 @@ run(function()
 					task.spawn(function()
 						local started = false
 						repeat
-							if Attacking then
+							if Attacking and not Swing.Enabled then
 								if not armC0 then
 									armC0 = gameCamera.Viewmodel.RightHand.RightWrist.C0
 								end
@@ -9880,7 +9521,6 @@ run(function()
 					end)
 				end
 
-				local swingCooldown = 0
 				repeat
 					local attacked, sword, meta = {}, getAttackData()
 					Attacking = false
@@ -9902,6 +9542,7 @@ run(function()
 							local localfacing = entitylib.character.RootPart.CFrame.LookVector * Vector3.new(1, 0, 1)
 
 							for _, v in plrs do
+								if not v.RootPart or not v.RootPart.Parent or not v.Character or not v.Character.PrimaryPart then continue end
 								local delta = (v.RootPart.Position - selfpos)
 								local angle = math.acos(localfacing:Dot((delta * Vector3.new(1, 0, 1)).Unit))
 								if angle > (math.rad(AngleSlider.Value) / 2) then continue end
@@ -9910,59 +9551,15 @@ run(function()
 									Entity = v,
 									Check = delta.Magnitude > AttackRange.Value and BoxSwingColor or BoxAttackColor
 								})
-								targetinfo.Targets[v] = tick() + 1
+								if targetinfo and targetinfo.Targets then targetinfo.Targets[v] = tick() + 1 end
 
 								if not Attacking then
 									Attacking = true
 									store.KillauraTarget = v
-									if not Swing.Enabled and AnimDelay < tick() and not LegitAura.Enabled then
-										AnimDelay = tick() + (meta.sword.respectAttackSpeedForEffects and meta.sword.attackSpeed or math.max(ChargeTime.Value, 0.11))
-										pcall(function() bedwars.SwordController:playSwordEffect(meta, false) end)
-										if meta.displayName:find(' Scythe') then
-											pcall(function() bedwars.ScytheController:playLocalAnimation() end)
-										end
-
-										if vape.ThreadFix then
-											setthreadidentity(8)
-										end
-									end
 								end
 
-								if delta.Magnitude > AttackRange.Value then continue end
-								if (tick() - swingCooldown) < math.max(ChargeTime.Value, 0.02) then continue end
-
-								local actualRoot = v.Character.PrimaryPart
-								if actualRoot then
-									if typeof(AttackRemote) ~= 'Instance' then
-										pcall(function()
-											AttackRemote = bedwars.Client:Get(remotes.AttackEntity).instance
-										end)
-									end
-									local dir = CFrame.lookAt(selfpos, actualRoot.Position).LookVector
-									local pos = selfpos + dir * math.max(delta.Magnitude - 14.399, 0)
-									swingCooldown = tick()
-									bedwars.SwordController.lastAttack = workspace:GetServerTimeNow()
-									store.attackReach = (delta.Magnitude * 100) // 1 / 100
-									store.attackReachUpdate = tick() + 1
-
-									if delta.Magnitude < 14.4 and ChargeTime.Value > 0.11 then
-										AnimDelay = tick()
-									end
-
-									AttackRemote:FireServer({
-										weapon = sword.tool,
-										chargedAttack = {chargeRatio = 0},
-										lastSwingServerTimeDelta = 0.5,
-										entityInstance = v.Character,
-										validate = {
-											raycast = {
-												cameraPosition = {value = pos},
-												cursorDirection = {value = dir}
-											},
-											targetPosition = {value = actualRoot.Position},
-											selfPosition = {value = pos}
-										}
-									})
+								if delta.Magnitude <= AttackRange.Value and not LegitAura.Enabled then
+									swingAuraSword(sword, meta, delta.Magnitude, ChargeTime.Value)
 								end
 							end
 						end
@@ -10013,7 +9610,7 @@ run(function()
 				end
 			end
 		end,
-		Tooltip = 'Attack players around you\nwithout aiming at them.'
+		Tooltip = 'Swing your equipped sword when a target is nearby.'
 	})
 	Targets = Killaura:CreateTargets({
 		Players = true,
@@ -10074,7 +9671,7 @@ run(function()
 		List = methods
 	})
 	Mouse = Killaura:CreateToggle({Name = 'Require mouse down'})
-	Swing = Killaura:CreateToggle({Name = 'No Swing'})
+	Swing = Killaura:CreateToggle({Name = 'No Swing', Tooltip = 'Hide the custom swing animation. The game controls the normal sword animation.'})
 	GUI = Killaura:CreateToggle({Name = 'GUI check'})
 	Killaura:CreateToggle({
 		Name = 'Show target',
@@ -10505,18 +10102,7 @@ run(function()
 							if not call then
 								error('remote "'..tostring(remoteName)..'" has no '..tostring(method or 'callable method'), 0)
 							end
-							if remoteName ~= 'SwordHit' then
-								return call(remote, ...)
-							end
-							-- the hub's SwordHit interceptor mutes any caller while an aura target is set, so mark ours as the active sender
-							local previous = store.kaSending
-							store.kaSending = true
-							local packed = table.pack(pcall(call, remote, ...))
-							store.kaSending = previous
-							if not packed[1] then
-								error(packed[2], 0)
-							end
-							return table.unpack(packed, 2, packed.n)
+							return call(remote, ...)
 						end,
 						GetRateLimit = function()
 							return rateLimit(remoteName)
