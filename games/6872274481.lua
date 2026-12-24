@@ -7615,7 +7615,7 @@ local function swingAuraSword(sword, meta, distance, requestedDelay)
 
 	local now = workspace:GetServerTimeNow()
 	local delay = math.max(weapon and weapon.attackSpeed or 0.3, requestedDelay, 0.02)
-	if now - lastAuraSwing < delay or now - (controller.lastAttack or 0) < delay then return false end
+	if now < lastAuraSwing + delay or now < (controller.lastAttack or 0) + delay then return false end
 	-- Reserve the slot before the call so a yielding or failed swing cannot be
 	-- retried by another target or the other module on the same frame.
 	lastAuraSwing = now
@@ -8914,27 +8914,21 @@ run(function()
 					end)
 				end
 
-				local _gatherCache = nil
-				local _gatherCacheTime = 0
+				local candidates, refreshAt = {}, 0
 				local function gatherTargets()
-					if _gatherCache and (tick() - _gatherCacheTime) < 0.05 then
-						return _gatherCache[1], _gatherCache[2]
+					local now = tick()
+					if now >= refreshAt then
+						candidates = entitylib.AllPosition({
+							Range = math.max(AttackRange.Value, SwingRange.Value),
+							Wallcheck = Targets.Walls.Enabled or nil,
+							Part = 'RootPart',
+							Players = Targets.Players.Enabled,
+							NPCs = Targets.NPCs.Enabled,
+							Sort = sortmethods[Sort.Value]
+						})
+						refreshAt = now + 0.05
 					end
-
-					local walls = Targets.Walls.Enabled or nil
-					local players = Targets.Players.Enabled
-					local npcs = Targets.NPCs.Enabled
-					local sort = sortmethods[Sort.Value]
-
-					local function buildList(range)
-						return entitylib.AllPosition({Range = range, Wallcheck = walls, Part = 'RootPart', Players = players, NPCs = npcs, Limit = 1, Sort = sort})
-					end
-
-					local attackPlrs = buildList(AttackRange.Value)
-					local swingPlrs = AttackRange.Value == SwingRange.Value and attackPlrs or buildList(SwingRange.Value)
-					_gatherCache = {swingPlrs, attackPlrs}
-					_gatherCacheTime = tick()
-					return swingPlrs, attackPlrs
+					return candidates
 				end
 
 				repeat
@@ -8977,38 +8971,25 @@ run(function()
 						local flatLV = entitylib.character.RootPart.CFrame.LookVector * Vector3.new(1, 0, 1)
 						local localfacing = flatLV.Magnitude > 0.001 and flatLV.Unit or entitylib.character.RootPart.CFrame.RightVector
 						local maxAngle = math.rad(AngleSlider.Value) / 2
-						local swingPlrs, attackPlrs = gatherTargets()
-
-						local function passesAngle(v)
-							if not v.RootPart or not v.RootPart.Parent or not entitylib.isVulnerable(v) then return false end
-							if AngleSlider.Value >= 360 then return true end
-							local flat = (v.RootPart.Position - selfpos) * Vector3.new(1, 0, 1)
-							if flat.Magnitude <= 1.0 then return true end
-							return math.acos(math.clamp(localfacing:Dot(flat.Unit), -1, 1)) <= maxAngle
-						end
-
-						local hasValidSwingTargets = false
-						local hasValidAttackTargets = false
-						local chosen = nil
-
-						for _, v in swingPlrs do
-							if passesAngle(v) then
-								hasValidSwingTargets = true
+						-- Recheck reach on every frame. The first sorted entity may still
+						-- be visible after knockback but no longer be in sword range.
+						local range = math.min(AttackRange.Value, meta.sword and meta.sword.attackRange or 14.4)
+						local shouldSwing, chosen = false, nil
+						for _, v in gatherTargets() do
+							if not v.RootPart or not v.RootPart.Parent or not v.Character or not v.Character.PrimaryPart then continue end
+							if not entitylib.isVulnerable(v) then continue end
+							local delta = v.Character.PrimaryPart.Position - selfpos
+							if AngleSlider.Value < 360 then
+								local flat = delta * Vector3.new(1, 0, 1)
+								if flat.Magnitude > 1 and math.acos(math.clamp(localfacing:Dot(flat.Unit), -1, 1)) > maxAngle then continue end
+							end
+							if delta.Magnitude <= SwingRange.Value then shouldSwing = true end
+							if delta.Magnitude <= range then
+								shouldSwing, chosen = true, v
 								break
 							end
 						end
-
-						for _, v in attackPlrs do
-							if passesAngle(v) then
-								hasValidAttackTargets = true
-								chosen = v
-								break
-							end
-						end
-
-						if hasValidSwingTargets or hasValidAttackTargets then
-							lastTargetTime = tick()
-						end
+						if shouldSwing then lastTargetTime = tick() end
 
 						if not chosen and Attacking then
 							Attacking = false
@@ -9016,7 +8997,6 @@ run(function()
 							store.KillauraTarget = nil
 						end
 
-						local shouldSwing = hasValidSwingTargets or hasValidAttackTargets
 						local isLegitAura = LegitAura and LegitAura.Enabled
 
 						if shouldSwing or isLegitAura then
@@ -9426,19 +9406,69 @@ run(function()
 	local Limit
 	local LegitAura = {}
 	local Particles, Boxes = {}, {}
-	local anims, AnimTween, armC0 = vape.Libraries.auraanims
+	local anims = vape.Libraries.auraanims
+	local session, activeAnimation, ownedTarget
+
+	-- Only touch the current viewmodel. Never patch the controller's functions.
+	local function stopAnimation()
+		local animation = activeAnimation
+		activeAnimation = nil
+		if not animation then return end
+		if animation.tween then animation.tween:Cancel() end
+		if animation.wrist.Parent then animation.wrist.C0 = animation.base end
+	end
+
+	local function animateSwing()
+		if not Animation.Enabled or Swing.Enabled then return end
+		local mode = AnimationMode.Value
+		local frames = anims[mode]
+		if mode == 'Random' then
+			frames = {{CFrame = CFrame.Angles(math.random() * 2 * math.pi, math.random() * 2 * math.pi, math.random() * 2 * math.pi), Time = 0.12}}
+		end
+		if not frames or #frames == 0 then return end
+		local model = gameCamera:FindFirstChild('Viewmodel')
+		local hand = model and model:FindFirstChild('RightHand')
+		local wrist = hand and hand:FindFirstChild('RightWrist')
+		if not wrist then return end
+		stopAnimation()
+		local animation = {wrist = wrist, base = wrist.C0}
+		activeAnimation = animation
+		task.spawn(function()
+			for i, frame in frames do
+				if activeAnimation ~= animation or not wrist.Parent then return end
+				local duration = frame.Time / math.max(AnimationSpeed.Value, 0.1)
+				if i == 1 and AnimationTween.Enabled then duration = 0.001 end
+				local tween = tweenService:Create(wrist, TweenInfo.new(duration, Enum.EasingStyle.Linear), {
+					C0 = animation.base * frame.CFrame
+				})
+				animation.tween = tween
+				tween:Play()
+				tween.Completed:Wait()
+			end
+			if activeAnimation == animation then stopAnimation() end
+		end)
+	end
+
+	local function clearTarget()
+		Attacking = false
+		if ownedTarget and store.KillauraTarget == ownedTarget then store.KillauraTarget = nil end
+		ownedTarget = nil
+	end
 
 	local function getAttackData()
 		if not entitylib.isAlive or not entitylib.character or not entitylib.character.RootPart then return false end
 		if Mouse.Enabled then
-			if not inputService:IsMouseButtonPressed(0) then return false end
+			if not inputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton1) then return false end
 		end
 
 		if GUI.Enabled then
 			if bedwars.AppController:isLayerOpen(bedwars.UILayers.MAIN) then return false end
 		end
 
-		local sword = Limit.Enabled and store.hand or store.tools.sword
+		local sword = store.hand
+		if not Limit.Enabled and (not sword or sword.toolType ~= 'sword' or not sword.tool) then
+			sword = store.tools.sword
+		end
 		if not sword or not sword.tool then return false end
 
 		local meta = bedwars.ItemMeta[sword.tool.Name]
@@ -9459,72 +9489,16 @@ run(function()
 		Name = 'grandkillaura',
 		Function = function(callback)
 			if callback then
-				if inputService.TouchEnabled then
-					pcall(function()
-						lplr.PlayerGui.MobileUI['2'].Visible = Limit.Enabled
-					end)
-				end
-
-				if Animation.Enabled and not (identifyexecutor and table.find({'Argon', 'Delta','Codex','Krampus','Solara','Xeno'}, ({identifyexecutor()})[1])) then
-					local fake = {
-						Controllers = {
-							ViewmodelController = {
-								isVisible = function()
-									return not Attacking
-								end,
-								playAnimation = function(...)
-									if not Attacking then
-										bedwars.ViewmodelController:playAnimation(select(2, ...))
-									end
-								end
-							}
-						}
-					}
-					pcall(function() debug.setupvalue(oldSwing or bedwars.SwordController.playSwordEffect, 6, fake) end)
-					pcall(function() debug.setupvalue(bedwars.ScytheController.playLocalAnimation, 3, fake) end)
-
-					task.spawn(function()
-						local started = false
-						repeat
-							if Attacking and not Swing.Enabled then
-								if not armC0 then
-									armC0 = gameCamera.Viewmodel.RightHand.RightWrist.C0
-								end
-								local first = not started
-								started = true
-
-								if AnimationMode.Value == 'Random' then
-									anims.Random = {{CFrame = CFrame.Angles(math.rad(math.random(1, 360)), math.rad(math.random(1, 360)), math.rad(math.random(1, 360))), Time = 0.12}}
-								end
-
-								for _, v in anims[AnimationMode.Value] do
-									AnimTween = tweenService:Create(gameCamera.Viewmodel.RightHand.RightWrist, TweenInfo.new(first and (AnimationTween.Enabled and 0.001 or 0.1) or v.Time / AnimationSpeed.Value, Enum.EasingStyle.Linear), {
-										C0 = armC0 * v.CFrame
-									})
-									AnimTween:Play()
-									AnimTween.Completed:Wait()
-									first = false
-									if (not Killaura.Enabled) or (not Attacking) then break end
-								end
-							elseif started then
-								started = false
-								AnimTween = tweenService:Create(gameCamera.Viewmodel.RightHand.RightWrist, TweenInfo.new(AnimationTween.Enabled and 0.001 or 0.3, Enum.EasingStyle.Exponential), {
-									C0 = armC0
-								})
-								AnimTween:Play()
-							end
-
-							if not started then
-								task.wait(1 / UpdateRate.Value)
-							end
-						until (not Killaura.Enabled) or (not Animation.Enabled)
-					end)
-				end
-
+				local current = {}
+				session = current
+				local controller = bedwars.SwordController
+				local previousSwing = controller and controller.lastSwing
+				local previousAttack = controller and controller.lastAttack
+				local nextEquip = 0
 				repeat
 					local attacked, sword, meta = {}, getAttackData()
-					Attacking = false
-					store.KillauraTarget = nil
+					clearTarget()
+					local swingDistance
 					if sword then
 						local plrs = entitylib.AllPosition({
 							Range = SwingRange.Value,
@@ -9537,7 +9511,7 @@ run(function()
 						})
 
 						if #plrs > 0 then
-							switchItem(sword.tool, 0)
+							local range = math.min(AttackRange.Value, meta.sword.attackRange or 14.4)
 							local selfpos = entitylib.character.RootPart.Position
 							local localfacing = entitylib.character.RootPart.CFrame.LookVector * Vector3.new(1, 0, 1)
 
@@ -9549,21 +9523,52 @@ run(function()
 
 								table.insert(attacked, {
 									Entity = v,
-									Check = delta.Magnitude > AttackRange.Value and BoxSwingColor or BoxAttackColor
+									Check = delta.Magnitude > range and BoxSwingColor or BoxAttackColor
 								})
 								if targetinfo and targetinfo.Targets then targetinfo.Targets[v] = tick() + 1 end
 
-								if not Attacking then
-									Attacking = true
-									store.KillauraTarget = v
-								end
-
-								if delta.Magnitude <= AttackRange.Value and not LegitAura.Enabled then
-									swingAuraSword(sword, meta, delta.Magnitude, ChargeTime.Value)
+								if not swingDistance and delta.Magnitude <= range then
+									ownedTarget = v
+									swingDistance = delta.Magnitude
 								end
 							end
 						end
 					end
+
+					if ownedTarget then
+						store.KillauraTarget = ownedTarget
+						Attacking = true
+						if Face.Enabled then
+							local root = entitylib.character.RootPart
+							local pos = ownedTarget.RootPart.Position
+							root.CFrame = CFrame.lookAt(root.Position, Vector3.new(pos.X, root.Position.Y + 0.001, pos.Z))
+						end
+						if not LegitAura.Enabled then
+							local held = liveHandTool() or (store.hand and store.hand.tool)
+							if held ~= sword.tool then
+								local pending = store._equipPending and tick() - (store._equipSince or 0) < 0.5
+								if not Limit.Enabled and tick() >= nextEquip and not pending then
+									nextEquip = tick() + 0.5
+									switchItem(sword.tool, 0)
+								end
+							elseif store.hand and store.hand.tool == held then
+								swingAuraSword(sword, meta, swingDistance, ChargeTime.Value)
+							end
+						end
+					end
+					if session ~= current then return end
+
+					-- A target alone is not evidence of a swing. Observe native timestamps
+					-- for both manual and automatic input without writing either one.
+					controller = bedwars.SwordController
+					local swing = controller and controller.lastSwing
+					local attack = controller and controller.lastAttack
+					if not Attacking or not controller or controller.disableSwingState or Swing.Enabled then
+						stopAnimation()
+					elseif (swing and swing ~= previousSwing) or (attack and attack ~= previousAttack) then
+						animateSwing()
+					end
+					previousSwing, previousAttack = swing, attack
 
 					for i, v in Boxes do
 						v.Adornee = attacked[i] and attacked[i].Entity.RootPart or nil
@@ -9578,35 +9583,17 @@ run(function()
 						v.Parent = attacked[i] and gameCamera or nil
 					end
 
-					if Face.Enabled and attacked[1] then
-						local vec = attacked[1].Entity.RootPart.Position * Vector3.new(1, 0, 1)
-						entitylib.character.RootPart.CFrame = CFrame.lookAt(entitylib.character.RootPart.Position, Vector3.new(vec.X, entitylib.character.RootPart.Position.Y + 0.001, vec.Z))
-					end
-
-					--#attacked > 0 and #attacked * 0.02 or
 					task.wait(1 / UpdateRate.Value)
-				until not Killaura.Enabled
+				until session ~= current or not Killaura.Enabled
 			else
-				store.KillauraTarget = nil
+				session = nil
+				clearTarget()
+				stopAnimation()
 				for _, v in Boxes do
 					v.Adornee = nil
 				end
 				for _, v in Particles do
 					v.Parent = nil
-				end
-				if inputService.TouchEnabled then
-					pcall(function()
-						lplr.PlayerGui.MobileUI['2'].Visible = true
-					end)
-				end
-				pcall(function() debug.setupvalue(oldSwing or bedwars.SwordController.playSwordEffect, 6, bedwars.Knit) end)
-				pcall(function() debug.setupvalue(bedwars.ScytheController.playLocalAnimation, 3, bedwars.Knit) end)
-				Attacking = false
-				if armC0 then
-					AnimTween = tweenService:Create(gameCamera.Viewmodel.RightHand.RightWrist, TweenInfo.new(AnimationTween.Enabled and 0.001 or 0.3, Enum.EasingStyle.Exponential), {
-						C0 = armC0
-					})
-					AnimTween:Play()
 				end
 			end
 		end,
@@ -9644,8 +9631,9 @@ run(function()
 		Name = 'Swing time',
 		Min = 0,
 		Max = 0.5,
-		Default = 0.42,
-		Decimal = 100
+		Default = 0,
+		Decimal = 100,
+		Tooltip = 'Zero follows the sword cooldown. Higher values set a minimum time between swings.'
 	})
 	AngleSlider = Killaura:CreateSlider({
 		Name = 'Max angle',
@@ -9810,10 +9798,7 @@ run(function()
 			AnimationMode.Object.Visible = callback
 			AnimationTween.Object.Visible = callback
 			AnimationSpeed.Object.Visible = callback
-			if Killaura.Enabled then
-				Killaura:Toggle()
-				Killaura:Toggle()
-			end
+			if not callback then stopAnimation() end
 		end
 	})
 	local animnames = {}
@@ -9828,7 +9813,7 @@ run(function()
 	})
 	AnimationSpeed = Killaura:CreateSlider({
 		Name = 'Animation Speed',
-		Min = 0,
+		Min = 0.1,
 		Max = 2,
 		Default = 1,
 		Decimal = 10,
@@ -9842,13 +9827,6 @@ run(function()
 	})
 	Limit = Killaura:CreateToggle({
 		Name = 'Limit to items',
-		Function = function(callback)
-			if inputService.TouchEnabled and Killaura.Enabled then
-				pcall(function()
-					lplr.PlayerGui.MobileUI['2'].Visible = callback
-				end)
-			end
-		end,
 		Tooltip = 'Only attacks when the sword is held'
 	})
 	LegitAura = Killaura:CreateToggle({
