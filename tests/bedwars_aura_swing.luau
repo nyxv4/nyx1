@@ -9,7 +9,7 @@ local _, first = assert(source:find("\nend)\n", before, true))
 local last = assert(source:find("-- CatVape compatibility", first, true))
 local code = source:sub(hook, hookEnd - 1) .. source:sub(first + 1, last - 1)
 local function noop() end
-local function exercise(names, cooldown)
+local function exercise(names, cooldown, baseCooldown)
 	cooldown = cooldown or 0.3
 	local now, attempts, swings, warnings = 100, 0, 0, 0
 	local function clock() return now end
@@ -33,7 +33,7 @@ local function exercise(names, cooldown)
 		end
 	end
 	local function option(module, opts)
-		local value = {Enabled = opts.Default == true, Value = opts.Default or (opts.List and opts.List[1]), Object = {}, callback = opts.Function}
+		local value = {Enabled = opts.Default == true, Value = opts.Default or (opts.List and opts.List[1]), Object = {}, callback = opts.Function, Max = opts.Max}
 		module.options[opts.Name] = value
 		return value
 	end
@@ -60,6 +60,11 @@ local function exercise(names, cooldown)
 		forwarded += 1
 		return request
 	end
+	local swingListener, disconnect
+	local swingEvent = {connect = function(_, callback)
+		swingListener = callback
+		return {Destroy = function() swingListener = nil end}
+	end}
 	local fail = false
 	function controller:swingSwordAtMouse()
 		attempts += 1
@@ -68,6 +73,11 @@ local function exercise(names, cooldown)
 		local request = {validate = {selfPosition = {value = root.Position}, targetPosition = {value = other.Position}}}
 		assert(client:Get("SwordHit"):SendToServer(request) == request, "controller hit swallowed")
 		self.lastAttack, self.lastSwing = now, now
+		if swingListener then
+			local event = {swordType = sword.tool.Name, attackSpeed = cooldown}
+			swingListener(event)
+			assert(event.attackSpeed == cooldown, "changed the game's swing event")
+		end
 		swings += 1
 	end
 	local function inactive() return {} end
@@ -87,10 +97,14 @@ local function exercise(names, cooldown)
 			Completed = {Wait = coroutine.yield}
 		}
 	end
-	ent.AllPosition = function() scans += 1 return {target} end
+	ent.AllPosition = function(query)
+		scans += 1
+		if (other.Position - root.Position).Magnitude > query.Range then return {} end
+		return {target}
+	end
 	local env = {
 		Client = client, OldGet = function() return {SendToServer = forward} end, Reach = {}, HitBoxes = {},
-		vape = {Categories = {Blatant = {CreateModule = create}}, Libraries = {auraanims = {Normal = {{Time = 0.1, CFrame = r.CFrame.new(1, 0, 0)}}}}},
+		vape = {Clean = function(_, f) disconnect = f end, Categories = {Blatant = {CreateModule = create}}, Libraries = {auraanims = {Normal = {{Time = 0.1, CFrame = r.CFrame.new(1, 0, 0)}}}}},
 		task = {spawn = spawn, wait = coroutine.yield, defer = spawn, cancel = function(t) threads[t] = nil end},
 		run = function(f) f() end, tick = clock, os = {clock = clock}, workspace = {GetServerTimeNow = clock},
 		runService = {Heartbeat = {Wait = coroutine.yield}}, inputService = {TouchEnabled = grandOnly, IsMouseButtonPressed = function(_, key)
@@ -103,26 +117,53 @@ local function exercise(names, cooldown)
 		liveHandTool = function() return store.hand and store.hand.tool end,
 		getgenv = function() return globals end, remotes = {},
 		lplr = {PlayerGui = {MobileUI = {["2"] = mobileButton}}, GetAttribute = noop, Character = {PrimaryPart = root, GetAttribute = noop, FindFirstChild = noop}},
-		bedwars = {SwordController = controller, ItemMeta = {wood_sword = {displayName = "Sword", sword = {attackSpeed = cooldown, attackRange = 14}}},
+		bedwars = {ClientSyncEvents = {SwordSwing = swingEvent}, SwordController = controller, ItemMeta = {wood_sword = {displayName = "Sword", sword = {attackSpeed = baseCooldown or cooldown, attackRange = 14}}},
 			Client = {GetNamespace = noop, Get = inactive}},
 		Vector3 = r.Vector3, CFrame = r.CFrame, Enum = r.Enum, RaycastParams = {new = inactive},
 		replicatedStorage = {WaitForChild = function(self) return self end, FindFirstChild = noop},
 		warn = function(message) assert(message:find("temporary controller failure", 1, true), message) warnings += 1 end
 	}
 	luau.load(code, {environment = env})()
-	if grandOnly then
+	if #names == 1 then
 		-- Count controller calls separately from damage. No server is involved.
 		controller.lastAttack = 0
-		local grand = modules.grandkillaura
-		grand.Enabled = true
-		spawn(grand.callback, true)
+		local module = modules[names[1]]
+		module.Enabled = true
+		spawn(module.callback, true)
 		advance(599)
 		local limit = math.ceil(10 / cooldown)
-		print("10s native swing count", cooldown, swings)
+		print(names[1], "10s, base", baseCooldown or cooldown, "live", cooldown, "swings", swings)
 		assert(swings == limit and forwarded == swings, "unexpected swing pacing")
-		grand.Enabled = false
-		grand.callback(false)
-		if cooldown ~= 0.3 then return end
+		if baseCooldown then
+			-- A replacement of the same sword type must use its own cooldown.
+			sword.tool = {Name = "wood_sword", Parent = true}
+			cooldown = baseCooldown
+			controller.lastAttack = now
+			local atSwap = swings
+			advance(17)
+			assert(swings == atSwap and warnings == 0, "new tool inherited the old swing interval")
+			advance(2)
+			assert(swings == atSwap + 1, "swing did not resume on replacement sword")
+			-- A later unmodified event restores the base interval. Canceled and
+			-- invalid events must not replace it.
+			swingListener({swordType = "wood_sword", attackSpeed = 0.28})
+			swingListener({swordType = "wood_sword", attackSpeed = cooldown})
+			swingListener({swordType = "wood_sword", attackSpeed = 0.1, isCancelled = function() return true end})
+			swingListener({swordType = "wood_sword", attackSpeed = 0})
+			swingListener({swordType = "different_sword", attackSpeed = 0.1})
+			controller.lastAttack = now
+			advance(17)
+			assert(swings == atSwap + 1 and warnings == 0, "stale bonus or invalid event changed pacing")
+			advance(2)
+			assert(swings == atSwap + 2, "return to base speed stalled")
+		end
+		module.Enabled = false
+		module.callback(false)
+		if baseCooldown then
+			if disconnect then disconnect() end
+			assert(not swingListener, "swing listener leaked after unload")
+			return
+		end
 		advance(60)
 		controller.lastAttack = now - 0.1
 		swings, attempts, forwarded = 0, 0, 0
@@ -155,6 +196,43 @@ local function exercise(names, cooldown)
 	other.Position = r.Vector3.new(0, 0, -17)
 	advance(60)
 	assert(swings == count, "outside weapon reach")
+	-- A 2-stud-wide root faces sideways. Its near edge is exactly at
+	-- weapon reach, even though its center is one stud farther away.
+	if #names == 1 then
+		local module = modules[names[1]]
+		local range, swing = module.options["Attack range"], module.options["Swing range"]
+		local oldRange, oldSwing = range.Value, swing.Value
+		swing.Value, range.Value = 8, 16
+		other.Size = r.Vector3.new(2, 2, 1)
+		other.Position = r.Vector3.new(15, 0, 0)
+		other.CFrame = r.CFrame.new(other.Position)
+		advance(60)
+		assert(swings > count, "missed a target touching the edge of reach")
+		count = swings
+		other.CFrame = r.CFrame.new(other.Position) * r.CFrame.Angles(0, math.pi / 2, 0)
+		advance(60)
+		assert(swings == count, "ignored rotation of the target")
+		other.CFrame = r.CFrame.new(other.Position)
+		range.Value = 13
+		advance(60)
+		assert(swings == count, "ignored the user range setting")
+		assert(range.Max >= 24 and swing.Max >= 24, "range slider capped below requested distance")
+		range.Value, swing.Value = 24, 18
+		local weapon = env.bedwars.ItemMeta.wood_sword.sword
+		other.Position = r.Vector3.new(20, 0, 0)
+		other.CFrame = r.CFrame.new(other.Position)
+		advance(60)
+		assert(swings == count, "increased slider overrode the weapon's reach")
+		weapon.attackRange = 20
+		advance(60)
+		assert(swings > count and store.KillauraTarget == target, "20-stud weapon stopped at 18 studs")
+		count = swings
+		weapon.attackRange = 14
+		advance(60)
+		assert(swings == count, "stale long reach after weapon change")
+		range.Value, swing.Value = oldRange, oldSwing
+		other.CFrame, other.Size = nil, nil
+	end
 	other.Position = r.Vector3.new(0, 0, -5)
 	ent.isAlive, ent.character = false, nil
 	advance(30)
@@ -175,10 +253,12 @@ local function exercise(names, cooldown)
 	end
 	advance(60)
 	assert(swings >= count + 2, "did not resume after re-enable")
-	if #names == 1 and names[1] == "Killaura" then
+	if #names == 1 then
+		if grandOnly then modules.grandkillaura.options["Max targets"].Value = 1 end
 		-- After knockback the cursor can stay on an entity beyond weapon reach.
 		local farRoot = {Position = r.Vector3.new(0, 0, -17), Parent = true}
 		local far = {RootPart = farRoot, Character = {PrimaryPart = farRoot, Parent = true}, Health = 100}
+		local originalQuery = ent.AllPosition
 		ent.AllPosition = function(query)
 			if query.Range >= 17 then
 				return query.Limit == 1 and {far} or {far, target}
@@ -188,6 +268,7 @@ local function exercise(names, cooldown)
 		local previous = swings
 		advance(120)
 		assert(swings >= previous + 5 and store.KillauraTarget == target, "unreachable target blocked follow-up swings")
+		ent.AllPosition = originalQuery
 	end
 	if grandOnly then
 		local grand = modules.grandkillaura
@@ -245,5 +326,6 @@ local function exercise(names, cooldown)
 end
 exercise({"Killaura"})
 exercise({"grandkillaura"})
-exercise({"grandkillaura"}, 0.28)
+exercise({"Killaura"}, 0.28, 0.3)
+exercise({"grandkillaura"}, 0.28, 0.3)
 exercise({"Killaura", "grandkillaura"})

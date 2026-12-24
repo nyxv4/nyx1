@@ -7606,15 +7606,60 @@ end)
 -- Both auras use the same equipped sword. Let the controller handle hit detection,
 -- swing events and its own timestamps, including swings started by the player.
 local lastAuraSwing, lastAuraWarning = -math.huge, -math.huge
-local function swingAuraSword(sword, meta, distance, requestedDelay)
+-- The controller reports the current cooldown, which can differ from the
+-- inventory base value. Only use a fresh observation from this equipped tool.
+local swingSample = {}
+run(function()
+	local signal = bedwars.ClientSyncEvents and bedwars.ClientSyncEvents.SwordSwing
+	if not signal or type(signal.connect) ~= 'function' then return end
+	local connection = signal:connect(function(event)
+		local tool = liveHandTool() or (store.hand and store.hand.tool)
+		if not event or not tool or event.swordType ~= tool.Name then return end
+		if event.isCancelled and event:isCancelled() then return end
+		local speed = event.attackSpeed
+		if type(speed) ~= 'number' or not (speed > 0 and speed < math.huge) then return end
+		swingSample.tool = tool
+		swingSample.character = lplr.Character
+		swingSample.delay = speed
+		swingSample.time = workspace:GetServerTimeNow()
+	end)
+	vape:Clean(function()
+		if connection.Destroy then connection:Destroy()
+		elseif connection.Disconnect then connection:Disconnect()
+		else connection:disconnect() end
+		table.clear(swingSample)
+	end)
+end)
+
+-- The attack slider limits which centers to consider. For weapon reach,
+-- measure to the nearest point of the real oriented root, without padding.
+local function withinSwordReach(origin, root, weapon, maxDistance)
+	local distance = (root.Position - origin).Magnitude
+	if distance > maxDistance then return false end
+	local reach = weapon and weapon.attackRange or 14.4
+	if distance <= reach then return true end
+	if not root.Size or not root.CFrame then return false end
+	local point = root.CFrame:PointToObjectSpace(origin)
+	local half = root.Size * 0.5
+	local closest = Vector3.new(
+		math.clamp(point.X, -half.X, half.X),
+		math.clamp(point.Y, -half.Y, half.Y),
+		math.clamp(point.Z, -half.Z, half.Z)
+	)
+	return (point - closest).Magnitude <= reach
+end
+
+local function swingAuraSword(sword, meta, requestedDelay)
 	local controller = bedwars.SwordController
 	if not controller or controller.disableSwingState or not controller.swingSwordAtMouse then return false end
 	if not sword.tool or (liveHandTool() or (store.hand and store.hand.tool)) ~= sword.tool then return false end
-	local weapon = meta.sword
-	if distance > (weapon and weapon.attackRange or 14.4) then return false end
-
 	local now = workspace:GetServerTimeNow()
-	local delay = math.max(weapon and weapon.attackSpeed or 0.3, requestedDelay, 0.02)
+	local cooldown = meta.sword and meta.sword.attackSpeed or 0.3
+	if swingSample.tool == sword.tool and swingSample.character == lplr.Character
+		and now >= swingSample.time and now - swingSample.time <= math.max(1, swingSample.delay) then
+		cooldown = swingSample.delay
+	end
+	local delay = math.max(cooldown, requestedDelay, 0.02)
 	if now < lastAuraSwing + delay or now < (controller.lastAttack or 0) + delay then return false end
 	-- Reserve the slot before the call so a yielding or failed swing cannot be
 	-- retried by another target or the other module on the same frame.
@@ -8819,10 +8864,6 @@ run(function()
 		end
 		
 		local tchar = v.Character
-		local selfPos = entitylib.character.RootPart.Position
-		local targetPos = tchar.PrimaryPart.Position
-		local dist = (targetPos - selfPos).Magnitude
-		if dist > AttackRange.Value then return false end
 
 		if AirHit and AirHit.Enabled and AirHitsChance and AirHitsChance.Value < 100 then
 			local hum = tchar:FindFirstChildOfClass('Humanoid')
@@ -8850,7 +8891,7 @@ run(function()
 
 		local delay = getAttackDelay(meta)
 		if SwingTime.Enabled then delay = math.max(delay, SwingTimeSlider.Value) end
-		if swingAuraSword(sword, meta, dist, delay) then
+		if swingAuraSword(sword, meta, delay) then
 			lastAttackTime = tick()
 		end
 	end
@@ -8973,18 +9014,17 @@ run(function()
 						local maxAngle = math.rad(AngleSlider.Value) / 2
 						-- Recheck reach on every frame. The first sorted entity may still
 						-- be visible after knockback but no longer be in sword range.
-						local range = math.min(AttackRange.Value, meta.sword and meta.sword.attackRange or 14.4)
 						local shouldSwing, chosen = false, nil
 						for _, v in gatherTargets() do
 							if not v.RootPart or not v.RootPart.Parent or not v.Character or not v.Character.PrimaryPart then continue end
 							if not entitylib.isVulnerable(v) then continue end
-							local delta = v.Character.PrimaryPart.Position - selfpos
+							local delta = v.RootPart.Position - selfpos
 							if AngleSlider.Value < 360 then
 								local flat = delta * Vector3.new(1, 0, 1)
 								if flat.Magnitude > 1 and math.acos(math.clamp(localfacing:Dot(flat.Unit), -1, 1)) > maxAngle then continue end
 							end
 							if delta.Magnitude <= SwingRange.Value then shouldSwing = true end
-							if delta.Magnitude <= range then
+							if withinSwordReach(selfpos, v.RootPart, meta.sword, AttackRange.Value) then
 								shouldSwing, chosen = true, v
 								break
 							end
@@ -9075,10 +9115,11 @@ run(function()
 	})
 	AttackRange = Killaura:CreateSlider({
 		Name = 'Attack range',
-			Min = 1,
-			Max = 22,
-			Default = 22,
-			Suffix = function(val) return val == 1 and 'stud' or 'studs' end
+		Min = 1,
+		Max = 40,
+		Default = 22,
+		Tooltip = 'Search distance in studs. Actual hits depend on the equipped weapon.',
+		Suffix = function(val) return val == 1 and 'stud' or 'studs' end
 	})
 	AngleSlider = Killaura:CreateSlider({
 		Name = 'Max angle',
@@ -9498,43 +9539,51 @@ run(function()
 				repeat
 					local attacked, sword, meta = {}, getAttackData()
 					clearTarget()
-					local swingDistance
 					if sword then
 						local plrs = entitylib.AllPosition({
-							Range = SwingRange.Value,
+							Range = math.max(SwingRange.Value, AttackRange.Value),
 							Wallcheck = Targets.Walls.Enabled or nil,
 							Part = 'RootPart',
 							Players = Targets.Players.Enabled,
 							NPCs = Targets.NPCs.Enabled,
-							Limit = MaxTargets.Value,
 							Sort = sortmethods[Sort.Value]
 						})
 
 						if #plrs > 0 then
-							local range = math.min(AttackRange.Value, meta.sword.attackRange or 14.4)
 							local selfpos = entitylib.character.RootPart.Position
 							local localfacing = entitylib.character.RootPart.CFrame.LookVector * Vector3.new(1, 0, 1)
 
 							for _, v in plrs do
 								if not v.RootPart or not v.RootPart.Parent or not v.Character or not v.Character.PrimaryPart then continue end
 								local delta = (v.RootPart.Position - selfpos)
-								local angle = math.acos(localfacing:Dot((delta * Vector3.new(1, 0, 1)).Unit))
-								if angle > (math.rad(AngleSlider.Value) / 2) then continue end
-
-								table.insert(attacked, {
-									Entity = v,
-									Check = delta.Magnitude > range and BoxSwingColor or BoxAttackColor
-								})
-								if targetinfo and targetinfo.Targets then targetinfo.Targets[v] = tick() + 1 end
-
-								if not swingDistance and delta.Magnitude <= range then
-									ownedTarget = v
-									swingDistance = delta.Magnitude
+								local flat = delta * Vector3.new(1, 0, 1)
+								if AngleSlider.Value < 360 and flat.Magnitude > 0.001 and localfacing.Magnitude > 0.001 then
+									local angle = math.acos(math.clamp(localfacing.Unit:Dot(flat.Unit), -1, 1))
+									if angle > math.rad(AngleSlider.Value) / 2 then continue end
 								end
+
+								local inReach = withinSwordReach(selfpos, v.RootPart, meta.sword, AttackRange.Value)
+								if not inReach and delta.Magnitude > SwingRange.Value then continue end
+								-- A swing-only highlight must not fill the last available slot
+								-- before the first reachable target has been considered.
+								if inReach and not ownedTarget then
+									ownedTarget = v
+									if #attacked == MaxTargets.Value then table.remove(attacked) end
+								end
+								if #attacked < MaxTargets.Value then
+									table.insert(attacked, {
+										Entity = v,
+										Check = inReach and BoxAttackColor or BoxSwingColor
+									})
+								end
+								if ownedTarget and #attacked >= MaxTargets.Value then break end
 							end
 						end
 					end
 
+					if targetinfo and targetinfo.Targets then
+						for _, entry in attacked do targetinfo.Targets[entry.Entity] = tick() + 1 end
+					end
 					if ownedTarget then
 						store.KillauraTarget = ownedTarget
 						Attacking = true
@@ -9552,7 +9601,7 @@ run(function()
 									switchItem(sword.tool, 0)
 								end
 							elseif store.hand and store.hand.tool == held then
-								swingAuraSword(sword, meta, swingDistance, ChargeTime.Value)
+								swingAuraSword(sword, meta, ChargeTime.Value)
 							end
 						end
 					end
@@ -9612,7 +9661,7 @@ run(function()
 	SwingRange = Killaura:CreateSlider({
 		Name = 'Swing range',
 		Min = 1,
-		Max = 18,
+		Max = 40,
 		Default = 18,
 		Suffix = function(val)
 			return val == 1 and 'stud' or 'studs'
@@ -9621,8 +9670,9 @@ run(function()
 	AttackRange = Killaura:CreateSlider({
 		Name = 'Attack range',
 		Min = 1,
-		Max = 18,
-		Default = 18,
+		Max = 40,
+		Default = 22,
+		Tooltip = 'Search distance in studs. Actual hits depend on the equipped weapon.',
 		Suffix = function(val)
 			return val == 1 and 'stud' or 'studs'
 		end
