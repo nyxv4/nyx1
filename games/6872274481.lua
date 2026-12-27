@@ -7604,72 +7604,1410 @@ run(function()
 end)
 
 -- Both auras share one sword cooldown with the swings started by the player.
-local lastAuraSwing, lastAuraWarning = -math.huge, -math.huge
--- The controller reports the current cooldown, which can differ from the
--- inventory base value. Only use a fresh observation from this equipped tool.
-local swingSample = {}
-local swordInput = {retryAfter = 0, anchor = -math.huge}
--- Server hit window per weapon speed. A stock 0.3 sword lands 36 hits in 10s at 0.2855.
-local swordSpacing = {[0.21] = 0.229, [0.25] = 0.249, [0.3] = 0.2855, [0.35] = 0.345, [0.4] = 0.341, [0.6] = 0.63}
-function swordInput.spacing(base, live)
-	local delay = (swordSpacing[base] or base + 0.03) * live / base
-	if swordInput.adjuster and swordInput.adjuster.Enabled then
-		delay = math.max(delay, 9.99 / math.max(swordInput.rate.Value - 1, 1))
+-- Both auras share one sword cooldown with the swings started by the player.
+-- Both auras share one sword cooldown with the swings started by the player.
+-- The Cover scheduler learns the server's accepted-hit window from damage
+-- receipts and paces every send onto it, pairing a copy one tick later when
+-- the window is uncertain. This is what holds 36 hits per 10s on high ping.
+local swordTick = 1 / 60
+local swordPing = {Median = 0, Jitter = 0, Limit = nil, Pending = nil, Samples = {}, Streak = 0, Began = 0, Back = 0}
+task.spawn(function()
+	local scratch = {}
+	local function pingServer()
+		local service = game:GetService('RobloxReplicatedStorage')
+		local remote = service and service:FindFirstChild('GetServerVersion')
+		if remote then remote:InvokeServer() end
 	end
-	return delay
+	while true do
+		local began = os.clock()
+		swordPing.Pending = began
+		local ok = pcall(pingServer)
+		local back = os.clock()
+		local rtt = back - began
+		swordPing.Pending = nil
+		if ok and began > swordPing.Began then
+			swordPing.Began, swordPing.Back = began, back
+		end
+		if ok then
+			if swordPing.Limit and rtt > swordPing.Limit then
+				swordPing.Streak += 1
+				if swordPing.Streak >= 10 then
+					table.clear(swordPing.Samples)
+					swordPing.Streak, swordPing.Limit = 0, nil
+				end
+			else
+				swordPing.Streak = 0
+				table.insert(swordPing.Samples, rtt)
+				if #swordPing.Samples > 60 then table.remove(swordPing.Samples, 1) end
+			end
+			local count = #swordPing.Samples
+			if count > 0 then
+				table.clear(scratch)
+				for i = 1, count do scratch[i] = swordPing.Samples[i] end
+				table.sort(scratch)
+				swordPing.Median = scratch[(count + 1) // 2]
+				swordPing.Jitter = scratch[math.ceil(count * 0.9)] - swordPing.Median
+				swordPing.Limit = count >= 20 and swordPing.Median + math.max(0.03, swordPing.Jitter * 3) or nil
+			end
+		end
+		task.wait(ok and math.max(0.1 - rtt, 0) or 1)
+	end
+end)
+function swordPing.Witness()
+	local began = os.clock()
+	local ok = pcall(function()
+		local service = game:GetService('RobloxReplicatedStorage')
+		local remote = service and service:FindFirstChild('GetServerVersion')
+		if remote then remote:InvokeServer() end
+	end)
+	if ok and began > swordPing.Began then
+		swordPing.Began, swordPing.Back = began, os.clock()
+	end
+end
+function swordPing.Get()
+	local age = swordPing.Pending and os.clock() - swordPing.Pending or 0
+	return math.max(swordPing.Median, age), swordPing.Limit ~= nil and age > swordPing.Limit
+end
+
+local swordConfig = {
+	Stock = 0.3,
+	Tolerance = 0.019,
+	Margin = 0.03,
+	Correction = (0.017999999225139618 / 10) + 0.013412,
+	Budget = 0.2,
+	Floors = {Arrival = 0.2747, Gap = 0.2915, Hit = 0.285},
+	Safe = {Spacing = 0.296, Floor = 0.296},
+	High = {Spacing = 0.2925, Floor = 0.2925},
+	Weapons = {[0.21] = 0.229, [0.25] = 0.249, [0.28] = 0.278, [0.32] = 0.316, [0.35] = 0.345, [0.4] = 0.341, [0.6] = 0.63},
+	Fixed = {},
+	Cover = {Tick = 1 / 60, Stride = 17, Ring = 12, Lost = 1.5, Wait = 2, Settle = 20, Blend = 0.2,
+		Off = 0.25, OffTime = 0.003, Strays = 3, InitCut = 0.003, MinLead = 0.002, Margin = 0.003,
+		ColdMargin = 0.006, MarginUp = 0.001, MarginCap = 0.006, MarginHold = 600, MarginDown = 0.00025,
+		Up = 0.0003, Down = 0.0015, ColdDown = 0.006, ColdStep = 0.003, LateStreak = 3, PingMargin = 0.035,
+		SlowFrame = 0.02, SlowSpin = 0.06, PingMarginCap = 0.007, ColdProbeEvery = 3, ProbeEvery = 12,
+		ProbeGap = 0.008, ProbeTokens = 48, PairTokens = 28, PairHits = 6, RefusePairs = 3,
+		RefuseDrop = 0.003, LooseDrop = 0.001, Reseed = 2, SeedGap = 0.1, SeedSlow = 4,
+		PairDrop = 0.008, SeenRing = 12, SeenInset = 0.003, SeenTop = 0.001, SeenSlack = 0.004,
+		CopyExpire = 1 / 60},
+	AnchorNear = 0.06,
+	-- packet build + prediction constants
+	TargetLag = 0.045, ClaimLag = 0.04, SelfLagLow = 0.036, SelfLagHigh = 0.06,
+	SelfUplinkScale = 0.3, SelfUplinkCap = 0.12, ServerReach = 3.6, RangeMargin = 0.08,
+	ClaimMargin = 0.05, LagCap = 5.5, LeadCap = 2, LagLimit = 0.28, LagScale = 0.65,
+	Relief = 3, JumpHold = 0.12, JumpSpeed = 85, FlyJumpSpeed = 180, SnapDistance = 10,
+	KickWindow = 0.12, KickPush = 0.5, KickFall = -0.9,
+	RateLimit = 300, HitBudget = 0.2, RateShare = 0.92, RateBurst = 60,
+	Timing = {Window = 8, FloorWindow = 32, ExcessCap = 0.25, FloorSlack = 0.01, RetryMargin = 0.05,
+		RetryCap = 0, RetryBudget = 0.8, RetryHold = 10, HoldCap = 0.18, OutlierSamples = 4,
+		OutlierGap = 0.1, Spread = 0, Noise = 0.03, Margin = 0, AlignFrames = false, MatchTransit = true,
+		Peak = 0, PeakUntil = 0, MarginHold = 2, MinimumMargin = 0, ColdMargin = 0, BootSamples = 0,
+		FrameBootSamples = 2, LatencyScale = 1, RecoveryCap = 0, RecoveryStep = 0.015}
+}
+
+
+-- Shared state for the swing hooks and both auras.
+local swordInput = {
+	rate = nil, adjuster = nil, remote = nil, observe = nil, hasSignal = false,
+	attacking = false, covered = false, legit = false, sentAt = 0, sentAtWall = 0,
+	reswing = 0.3, lastMeta = nil, innerSend = nil, nativeSend = nil, sendWrapper = nil,
+	animation = nil, lastAnimated = nil
+}
+
+-- The controller reports the cooldown of the last real swing, which can differ
+-- from the inventory base value. Used by HitFix and the swing animation.
+local swingSample = {}
+
+local function swordSpin(engine, wait)
+	local frame = engine.Frame == engine.Frame and engine.Frame or 0
+	local budget = frame <= 0.0045 and frame or frame >= swordConfig.Cover.SlowFrame and engine.Slow and math.min(frame, swordConfig.Cover.SlowSpin) or math.min(frame * 0.5, 0.004)
+	if not (wait > 0 and wait < budget) then return wait end
+	local stop = os.clock() + wait
+	repeat until os.clock() >= stop
+	return 0
+end
+
+local SwordCover = {}
+SwordCover.__index = SwordCover
+function SwordCover.new()
+	return setmetatable({
+		Frame = 0, Slow = true, Sent = 0, Server = 0, Stamp = 0, Base = 0, Goal = 0,
+		Sends = {}, Spans = {}, Seen = math.huge, Seeded = false, Refusals = 0, Lates = 0,
+		Raised = false, Phase = nil, Strays = 0, Stride = 17, Pace = 17, Low = math.huge,
+		Least = math.huge, Mid = nil, Lead = nil, Proven = 0, Margin = swordConfig.Cover.Margin,
+		MarginHits = 0, Checked = os.clock(), Hits = 0, SinceRefusal = 0, SinceProbe = 0,
+		Cold = true, Off = false, Proof = 0, Pending = false, Tokens = 60, Pair = false,
+		PairProbe = false, PairBlind = false, PairLead = 0, PairExpect = 0, PairBase = 0,
+		PairStride = 17, CopyAt = nil, CopyExpect = 0, CopyLead = 0, CopyBase = 0,
+		CopyStride = 17, CopyProbe = false, CopyBlind = false, CopyClock = 0
+	}, SwordCover)
+end
+function SwordCover:Due(serverNow, now)
+	local cfg = swordConfig.Cover
+	local tick, settleRate, minLead = cfg.Tick, 1 / cfg.Settle, cfg.MinLead
+	local ping
+	if lplr then
+		local ok, value = pcall(lplr.GetNetworkPing, lplr)
+		if ok and type(value) == 'number' and value == value then ping = value end
+	end
+	if ping then
+		self.Low = ping < self.Low and ping or self.Low + (ping - self.Low) * math.min(now - self.Checked, cfg.Settle) * settleRate
+		if ping > 0 and ping < self.Least then self.Least = ping end
+	end
+	self.Checked = now
+	if not self.Lead and self.Low < 1 then
+		local lead = math.max(self.Low * 0.5 - cfg.InitCut, minLead)
+		local mid = math.max(lead - self.Margin, minLead)
+		self.Proven, self.Lead, self.Mid = lead, mid, mid
+	end
+	local lead, proven = self.Lead or minLead, self.Lead and self.Proven or minLead
+	local sends, pending, sent = self.Sends, self.Pending, self.Sent
+	if pending and self.Proof == 0 and swordPing.Began >= sent then self.Proof = swordPing.Back end
+	local frame = self.Frame
+	local timedOut = pending and now - sent > cfg.Lost
+	local stale = pending and not timedOut and self.Proof > 0 and now > self.Proof + math.min(math.max(tick, frame), 0.1)
+	if timedOut or stale then
+		pending = false
+		local last, index
+		for i = #sends, 1, -1 do
+			local entry = sends[i]
+			if not entry.Done and not entry.Doomed then last, index = entry, i break end
+		end
+		local loose = last ~= nil and last.Loose
+		if last then
+			last.Lost = true
+			if last.Copy and index > 1 then
+				local above = sends[index - 1]
+				if above and not above.Done and not above.Doomed and not above.Copy and above.Expect == last.Expect then
+					above.Lost = true
+					if above.Loose then loose = true end
+				end
+			end
+		end
+		if loose then
+			self.Pending, self.CopyAt, self.Pair, self.Proof = false, nil, false, 0
+		else
+			self.Pending, self.CopyAt, self.Pair, self.SinceRefusal, self.Proof = false, nil, false, math.max(cfg.PairHits - cfg.RefusePairs, 0), 0
+			self.Refusals += 1
+			if self.Refusals >= cfg.Reseed and self.Seeded then
+				self.Seeded = false
+				table.clear(self.Spans)
+			end
+		end
+		if stale and last and self.Lead then
+			if not last.Paired then
+				proven = math.max(self.Proven - cfg.RefuseDrop, minLead)
+				local margin = math.min(self.Margin + cfg.MarginUp, cfg.MarginCap)
+				lead = math.max(proven - margin, minLead)
+				self.Proven, self.Lead, self.Mid, self.Margin, self.MarginHits = proven, lead, lead, margin, 0
+			elseif last.Copy then
+				proven = math.max(self.Proven - cfg.PairDrop, minLead)
+				lead = math.max(proven - self.Margin, minLead)
+				self.Proven, self.Lead, self.Mid, self.Cold = proven, lead, lead, true
+			end
+		end
+	end
+	if self.Lead then
+		proven = self.Proven
+		local margin = math.max(self.Margin, math.min(self.Low * cfg.PingMargin, cfg.PingMarginCap))
+		lead = math.max(proven - (self.Cold and math.max(margin, cfg.ColdMargin) or margin), minLead)
+		self.Lead, self.Mid = lead, lead
+	end
+	local copyAt = self.CopyAt
+	if copyAt then
+		if serverNow <= copyAt + cfg.CopyExpire then
+			self.Goal = copyAt
+			return pending and -1 or copyAt - serverNow
+		end
+		self.CopyAt = nil
+	end
+	local stamp, stride = self.Stamp, self.Stride
+	self.Pace = stride
+	if (stamp == 0 or not self.Seeded) and not pending then
+		local gap = self.Refusals >= cfg.SeedSlow and stride * tick or cfg.SeedGap
+		if not self.Seeded and now - sent < gap then return gap - (now - sent) end
+		local next = stamp > 0 and stamp + stride * tick - (self.Refusals == 0 and lead * 0.5 or 0) or 0
+		if serverNow < next then return next - serverNow end
+		self.Base, self.Goal = 0, serverNow
+		self.Pair, self.PairProbe, self.PairBlind = false, false, false
+		self.PairLead, self.PairExpect, self.PairBase, self.PairStride = lead, 0, 0, stride
+		return -1
+	end
+	local base, blind = stamp, false
+	if pending then
+		local last
+		for i = #sends, 1, -1 do
+			local entry = sends[i]
+			if not entry.Done and not entry.Doomed and not entry.Lost then last = entry break end
+		end
+		if last and last.Expect > 0 then
+			base, blind = last.Expect, true
+		elseif last or stamp == 0 then
+			return cfg.Lost
+		end
+	end
+	local phase = self.Phase
+	local aligned = phase and (base - ((base * 60 - phase + 0.5) % 1 - 0.5) * tick) or base
+	local paired = self.Tokens >= cfg.PairTokens + 2
+	local probeEvery = self.Cold and cfg.ColdProbeEvery or cfg.ProbeEvery
+	local probe = not blind and not self.Off and self.SinceRefusal >= cfg.PairHits
+		and self.SinceProbe >= probeEvery - 1 and self.Tokens >= cfg.ProbeTokens and paired
+	local step = self.Cold and cfg.ColdStep or cfg.Up
+	local pairLead = probe and (proven + step) or lead
+	local doPair = probe or blind or self.Off or self.SinceRefusal < cfg.PairHits
+	local expect, goal = aligned + stride * tick, aligned + (stride - 1) * tick - pairLead
+	if goal < serverNow - tick then
+		local shift = math.floor((serverNow - goal) / tick) * tick
+		expect += shift
+		goal += shift
+	end
+	self.Base, self.Goal = aligned, goal
+	self.Pair = doPair and paired
+	self.PairProbe, self.PairBlind = probe, blind
+	self.PairLead, self.PairExpect, self.PairBase, self.PairStride = pairLead, expect, aligned, stride
+	if stale then
+		self.Pair, self.PairProbe, self.PairBlind, self.PairExpect = false, false, false, 0
+		return -1
+	end
+	return goal - serverNow
+end
+function SwordCover:Hear(character, ours)
+	if typeof(character) ~= 'Instance' or not lplr then return end
+	local stamp, by = character:GetAttribute('LastDamageTakenTime'), character:GetAttribute('LastDamagedByUser')
+	local slack = (self.Lead or self.Low * 0.5) + 2 / 60
+	if type(stamp) == 'number' and stamp > self.Stamp
+		and (by == nil or by == lplr.UserId or (ours and self.Pending and stamp >= self.Server and stamp - self.Server <= slack)) then
+		self:Settle(stamp)
+	end
+	if not self.Pending or workspace:GetServerTimeNow() - self.Server <= (self.Lead or 0.02) + 0.01 then return end
+	local watch = character:GetAttributeChangedSignal('LastDamageTakenTime'):Once(function()
+		local stamp, by = character:GetAttribute('LastDamageTakenTime'), character:GetAttribute('LastDamagedByUser')
+		if type(stamp) == 'number' and stamp > self.Stamp
+			and (by == nil or by == lplr.UserId or (ours and self.Pending and stamp >= self.Server and stamp - self.Server <= slack)) then
+			self:Settle(stamp)
+		end
+	end)
+	task.delay(0.15, function()
+		if watch.Connected then watch:Disconnect() end
+	end)
+end
+function SwordCover:Mark(lead, serverNow, now, loose)
+	local cfg = swordConfig.Cover
+	local sends = self.Sends
+	local entry
+	local copy = self.CopyAt ~= nil
+	if #sends >= cfg.Ring then
+		entry = sends[1]
+		table.move(sends, 2, #sends, 1)
+		sends[#sends] = entry
+	else
+		entry = {}
+		sends[#sends + 1] = entry
+	end
+	if copy then
+		entry.Server = serverNow
+		entry.Clock = now
+		entry.Lead = self.CopyLead
+		entry.Expect = self.CopyExpect
+		entry.Frame = self.CopyExpect + cfg.Tick
+		entry.Base = self.CopyBase
+		entry.Stride = self.CopyStride
+		entry.Done, entry.Doomed, entry.Lost = false, false, false
+		entry.Loose = loose == true
+		entry.Probe = self.CopyProbe
+		entry.Blind = self.CopyBlind
+		entry.Copy, entry.Paired = true, true
+		self.CopyAt = nil
+	else
+		local pairLead = self.PairExpect > 0 and math.max(self.PairLead - math.max(serverNow - self.Goal, 0), 0) or self.PairLead
+		local paired = self.Pair and self.PairExpect > 0
+		entry.Server = serverNow
+		entry.Clock = now
+		entry.Lead = pairLead
+		entry.Expect = self.PairExpect
+		entry.Frame = self.PairExpect
+		entry.Base = self.PairBase
+		entry.Stride = self.PairStride
+		entry.Done, entry.Doomed, entry.Lost = false, false, false
+		entry.Loose = loose == true
+		entry.Probe = self.PairProbe
+		entry.Blind = self.PairBlind
+		entry.Copy, entry.Paired = false, paired
+		self.SinceProbe = self.PairProbe and 0 or self.SinceProbe + 1
+		if paired then
+			self.CopyAt = self.Goal + cfg.Tick + (self.PairProbe and cfg.ProbeGap or 0)
+			self.CopyExpect = self.PairExpect
+			self.CopyLead = pairLead
+			self.CopyBase = self.PairBase
+			self.CopyStride = self.PairStride
+			self.CopyProbe = self.PairProbe
+			self.CopyBlind = self.PairBlind
+			self.CopyClock = now
+		else
+			self.CopyAt = nil
+		end
+		self.Pair = false
+	end
+	self.Sent, self.Server, self.Pending, self.Proof = now, serverNow, true, 0
+	task.defer(swordPing.Witness)
+end
+function SwordCover:Settle(stamp)
+	if type(stamp) ~= 'number' or stamp ~= stamp or stamp <= self.Stamp then return end
+	local cfg = swordConfig.Cover
+	local tick = cfg.Tick
+	local sends = self.Sends
+	local matched, index, close = nil, 0, 0
+	local recent = self.Low < 1 and self.Low + tick * 2 or math.huge
+	for i = #sends, 1, -1 do
+		local entry = sends[i]
+		if not entry.Done and not entry.Doomed and entry.Server < stamp then
+			if not entry.Lost or stamp - entry.Server < recent then close += 1 end
+			if not matched and (entry.Expect == 0 or entry.Expect - tick < stamp) then
+				matched, index = entry, i
+			end
+		end
+	end
+	local parent
+	if matched and matched.Copy and index > 1 then
+		local above = sends[index - 1]
+		if not above.Done and not above.Doomed and not above.Copy and above.Expect == matched.Expect then
+			above.Done = true
+			parent = above
+		end
+	end
+	local ticked = stamp * 60
+	local offset = self.Phase and (ticked - self.Phase + 0.5) % 1 - 0.5 or 0
+	local stray = math.abs(offset) > cfg.Off
+	self.Strays = stray and self.Strays + 1 or 0
+	if not self.Phase or self.Strays > cfg.Strays then
+		self.Phase, self.Strays = ticked % 1, 0
+	elseif not stray then
+		self.Phase = (self.Phase + offset * cfg.Blend) % 1
+	end
+	local aligned = stamp - ((ticked - self.Phase + 0.5) % 1 - 0.5) * tick
+	self.Off = math.abs((ticked - self.Phase + 0.5) % 1 - 0.5) * tick > cfg.OffTime
+	self.Stamp = stamp
+	if matched then
+		matched.Done = true
+		self.Hits += 1
+		self.SinceRefusal += 1
+		self.MarginHits += 1
+		if self.MarginHits >= cfg.MarginHold then
+			self.MarginHits = 0
+			if self.Margin > cfg.Margin then
+				self.Margin = math.max(self.Margin - cfg.MarginDown, cfg.Margin)
+				if self.Lead then
+					local lead = math.max(self.Proven - self.Margin, cfg.MinLead)
+					self.Lead, self.Mid = lead, lead
+				end
+			end
+		end
+		if matched.Probe and matched.Expect > 0 then
+			local off = math.round((aligned - matched.Expect) / tick)
+			if off == 0 then
+				local proven = math.max(self.Proven, matched.Lead)
+				local lead = math.max(proven - self.Margin, cfg.MinLead)
+				self.Proven, self.Lead, self.Mid, self.Raised = proven, lead, lead, true
+			elseif off == 1 and matched.Copy and self.Cold and not self.Raised then
+				self.Raised = true
+			elseif off == 1 and matched.Copy then
+				local proven = math.max(math.min(self.Proven, matched.Lead - (self.Cold and cfg.ColdDown or cfg.Down)), cfg.MinLead)
+				local lead = math.max(proven - self.Margin, cfg.MinLead)
+				self.Proven, self.Lead, self.Mid, self.Cold = proven, lead, lead, false
+			end
+		elseif matched.Expect > 0 and not matched.Blind then
+			local off = math.round((aligned - matched.Expect) / tick)
+			if off == 0 then
+				self.Lates = 0
+			elseif off == 1 and self.Cold then
+				local proven = math.max(math.min(self.Proven + cfg.ColdStep, self.Seen - cfg.SeenTop), self.Proven)
+				local lead = math.max(proven - math.max(self.Margin, cfg.ColdMargin), cfg.MinLead)
+				self.Proven, self.Lead, self.Mid, self.Lates = proven, lead, lead, 0
+			elseif off == 1 and not matched.Paired then
+				self.Lates += 1
+				if self.Lates >= cfg.LateStreak then self.Cold, self.Lates = true, 0 end
+			end
+		end
+		local span = aligned - matched.Server
+		if span > 0 and close == 1 and not matched.Copy and not matched.Paired then
+			local spans = self.Spans
+			if #spans >= cfg.SeenRing then
+				table.move(spans, 2, #spans, 1)
+				spans[#spans] = span
+			else
+				spans[#spans + 1] = span
+			end
+			local seen = spans[1]
+			for i = 2, #spans do if spans[i] < seen then seen = spans[i] end end
+			self.Seen = seen
+			local low = math.max(seen - tick, cfg.MinLead)
+			local lower = math.max(low + cfg.SeenInset, cfg.MinLead)
+			if not self.Seeded then
+				local proven = math.max(span - tick + cfg.SeenInset, cfg.MinLead)
+				local lead = math.max(proven - self.Margin, cfg.MinLead)
+				self.Proven, self.Lead, self.Mid, self.Cold, self.Seeded, self.Raised = proven, lead, lead, true, true, false
+			elseif self.Proven > seen - cfg.SeenTop then
+				local proven = math.max(lower - self.Margin, cfg.MinLead)
+				self.Proven, self.Lead, self.Mid, self.Cold = lower, proven, proven, true
+			elseif self.Proven < low - cfg.SeenSlack then
+				local proven = math.max(low - self.Margin, cfg.MinLead)
+				self.Proven, self.Lead, self.Mid, self.Cold = low, proven, proven, true
+			end
+		end
+		if self.Seeded then self.Refusals = 0 end
+		if not matched.Copy and self.CopyAt and matched.Clock == self.CopyClock then self.CopyAt = nil end
+	end
+	local ceiling = aligned + (self.Stride - 1) * tick + 0.002
+	local oldest
+	for _, entry in sends do
+		if not entry.Done and not entry.Doomed then
+			if (entry.Frame > 0 and entry.Frame <= ceiling) or (entry.Frame == 0 and entry.Server < stamp) then
+				entry.Doomed = true
+			elseif not entry.Lost then
+				oldest = entry
+			end
+		end
+	end
+	if self.CopyAt and self.CopyExpect > 0 and self.CopyExpect + tick <= ceiling then self.CopyAt = nil end
+	if oldest then
+		self.Pending, self.Sent, self.Server, self.Proof = true, oldest.Clock, oldest.Server, 0
+	elseif self.CopyAt then
+		self.Pending = true
+	else
+		self.Pending, self.Proof = false, 0
+	end
+end
+SwordCover.Spin = swordSpin
+
+-- Position history used to place every hit where the server thinks we are.
+local SwordTrail = {}
+SwordTrail.__index = SwordTrail
+function SwordTrail.new()
+	return setmetatable({Times = {}, Positions = {}, Head = 1}, SwordTrail)
+end
+function SwordTrail:Track(position, now)
+	local times, positions = self.Times, self.Positions
+	local head = self.Head or 1
+	local count = #times
+	if count >= head and now - times[count] > 0.25 then
+		table.clear(times)
+		table.clear(positions)
+		head, count = 1, 0
+	end
+	count += 1
+	times[count], positions[count] = now, position
+	while count - head >= 2 and now - times[head + 1] >= 0.3 do head += 1 end
+	if head > 64 then
+		local keep = count - head + 1
+		table.move(times, head, count, 1)
+		table.move(positions, head, count, 1)
+		for i = keep + 1, count do times[i], positions[i] = nil, nil end
+		head = 1
+	end
+	self.Head = head
+end
+function SwordTrail:At(when, fallback)
+	local times, positions, head = self.Times, self.Positions, self.Head or 1
+	local count = #times
+	if count < head then return fallback end
+	if when <= times[head] then return positions[head] end
+	if when > times[count] then return positions[count] end
+	local lo, hi = head + 1, count
+	while lo < hi do
+		local mid = (lo + hi) // 2
+		if times[mid] < when then lo = mid + 1 else hi = mid end
+	end
+	local before = times[lo - 1]
+	local span = times[lo] - before
+	return positions[lo - 1]:Lerp(positions[lo], span > 0 and (when - before) / span or 1)
+end
+
+local function weaponSpeed(tool, meta, fallback)
+	local name = tool and tool.Name
+	if name == 'frosty_hammer' and tool then
+		local ranks = {[0] = 0.35, [1] = 0.32, [2] = 0.28, [3] = 0.25}
+		return ranks[tonumber(tool:GetAttribute('speed')) or 0] or 0.35
+	end
+	local fixed = name and swordConfig.Fixed[name]
+	if fixed then return fixed end
+	local speed = meta and meta.sword and meta.sword.attackSpeed
+	if speed then return speed end
+	return fallback or swordConfig.Stock
+end
+
+local swordTiming = {
+	SafeSpacing = 0.296, HighSpacing = 0.2925, HitFloor = 0.285, GapFloor = 0.2915,
+	ArrivalFloor = 0.2747, CooldownCorrection = (0.017999999225139618 / 10) + 0.013412
+}
+function swordTiming.Calculate(speed, mult, high, budget, hits)
+	local stock = speed == 0.3
+	local normal = high and swordTiming.HighSpacing or swordTiming.SafeSpacing
+	local spacing = stock and normal or swordConfig.Weapons[speed] or speed + 0.03
+	if hits and hits ~= 35 then spacing = math.max(spacing, 10 / math.max(hits - 1, 1)) end
+	spacing = math.max(spacing * mult, budget)
+	local scale = spacing / (stock and normal or swordTiming.SafeSpacing)
+	local gap = (scale < 1 and swordTiming.GapFloor or swordTiming.HitFloor) * scale
+	if stock and high then gap = math.max(gap, swordTiming.GapFloor * mult, budget) end
+	return spacing, scale, gap, math.max(speed * mult - swordTiming.CooldownCorrection, 0), stock
+end
+
+-- Shared swing state, one for the whole script like the reference build.
+local swordState = {
+	Anchor = SwordCover.new(),
+	Trail = SwordTrail.new(),
+	Reference = {Current = Vector3.zero, Low = Vector3.zero, High = Vector3.zero, Server = Vector3.zero, Ahead = Vector3.zero},
+	Timing = table.clone(swordConfig.Timing),
+	JumpAt = 0, LastAttack = 0, AnimDelay = 0, LastInput = tick(), LastShot = 0, NextSwap = 0,
+	ThrownAt = 0, ReturnTime = 0, ReturnedAt = 0, ArrowAt = 0, ArrowUntil = 0, Flying = false,
+	Requests = 0, RequestReset = 0, Tokens = swordConfig.RateBurst, TokenAt = 0,
+	GhostDelay = 0, GhostHold = 0, GhostStep = 0, GhostCount = 0, GhostWindow = 0,
+	GhostPending = {}, HitPending = {}, HitDeadline = 0, TransitMin = nil, ConfirmMin = nil,
+	RetryAt = 0, RetryUntil = 0, TransitSamples = {}, TransitRecent = {},
+	TargetStamps = setmetatable({}, {__mode = 'k'}), OutlierStreak = 0,
+	FrameStep = 0, FrameTime = 0, SwingCooldown = 0, LastHit = 0, Spent = -1, Native = 0,
+	RollAt = 0, ValidAt = math.huge, Covered = false, Chosen = nil, Struck = nil,
+	Gripped = nil, GripAt = 0, Session = 0, LastAuraWarning = 0
+}
+
+local function networkPing()
+	if not lplr then return 0 end
+	local ok, value = pcall(lplr.GetNetworkPing, lplr)
+	return ok and type(value) == 'number' and value == value and value or 0
+end
+
+-- Token bucket so we never exceed the request rate limit.
+local tokenRate = swordConfig.RateLimit / 60 * swordConfig.RateShare
+local function hasToken(now)
+	swordState.Tokens = math.min(swordState.Tokens + (now - swordState.TokenAt) * tokenRate, swordConfig.RateBurst)
+	swordState.TokenAt = now
+	return swordState.Tokens >= 1
+end
+local function spendToken()
+	local now = os.clock()
+	if now - swordState.RequestReset >= 60 then
+		swordState.Requests, swordState.RequestReset = 0, now
+	end
+	swordState.Requests += 1
+	swordState.Tokens -= 1
+end
+
+-- Per-weapon pacing numbers for this swing.
+local hitCalcResult = {Spacing = 0, SpeedScale = 1, GapMin = 0, AttackCooldown = 0, Stock = false, Margin = 0, Precise = false, Reach = 0, RangeLimit = 0}
+local function calculateHitTiming(sword, meta, attackSpeed, attackRange)
+	local timing = swordState.Timing
+	local frame = swordState.FrameTime
+	local cfg = swordConfig
+	local speed = weaponSpeed(sword.tool, meta)
+	local spacing, scale, gap, cooldown, stock = swordTiming.Calculate(speed, 1, true, cfg.HitBudget)
+	swordState.Anchor.Stride = math.max(math.ceil((speed - cfg.Tolerance) * 60 - 0.001), 1)
+	local margin = 0
+	if stock then
+		local now = tick()
+		local noise = math.max(timing.Spread, now < timing.PeakUntil and timing.Peak or 0)
+		local arrival = swordTiming.HitFloor * scale
+		margin = math.max(timing.MinimumMargin or 0,
+			noise > timing.Noise and math.clamp(noise * timing.LatencyScale - math.max(spacing - arrival, 0), 0, timing.Margin) or 0)
+		gap = math.max(gap + swordState.GhostDelay + margin, attackSpeed)
+	end
+	if stock and frame > 0 then
+		local low = (10 / 34) * scale
+		local high = math.max(10 / 35, swordTiming.HighSpacing) * scale
+		local frames = math.floor(low / frame)
+		if math.ceil(spacing / frame) * frame > low and frames * frame >= high then
+			spacing = math.max(frames * frame - frame * 0.5, swordTiming.GapFloor * scale)
+		end
+	end
+	local reach = meta.sword and meta.sword.attackRange or 14.4
+	local limit = math.min(attackRange, reach + swordConfig.ServerReach - swordConfig.RangeMargin)
+	local result = hitCalcResult
+	result.Spacing, result.SpeedScale, result.GapMin, result.AttackCooldown = spacing, scale, gap, cooldown
+	result.Stock, result.Margin, result.Precise, result.Reach, result.RangeLimit = stock, margin, stock, reach, limit
+	return result
+end
+
+-- Where the server thinks our character is (trail at half the uplink).
+local function updateReference(root, now, recordOnly, flying)
+	local anchor, reference, cfg = swordState.Anchor, swordState.Reference, swordConfig
+	local low = anchor.Low < 1 and anchor.Low or 0.04
+	if anchor.Mid and anchor.Mid > 0 and anchor.Mid < 0.5 then low = math.min(low, anchor.Mid * 1.5) end
+	local least = anchor.Least < 1 and math.min(low, anchor.Least * 1.25) or low
+	local lowLag = cfg.SelfLagLow + math.min(least * cfg.SelfUplinkScale, cfg.SelfUplinkCap)
+	local highLag = cfg.SelfLagHigh + math.min(low * cfg.SelfUplinkScale, cfg.SelfUplinkCap)
+	local pos = root.Position
+	reference.Current = pos
+	reference.Low = swordState.Trail:At(now - lowLag, pos)
+	reference.High = swordState.Trail:At(now - highLag, pos)
+	reference.Server = swordState.Trail:At(now - lowLag * 0.5, pos)
+end
+
+-- Predict where the target will be when the hit lands.
+local function measureTarget(targetPos, velocity)
+	local anchor, reference, cfg = swordState.Anchor, swordState.Reference, swordConfig
+	local current, server = reference.Current, reference.Server
+	local lowPing = anchor.Low < 1
+	local lag = cfg.TargetLag + (lowPing and math.min(anchor.Low * cfg.LagScale, cfg.LagLimit) or 0)
+	local leadX, leadZ = velocity.X * lag, velocity.Z * lag
+	if os.clock() - anchor.Sent < cfg.KickWindow + (lowPing and anchor.Low * 0.5 or 0) then
+		local dx, dz = targetPos.X - current.X, targetPos.Z - current.Z
+		local dist2 = dx * dx + dz * dz
+		if dist2 > 1e-6 then
+			local inv = 1 / math.sqrt(dist2)
+			dx, dz = dx * inv, dz * inv
+			local push = math.max(velocity.Y < -1 and cfg.KickFall or cfg.KickPush, leadX * dx + leadZ * dz)
+			leadX, leadZ = dx * push, dz * push
+		end
+	end
+	local lead2 = leadX * leadX + leadZ * leadZ
+	if lead2 > cfg.LagCap * cfg.LagCap then
+		local scale = cfg.LagCap / math.sqrt(lead2)
+		leadX, leadZ = leadX * scale, leadZ * scale
+	end
+	local aimed = Vector3.new(targetPos.X + leadX, targetPos.Y, targetPos.Z + leadZ)
+	local distance = math.max(math.min((aimed - current).Magnitude, (aimed - server).Magnitude), (targetPos - current).Magnitude - cfg.Relief)
+	local claimed = targetPos
+	if velocity:Dot(velocity) > 0.25 then
+		local dx, dy, dz = current.X - targetPos.X, current.Y - targetPos.Y, current.Z - targetPos.Z
+		if dx * dx + dy * dy + dz * dz > 1e-6 and velocity.X * dx + velocity.Y * dy + velocity.Z * dz > 0 then
+			local lead = velocity * cfg.ClaimLag
+			local mag2 = lead:Dot(lead)
+			claimed = mag2 > cfg.LeadCap * cfg.LeadCap and targetPos + lead * (cfg.LeadCap / math.sqrt(mag2)) or targetPos + lead
+		end
+	end
+	return aimed, distance, claimed
+end
+
+-- Learn how long hits take to land so retries can re-send before the gap opens.
+local function transitLifetime()
+	return math.max(2, networkPing() * 2 + 0.3, (swordState.ConfirmMin or 0) + swordState.Timing.Spread + 0.5)
+end
+local transitScratch = {}
+local function dropPrefix(list, count)
+	if count >= #list then table.clear(list) return end
+	local remain = #list - count
+	table.move(list, count + 1, #list, 1)
+	for i = remain + 1, #list do list[i] = nil end
+end
+local function transitLearn(target, stamp)
+	local state, timing, pending = swordState, swordState.Timing, swordState.HitPending
+	local now = os.clock()
+	local index
+	if timing.MatchTransit then
+		local lifetime = transitLifetime()
+		local transitMin = state.TransitMin
+		local upper = transitMin and (transitMin + timing.Spread * 0.5) or 0
+		local lower = transitMin and (transitMin - timing.FloorSlack) or -math.huge
+		local best = math.huge
+		for pass = 1, 2 do
+			for i, entry in pending do
+				local age = now - entry.Timer
+				local span = stamp - entry.Timer
+				if entry.Target == target and age >= 0 and age < lifetime and (pass == 2 or span >= lower) then
+					local score = transitMin and math.abs(span - upper) or (i - 1)
+					if score < best then index, best = i, score end
+				end
+			end
+			if index then break end
+		end
+	else
+		for i = #pending, 1, -1 do
+			local entry = pending[i]
+			if entry.Target == target and stamp >= entry.Clock and (stamp - entry.Clock) < 1 then index = i break end
+		end
+	end
+	local stamps = state.TargetStamps
+	local previous = stamps[target]
+	stamps[target] = stamp
+	for ent in stamps do if not ent.Parent then stamps[ent] = nil end end
+	if not index then return end
+	local entry = pending[index]
+	local transit = stamp - (timing.MatchTransit and entry.Timer or entry.Clock)
+	local fresh = not (previous and stamp <= previous)
+	local recent = state.TransitRecent
+	if fresh and #recent >= timing.OutlierSamples then
+		local count = #recent
+		table.clear(transitScratch)
+		table.move(recent, 1, count, 1, transitScratch)
+		table.sort(transitScratch)
+		if transit < transitScratch[(count + 1) // 2] - timing.OutlierGap then
+			state.OutlierStreak += 1
+			if state.OutlierStreak > 2 then
+				state.OutlierStreak = 0
+				table.clear(recent)
+				table.clear(state.TransitSamples)
+				state.TransitMin = nil
+			else
+				fresh = false
+			end
+		else
+			state.OutlierStreak = 0
+		end
+	end
+	if not fresh then
+		dropPrefix(pending, index)
+		return
+	end
+	local wall = tick()
+	local confirm = timing.MatchTransit and (now - entry.Timer) or (wall - entry.Sent)
+	local samples = state.TransitSamples
+	samples[#samples + 1] = transit
+	if #samples > timing.Window then table.remove(samples, 1) end
+	recent[#recent + 1] = transit
+	if #recent > timing.FloorWindow then table.remove(recent, 1) end
+	local floor = transit
+	for _, v in recent do if v < floor then floor = v end end
+	local low, high = transit, transit
+	for _, v in samples do
+		if v < low then low = v end
+		if v > high then high = v end
+	end
+	timing.Spread = high - low
+	if timing.MarginHold > 0 and timing.Spread > timing.Noise then
+		timing.Peak = math.max(wall < timing.PeakUntil and timing.Peak or 0, timing.Spread)
+		timing.PeakUntil = wall + timing.MarginHold
+	end
+	state.TransitMin = math.min(state.TransitMin and (state.TransitMin + 0.001) or transit, transit)
+	state.ConfirmMin = math.min(state.ConfirmMin and (state.ConfirmMin + 0.001) or confirm, confirm)
+	state.HitDeadline = math.max(state.HitDeadline, entry.Sent + entry.Gap + math.clamp(transit - floor, 0, timing.ExcessCap))
+	dropPrefix(pending, index)
+end
+
+-- Count damage receipts so the cover learns hit transit and ghosted swings.
+local function onDamageEvent(data)
+	if not data or data.fromEntity ~= lplr.Character or not data.entityInstance then return end
+	if data.damageType ~= 0 then return end
+	local target = data.entityInstance
+	swordState.Anchor:Hear(target, true)
+	local stamp = target:GetAttribute('LastDamageTakenTime')
+	if type(stamp) == 'number' and stamp == stamp then
+		transitLearn(target, stamp)
+	end
+	if swordState.GhostPending[1] then table.remove(swordState.GhostPending, 1) end
+end
+
+-- Swings the server never confirmed get retried inside the same window.
+local ghostRecovery = 10 / 34 - swordTiming.HighSpacing
+local function ghostTick(meta, targetCount)
+	local recovery = meta and meta.sword and meta.sword.attackSpeed == 0.3 and swordState.Timing.RecoveryCap > 0 or false
+	if targetCount == 0 and #swordState.GhostPending > 0 then table.clear(swordState.GhostPending) end
+	local now = tick()
+	local count = #swordState.GhostPending
+	local expired = false
+	if count > 0 then
+		local done = 0
+		while done < count and now > swordState.GhostPending[done + 1] do done += 1 end
+		if done > 0 then
+			expired = true
+			if done == count then
+				table.clear(swordState.GhostPending)
+			else
+				local remain = count - done
+				table.move(swordState.GhostPending, done + 1, count, 1)
+				for i = remain + 1, count do swordState.GhostPending[i] = nil end
+			end
+		end
+	end
+	if expired then
+		swordState.RetryUntil = now + swordState.Timing.RetryHold
+		swordState.GhostCount = (now < swordState.GhostWindow and swordState.GhostCount or 0) + 1
+		swordState.GhostWindow = now + 5
+		if swordState.GhostCount > (recovery and 0 or 1) and now > swordState.GhostStep then
+			swordState.GhostStep = now + 1
+			swordState.GhostHold = now + (recovery and swordState.Timing.MarginHold or 2)
+			swordState.GhostDelay = math.min(swordState.GhostDelay + (recovery and swordState.Timing.RecoveryStep or 0.001), recovery and swordState.Timing.RecoveryCap or ghostRecovery)
+		end
+	elseif swordState.GhostDelay > 0 and now > swordState.GhostHold then
+		swordState.GhostHold = now + (recovery and swordState.Timing.MarginHold or 2)
+		swordState.GhostDelay = math.max(swordState.GhostDelay - 0.001, 0)
+	end
+end
+
+local function attackRemote()
+	local remote = swordInput.remote
+	if remote and (remote.Parent or remote.SendToServer) then return remote end
+	local ok, call = pcall(function() return bedwars.Client:Get(remotes.AttackEntity) end)
+	swordInput.remote = ok and call and (call.SendToServer and call or call.instance) or nil
+	return swordInput.remote
+end
+
+-- Sends through the Client:Get wrapper when present so reach handling applies.
+local function fireHit(remote, data)
+	if remote.SendToServer then
+		return remote:SendToServer(data)
+	end
+	return remote:FireServer(data)
+end
+
+-- The aura send: waits for the cover's slot, then fires the packet the game
+-- would have built, placed so the server accepts it.
+local function sendAuraHit(remote, controller, sword, meta, requestedDelay, target)
+	local root = entitylib.character.RootPart
+	local character = target.Character
+	local part = target.RootPart
+	if not character or not part or not part.Parent or not character.PrimaryPart then return false end
+	if not entitylib.isVulnerable(target) then return false end
+	if store._equipPending and tick() - (store._equipSince or 0) < 0.05 then return false end
+
+	local wall, serverNow = tick(), workspace:GetServerTimeNow()
+	local attackSpeed = math.max(requestedDelay or 0, 0)
+	local calc = calculateHitTiming(sword, meta, attackSpeed, math.huge)
+	local state, anchor = swordState, swordState.Anchor
+
+	local cooldownLeft = math.max((controller.lastAttack + calc.AttackCooldown) - serverNow, 0)
+	local need = math.max(swordConfig.HitBudget, calc.Spacing + state.GhostDelay + calc.Margin, attackSpeed, cooldownLeft)
+	local ready = math.max(state.SwingCooldown + need, state.LastHit + calc.GapMin, wall + cooldownLeft)
+
+	local stamp = character:GetAttribute('LastDamageTakenTime')
+	local stamped = type(stamp) == 'number' and stamp == stamp
+	local lateConfirm = stamped and calc.Stock and networkPing() >= 0.12
+	if stamped then
+		ready = math.max(ready, math.min(state.HitDeadline, state.LastHit + need + state.Timing.HoldCap))
+	end
+
+	local due, retry = 0, false
+	if stamped and stamp > anchor.Stamp and character:GetAttribute('LastDamagedByUser') == lplr.UserId then
+		if anchor.Stamp == 0 and not anchor.Pending then
+			anchor.Stamp = stamp
+		elseif anchor.Pending and target == state.Struck then
+			anchor:Settle(stamp)
+		end
+	end
+	anchor.Tokens, anchor.Slow = state.Tokens, true
+	due = anchor:Due(serverNow, os.clock())
+	local spun = anchor:Spin(math.max(due, state.LastHit + attackSpeed - wall, state.RollAt - wall,
+		state.Native + (anchor.Stride + 1) * swordTick - serverNow))
+	ready = tick() + math.max(spun, 0)
+
+	if state.RetryAt > 0 and tick() >= state.RetryAt then
+		local last = state.HitPending[#state.HitPending]
+		if not last or last.Sent ~= state.LastHit then
+			state.RetryAt = 0
+	swordInput.sentAt, swordInput.sentAtWall = serverNow, wall
+		elseif last.Target == character then
+			state.RetryAt = 0
+			retry = stamped and state.Requests < swordConfig.RateLimit * state.Timing.RetryBudget
+			if retry then
+				ready = tick()
+				state.RetryUntil = tick() + state.Timing.RetryHold
+			end
+		end
+	end
+
+	local heldLate = false
+	if lateConfirm and not retry then
+		local last = state.HitPending[#state.HitPending]
+		if last and #state.HitPending < 3 and state.ConfirmMin
+			and (state.ConfirmMin + state.FrameTime) < need and last.Sent == state.LastHit then
+			ready = math.max(ready, state.LastHit + need + 0.04)
+			heldLate = true
+		end
+	end
+
+	local wait = ready - tick()
+	if calc.Precise and not heldLate and wait > 0 and wait < math.min(state.FrameTime, state.FrameStep, 0.25) then
+		local stop = os.clock() + wait
+		repeat until os.clock() >= stop
+	end
+	if tick() < ready then return false, ready - tick() end
+
+	local now = os.clock()
+	local targetPart = character.PrimaryPart
+	if not entitylib.isAlive or not root.Parent or not targetPart or not targetPart.Parent then return false end
+	local flyEnabled = vape.Modules and vape.Modules.Fly and vape.Modules.Fly.Enabled or false
+	updateReference(root, now, true, flyEnabled)
+	local velocity = part.AssemblyLinearVelocity or Vector3.zero
+	local aimed, distance, claimed = measureTarget(targetPart.Position, velocity)
+	if distance > calc.RangeLimit or now - state.JumpAt < swordConfig.JumpHold + math.min(anchor.Low, 0.4) * 0.5 then
+		return false
+	end
+	if not hasToken(now) then return false end
+
+	local selfpos, server = root.Position, state.Reference.Server
+	local direct, fromServer = claimed - selfpos, claimed - server
+	local dir = direct:Dot(direct) <= fromServer:Dot(fromServer) and direct or fromServer
+	local magnitude = dir.Magnitude
+	local unit = magnitude > 0.001 and dir / magnitude or Vector3.new(0, -1, 0)
+	local edge = claimed - unit * math.min(magnitude, calc.Reach - swordConfig.ClaimMargin)
+
+	serverNow = workspace:GetServerTimeNow()
+	wall = tick()
+	controller.lastAttack = serverNow
+	state.LastAttack = wall
+	state.SwingCooldown = retry and state.SwingCooldown or math.max(state.SwingCooldown + need,
+		wall - (calc.Stock and math.min(state.FrameTime, need - swordTiming.HitFloor * calc.SpeedScale) or 0))
+	state.LastHit = wall
+	state.Spent = controller.lastSwing or 0
+
+	local clockNow = os.clock()
+	if stamped then
+		local lifetime = swordState.Timing.MatchTransit and transitLifetime() or 1
+		local cap = swordState.Timing.MatchTransit and math.max(8, math.ceil(lifetime / calc.Spacing) + 2) or 8
+		local pending = state.HitPending
+		local total, drop = #pending, 0
+		while drop < total do
+			local entry = pending[drop + 1]
+			local age = swordState.Timing.MatchTransit and (clockNow - entry.Timer) or (wall - entry.Sent)
+			if age > lifetime or (total - drop) >= cap then drop += 1 else break end
+		end
+		dropPrefix(pending, drop)
+		pending[#pending + 1] = {Target = character, Sent = wall, Timer = clockNow, Clock = serverNow, Gap = swordTiming.ArrivalFloor * calc.SpeedScale}
+		local deadline = math.max(0.3 + swordPing.Get(), networkPing() * 2 + 0.3)
+		if swordState.Timing.MatchTransit and not state.ConfirmMin then deadline = math.max(deadline, lifetime) end
+		if calc.Stock and swordState.Timing.RecoveryCap > 0 then
+			deadline = math.max(deadline, state.FrameTime * 2 + 0.1, (state.ConfirmMin or 0) + state.Timing.Spread + state.FrameTime + 0.1)
+		end
+		state.GhostPending[#state.GhostPending + 1] = wall + deadline
+	end
+
+	local humanoid = character:FindFirstChildOfClass('Humanoid')
+	local airborne = (humanoid ~= nil and humanoid.FloorMaterial == Enum.Material.Air) or math.abs(velocity.Y) > 0.01
+	local ownVelocity = root.AssemblyLinearVelocity or Vector3.zero
+	local loose = airborne or (clockNow - anchor.Sent < 0.45 and distance > calc.Reach - 0.5)
+		or distance > calc.RangeLimit - (anchor.Least > swordConfig.AnchorNear and 3.5 or 2.5)
+		or velocity:Dot(velocity) > 441 or ownVelocity:Dot(ownVelocity) > 441 or math.abs(ownVelocity.Y) > 1
+	anchor:Mark(due < -state.FrameStep * 0.5 and -1 or due, serverNow, clockNow, loose)
+	state.Struck = target
+	spendToken()
+	fireHit(remote, {
+		weapon = sword.tool,
+		chargedAttack = {chargeRatio = 0},
+		entityInstance = character,
+		validate = {
+			raycast = {cameraPosition = {value = edge}, cursorDirection = {value = unit}},
+			targetPosition = {value = claimed},
+			selfPosition = {value = edge}
+		}
+	})
+	state.RetryAt = 0
+	if stamped and not retry and calc.Stock and state.ConfirmMin and wall < state.RetryUntil then
+		local margin = state.ConfirmMin + state.Timing.Spread + state.Timing.RetryMargin
+		state.RetryAt = margin <= state.Timing.RetryCap and wall + margin or 0
+	end
+	return true
+end
+
+local function swingAuraSword(sword, meta, requestedDelay, target, legit)
+	local controller = bedwars.SwordController
+	if not controller or controller.disableSwingState or not controller.swingSwordAtMouse then return false end
+	if not target or not target.RootPart then return false end
+	if not sword.tool or (liveHandTool() or (store.hand and store.hand.tool)) ~= sword.tool then return false end
+	local remote = attackRemote()
+	if not remote then
+		local ok, result = pcall(controller.swingSwordAtMouse, controller)
+		if not ok and tick() - swordState.LastAuraWarning >= 5 then
+			swordState.LastAuraWarning = tick()
+			warn('[NYX] Sword swing failed: ' .. tostring(result))
+		end
+		return ok and result ~= false
+	end
+	swordInput.attacking, swordInput.covered, swordInput.legit = true, true, legit == true
+	swordInput.lastMeta = meta
+	return sendAuraHit(remote, controller, sword, meta, requestedDelay, target)
 end
 
 run(function()
 	local signal = bedwars.ClientSyncEvents and bedwars.ClientSyncEvents.SwordSwing
 	local connect = signal and (signal.connect or signal.Connect)
-	if type(connect) ~= 'function' then return end
-	local connection = connect(signal, function(event)
-		local tool = liveHandTool() or (store.hand and store.hand.tool)
-		if not event or not tool or event.swordType ~= tool.Name then return end
-		if event.isCancelled and event:isCancelled() then return end
-		local speed = swordInput.rawEvent == event and swordInput.rawSpeed or event.attackSpeed
-		if type(speed) ~= 'number' or not (speed > 0 and speed < math.huge) then return end
-		swingSample.tool = tool
-		swingSample.character = lplr.Character
-		swingSample.delay = speed
-		swingSample.time = workspace:GetServerTimeNow()
-		if swordInput.observe and swingSample.time - (swordInput.sentAt or 0) > 0.05 then swordInput.observe(swingSample.time) end
-	end)
-	-- HitregAdjuster shortens the cooldown the game applies to manual swings.
-	-- The hit itself is still sent by the game right away, nothing is queued.
-	local early, late
-	if signal.setPriority then
-		pcall(function()
-			early = signal:setPriority(150):connect(function(event)
-				swordInput.rawEvent = nil
-				local speed = event.attackSpeed
-				local meta = bedwars.ItemMeta[event.swordType]
-				local base = meta and meta.sword and meta.sword.attackSpeed
-				if not swordInput.adjuster.Enabled or not base or type(speed) ~= 'number' or speed <= 0 then return end
-				swordInput.rawEvent, swordInput.rawSpeed = event, speed
-				event.attackSpeed = swordInput.spacing(base, speed)
-			end)
-			late = signal:setPriority(300):connect(function(event)
-				if swordInput.rawEvent == event then event.attackSpeed = swordInput.rawSpeed end
-			end)
+	if type(connect) ~= 'function' or not signal.setPriority then return end
+	local rawEvent, rawSpeed
+	local early, late, record
+	pcall(function()
+		-- First hook: while the adjuster runs, the game's own cooldown becomes a
+		-- no-op so every swing reaches our hook and the cover paces the send.
+		early = signal:setPriority(150):connect(function(event)
+			rawEvent = nil
+			local speed = event.attackSpeed
+			local meta = bedwars.ItemMeta[event.swordType]
+			local base = meta and meta.sword and meta.sword.attackSpeed
+			if type(speed) ~= 'number' or speed <= 0 then return end
+			local fixed = swordConfig.Fixed[event.swordType]
+			local adjusted = fixed or speed
+			if not fixed and base and math.abs(adjusted - base) < 0.000001 then adjusted = base end
+			swordState.Anchor.Stride = math.max(math.ceil((adjusted - swordConfig.Tolerance) * 60 - 0.001), 1)
+			if not (swordInput.adjuster and swordInput.adjuster.Enabled) then return end
+			rawEvent, rawSpeed = event, speed
+			local rate = swordInput.rate and swordInput.rate.Value or 36
+			if rate >= 35 then
+				swordInput.reswing = math.min(0.25, math.max(adjusted - swordConfig.Tolerance, swordConfig.Budget))
+			else
+				local spacing = swordTiming.Calculate(adjusted, 1, true, swordConfig.HitBudget, rate)
+				swordInput.reswing = math.max(spacing, math.max(adjusted - swordConfig.Correction, 0))
+			end
+			event.attackSpeed = 0
 		end)
-	end
+		-- Later listeners (and the game's own cooldown write) see the real speed.
+		late = signal:setPriority(300):connect(function(event)
+			if rawEvent == event then event.attackSpeed = rawSpeed end
+		end)
+		-- Last hook: record every swing that was not cancelled, for HitFix.
+		record = signal:setPriority(500):connect(function(event)
+			if event.isCancelled and event:isCancelled() then return end
+			local tool = liveHandTool() or (store.hand and store.hand.tool)
+			if not event or not tool or event.swordType ~= tool.Name then return end
+			local speed = rawEvent == event and rawSpeed or event.attackSpeed
+			if type(speed) ~= 'number' or not (speed > 0 and speed < math.huge) then return end
+			swingSample.tool = tool
+			swingSample.character = lplr.Character
+			swingSample.delay = speed
+			swingSample.time = workspace:GetServerTimeNow()
+			swordState.lastSwingClock = os.clock()
+			if swordInput.observe and swingSample.time - (swordInput.sentAt or 0) > 0.05 then swordInput.observe(swingSample.time) end
+		end)
+	end)
 	swordInput.hasSignal = true
 	vape:Clean(function()
 		swordInput.hasSignal, swordInput.observe = false, nil
 		if early then early:Destroy() end
 		if late then late:Destroy() end
-		if connection.Destroy then connection:Destroy()
-		elseif connection.Disconnect then connection:Disconnect()
-		else connection:disconnect() end
+		if record then record:Destroy() end
 		table.clear(swingSample)
 	end)
 end)
 
+-- Swallow the game's own hit request while an aura is already sending the hit,
+-- otherwise route through whatever sits underneath (the adjuster's hook).
 run(function()
-	local adjuster = vape.Categories.Combat:CreateModule({
+	local controller = bedwars.SwordController
+	if not controller or type(controller.sendServerRequest) ~= 'function' then return end
+	swordInput.nativeSend = controller.sendServerRequest
+	local wrapper = function(self, ...)
+		if not swordInput.attacking then
+			local lastSwing = controller.lastSwing or 0
+			local mouse = inputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton1)
+				or (inputService.TouchEnabled and not inputService.MouseEnabled)
+			if not (swordInput.covered and (lastSwing == swordState.Spent or (swordInput.legit and mouse))) then
+				swordState.Native, swordState.Spent = workspace:GetServerTimeNow(), lastSwing
+				return swordInput.innerSend(self, ...)
+			end
+		end
+		return nil
+	end
+	swordInput.innerSend = swordInput.nativeSend
+	controller.sendServerRequest = wrapper
+	swordInput.sendWrapper = wrapper
+	vape:Clean(function()
+		if controller.sendServerRequest == wrapper then
+			controller.sendServerRequest = swordInput.nativeSend
+		end
+	end)
+end)
+
+-- Frame upkeep: feed the cover's frame size, our own position trail, pending
+-- expiry, ghost recovery and the attacking flag the suppression reads.
+run(function()
+	local pump = (runService.PostSimulation or runService.Heartbeat):Connect(function(step)
+		swordState.FrameStep = step
+		swordState.FrameTime = swordState.FrameTime <= 0 and step or swordState.FrameTime + (step - swordState.FrameTime) * 0.1
+		swordState.Anchor.Frame = math.clamp(step, 0.001, 0.25)
+		local active = swordInput.attacking or swordInput.covered or (swordInput.adjuster and swordInput.adjuster.Enabled)
+		if not active then return end
+		if entitylib.isAlive then
+			local root = entitylib.character and entitylib.character.RootPart
+			if root then
+				local now = os.clock()
+				local times, positions = swordState.Trail.Times, swordState.Trail.Positions
+				local count = #times
+				local flying = vape.Modules and vape.Modules.Fly and vape.Modules.Fly.Enabled or false
+				if count > 0 and now - times[count] <= 0.25 then
+					local delta = root.Position - positions[count]
+					local moved = delta:Dot(delta)
+					if moved > swordConfig.SnapDistance * swordConfig.SnapDistance then
+						swordState.JumpAt = now
+						table.clear(times)
+						table.clear(positions)
+						swordState.Trail.Head = 1
+					else
+						local limit = (now - times[count]) * (flying and swordConfig.FlyJumpSpeed or swordConfig.JumpSpeed) + 1
+						if moved > limit * limit then swordState.JumpAt = now end
+					end
+				end
+				swordState.Trail:Track(root.Position, now)
+			end
+		end
+		local anchor = swordState.Anchor
+		if anchor.Pending and not swordInput.attacking then
+			local last = anchor.Sends[#anchor.Sends]
+			if last then last.Loose = true end
+			anchor:Due(workspace:GetServerTimeNow(), os.clock())
+		end
+		ghostTick(swordInput.lastMeta, swordInput.attacking and 1 or 0)
+		swordInput.attacking, swordInput.covered, swordInput.legit = false, false, false
+	end)
+	vape:Clean(pump)
+end)
+
+-- Melee damage receipts drive the cover's learning for every sender.
+run(function()
+	vape:Clean(vapeEvents.EntityDamageEvent.Event:Connect(function(data)
+		if not swordInput.hasSignal then return end
+		onDamageEvent(data)
+	end))
+end)
+
+run(function()
+	local adjuster
+	adjuster = vape.Categories.Combat:CreateModule({
 		Name = 'HitregAdjuster',
-		Function = function() end,
+		Function = function(callback)
+			if not callback then return end
+			local controller = bedwars.SwordController
+			local remote = attackRemote()
+			if not controller or type(controller.sendServerRequest) ~= 'function' or not remote then
+				vape:CreateNotification('HitregAdjuster', 'Your executor cannot run this module', 8, 'warning')
+				task.defer(function() if adjuster.Enabled then adjuster:Toggle(false) end end)
+				return
+			end
+			local anchor = swordState.Anchor
+			local state = swordState
+			local trail = swordState.Trail
+			local userId = lplr.UserId
+			local lastSwingClock = 0
+			local queued, deadline, waitingCopy, alive = nil, 0, false, true
+			local sendTarget
+			local tokens, tokenAt = state.Tokens, os.clock()
+			local sendRemote = remote
+
+			-- Waits for the next cover slot; returns true when a hit may send now.
+			local function Ready(character)
+				local stamp = character and character:GetAttribute('LastDamageTakenTime')
+				if character and type(stamp) == 'number' and stamp > anchor.Stamp
+					and character:GetAttribute('LastDamagedByUser') == userId then
+					if anchor.Stamp == 0 and not anchor.Pending then
+						anchor.Stamp = stamp
+					elseif anchor.Pending and character == sendTarget then
+						anchor:Settle(stamp)
+					end
+				end
+				local now = os.clock()
+				tokens = math.min(tokens + (now - tokenAt) * tokenRate, swordConfig.RateBurst)
+				tokenAt = now
+				anchor.Tokens = tokens
+				anchor.Slow = true
+				local wait = anchor:Due(workspace:GetServerTimeNow(), now)
+				local rate = swordInput.rate and swordInput.rate.Value or 36
+				if rate < 35 then wait = math.max(wait, anchor.Sent + 10 / math.max(rate - 1, 1) - now) end
+				if waitingCopy and not anchor.CopyAt then return false, wait end
+				local hand = controller.getHandItem and controller:getHandItem() or store.hand
+				local tool = hand and hand.tool
+				if tool and store.hand and store.hand.tool ~= tool then return false, wait end
+				if tool and store._equipPending and tick() - (store._equipSince or 0) < 0.5 then return false, wait end
+				return anchor:Spin(wait) <= 0, wait
+			end
+
+			-- Builds and fires the hit packet the game was about to send.
+			local function Send(args, due)
+				local ent = args[2]
+				local character = ent and ent.getInstance and ent:getInstance() or ent
+				local part = character and character.PrimaryPart
+				local humanoid = character and character:FindFirstChildOfClass('Humanoid')
+				local hand = controller.getHandItem and controller:getHandItem() or store.hand
+				local tool = hand and hand.tool
+				local meta = tool and bedwars.ItemMeta[tool.Name]
+				local root = lplr.Character and lplr.Character.PrimaryPart or entitylib.character and entitylib.character.RootPart
+				if not part or not part:IsDescendantOf(workspace) or (humanoid and humanoid.Health <= 0)
+					or not tool or not meta or not meta.sword or not entitylib.isAlive or not root
+					or controller.disableSwingState then
+					return false
+				end
+				local selfpos = root.Position
+				local targetpos = part.Position
+				local velocity = part.AssemblyLinearVelocity or Vector3.zero
+				local now = os.clock()
+				local reach = meta.sword.attackRange or 14.4
+				local maxDist = reach + swordConfig.ServerReach - swordConfig.RangeMargin
+				local lowPing = anchor.Low < 1
+				local lag = anchor.Low < 1 and anchor.Low or 0.04
+				if anchor.Mid and anchor.Mid > 0 and anchor.Mid < 0.5 then lag = math.min(lag, anchor.Mid * 1.5) end
+				lag = anchor.Least < 1 and math.min(lag, anchor.Least * 1.25) or lag
+				local ownLag = swordConfig.SelfLagLow + math.min(lag * swordConfig.SelfUplinkScale, swordConfig.SelfUplinkCap)
+				local serverpos = trail:At(now - ownLag * 0.5, selfpos)
+				local leadTime = swordConfig.TargetLag + (lowPing and math.min(anchor.Low * swordConfig.LagScale, swordConfig.LagLimit) or 0)
+				local leadX, leadZ = velocity.X * leadTime, velocity.Z * leadTime
+				if now - anchor.Sent < swordConfig.KickWindow + (lowPing and anchor.Low * 0.5 or 0) then
+					local dx, dz = targetpos.X - selfpos.X, targetpos.Z - selfpos.Z
+					local dist2 = dx * dx + dz * dz
+					if dist2 > 1e-6 then
+						local inv = 1 / math.sqrt(dist2)
+						dx, dz = dx * inv, dz * inv
+						local push = math.max(velocity.Y < -1 and swordConfig.KickFall or swordConfig.KickPush, leadX * dx + leadZ * dz)
+						leadX, leadZ = dx * push, dz * push
+					end
+				end
+				local lead2 = leadX * leadX + leadZ * leadZ
+				if lead2 > swordConfig.LagCap * swordConfig.LagCap then
+					local scale = swordConfig.LagCap / math.sqrt(lead2)
+					leadX, leadZ = leadX * scale, leadZ * scale
+				end
+				local aimed = Vector3.new(targetpos.X + leadX, targetpos.Y, targetpos.Z + leadZ)
+				local distance = math.max(math.min((aimed - selfpos).Magnitude, (aimed - serverpos).Magnitude), (targetpos - selfpos).Magnitude - swordConfig.Relief)
+				if distance > maxDist or now - state.JumpAt < swordConfig.JumpHold + math.min(anchor.Low, 0.4) * 0.5 then
+					return false
+				end
+				tokens = math.min(tokens + (now - tokenAt) * tokenRate, swordConfig.RateBurst)
+				tokenAt = now
+				if tokens < 1 then return false end
+				local claimed = targetpos
+				if velocity:Dot(velocity) > 0.25 then
+					local dx, dy, dz = selfpos.X - targetpos.X, selfpos.Y - targetpos.Y, selfpos.Z - targetpos.Z
+					if dx * dx + dy * dy + dz * dz > 1e-6 and velocity.X * dx + velocity.Y * dy + velocity.Z * dz > 0 then
+						local lead = velocity * swordConfig.ClaimLag
+						local mag2 = lead:Dot(lead)
+						claimed = mag2 > swordConfig.LeadCap * swordConfig.LeadCap
+							and targetpos + lead * (swordConfig.LeadCap / math.sqrt(mag2)) or targetpos + lead
+					end
+				end
+				local direct, fromServer = claimed - selfpos, claimed - serverpos
+				local dir = direct:Dot(direct) <= fromServer:Dot(fromServer) and direct or fromServer
+				local magnitude = dir.Magnitude
+				local unit = magnitude > 0.001 and dir / magnitude or Vector3.new(0, -1, 0)
+				local edge = claimed - unit * math.min(magnitude, reach - swordConfig.ClaimMargin)
+				local serverNow = workspace:GetServerTimeNow()
+				local airborne = (humanoid ~= nil and humanoid.FloorMaterial == Enum.Material.Air) or math.abs(velocity.Y) > 0.01
+				local ownVelocity = root.AssemblyLinearVelocity or Vector3.zero
+				local loose = airborne or (now - anchor.Sent < 0.45 and distance > reach - 0.5)
+					or distance > maxDist - (anchor.Least > swordConfig.AnchorNear and 3.5 or 2.5)
+					or velocity:Dot(velocity) > 441 or ownVelocity:Dot(ownVelocity) > 441
+					or math.abs(ownVelocity.Y) > 1
+				anchor:Mark(due < -anchor.Frame * 0.5 and -1 or due, serverNow, now, loose)
+				sendTarget = character
+				tokens -= 1
+				fireHit(sendRemote, {
+					weapon = tool,
+					chargedAttack = {chargeRatio = args[3] or 0},
+					entityInstance = character,
+					validate = {
+						raycast = {cameraPosition = {value = edge}, cursorDirection = {value = unit}},
+						targetPosition = {value = claimed},
+						selfPosition = {value = edge}
+					}
+				})
+				return true
+			end
+
+			local function Hook(...)
+				if not alive then return swordInput.nativeSend(...) end
+				if swordInput.attacking then return nil end
+				local hadArgs = queued ~= nil
+				queued, deadline, waitingCopy = table.pack(...), os.clock() + math.max(0.2, anchor.Stride * swordTick) + anchor.Frame, anchor.CopyAt ~= nil
+				if hadArgs then return nil end
+				task.spawn(function()
+					repeat
+						local ent = queued[2]
+						local character = ent and ent.getInstance and ent:getInstance() or ent
+						local ok, ready, wait = pcall(Ready, character)
+						if waitingCopy and not anchor.CopyAt then
+							queued, waitingCopy = nil, false
+							break
+						end
+						local sent = false
+						if ok and ready then
+							local sendOk, result = pcall(Send, queued, wait)
+							ok, sent = sendOk, result
+						end
+						if not ok then
+							queued, waitingCopy = nil, false
+						elseif sent then
+							local copyAt = anchor.CopyAt
+							local rate = swordInput.rate and swordInput.rate.Value or 36
+							if copyAt and rate >= 35 then
+								waitingCopy = true
+								deadline = os.clock() + math.max(copyAt - workspace:GetServerTimeNow(), 0) + swordConfig.Cover.CopyExpire + anchor.Frame + 0.05
+								(runService.PostSimulation or runService.Heartbeat):Wait()
+								if os.clock() >= deadline or not alive or not adjuster.Enabled or swordInput.attacking or not anchor.CopyAt then
+									queued, waitingCopy = nil, false
+								end
+							else
+								queued, waitingCopy = nil, false
+							end
+						elseif waitingCopy then
+							queued, waitingCopy = nil, false
+						else
+							(runService.PostSimulation or runService.Heartbeat):Wait()
+							if os.clock() >= deadline or not alive or not adjuster.Enabled or swordInput.attacking then
+								queued, waitingCopy = nil, false
+							end
+						end
+					until not queued
+				end)
+				return nil
+			end
+
+			controller.sendServerRequest = Hook
+			swordInput.innerSend = Hook
+			local previousSend = swordInput.nativeSend
+			adjuster:Clean(function()
+				alive = false
+				if controller.sendServerRequest == Hook then
+					controller.sendServerRequest = swordInput.sendWrapper or previousSend
+				end
+				swordInput.innerSend = previousSend
+				queued, waitingCopy, sendTarget = nil, false, nil
+			end)
+
+			adjuster:Clean((runService.PostSimulation or runService.Heartbeat):Connect(function(step)
+				anchor.Frame = math.clamp(step, 0.001, 0.25)
+				anchor.Slow = true
+				if entitylib.isAlive then
+					local root = lplr.Character and lplr.Character.PrimaryPart or entitylib.character and entitylib.character.RootPart
+					if root then
+						local now = os.clock()
+						local times, positions = trail.Times, trail.Positions
+						local count = #times
+						local flying = vape.Modules and vape.Modules.Fly and vape.Modules.Fly.Enabled or false
+						if count > 0 and now - times[count] <= 0.25 then
+							local delta = root.Position - positions[count]
+							local moved = delta:Dot(delta)
+							if moved > swordConfig.SnapDistance * swordConfig.SnapDistance then
+								state.JumpAt = now
+								table.clear(times)
+								table.clear(positions)
+								trail.Head = 1
+							else
+								local limit = (now - times[count]) * (flying and swordConfig.FlyJumpSpeed or swordConfig.JumpSpeed) + 1
+								if moved > limit * limit then state.JumpAt = now end
+							end
+						end
+						trail:Track(root.Position, now)
+					end
+				end
+			end))
+
+			local touchOnly = inputService.TouchEnabled and not inputService.MouseEnabled
+			local canHold = type(controller.isHoldAutoSwingDisabled) == 'function'
+				and type(controller.disableHoldAutoSwing) == 'function'
+				and type(controller.enableHoldAutoSwing) == 'function'
+			local wasHoldDisabled = canHold and controller:isHoldAutoSwingDisabled() or true
+			if not touchOnly and canHold then controller:disableHoldAutoSwing() end
+
+			local padCycle = 0
+			adjuster:Clean(inputService.InputBegan:Connect(function(input)
+				if touchOnly or input.UserInputType ~= Enum.UserInputType.Gamepad1 or input.KeyCode ~= Enum.KeyCode.ButtonR2 then return end
+				padCycle += 1
+				local cycle = padCycle
+				task.spawn(function()
+					repeat
+						if os.clock() - lastSwingClock >= (swordInput.reswing or 0.3)
+							and store.hand and store.hand.toolType == 'sword' and not controller.disableSwingState then
+							controller:swingSwordAtMouse()
+						end
+						(runService.PostSimulation or runService.Heartbeat):Wait()
+					until padCycle ~= cycle or not inputService:IsGamepadButtonDown(Enum.UserInputType.Gamepad1, Enum.KeyCode.ButtonR2)
+				end)
+			end))
+
+			local swingSignal = bedwars.ClientSyncEvents and bedwars.ClientSyncEvents.SwordSwing
+			if swingSignal and swingSignal.setPriority then
+				local connection
+				pcall(function()
+					connection = swingSignal:setPriority(500):connect(function(event)
+						if not event.isCancelled or not event:isCancelled() then lastSwingClock = os.clock() end
+					end)
+				end)
+				if connection then adjuster:Clean(connection) end
+			end
+
+			adjuster:Clean(function()
+				if not wasHoldDisabled and not touchOnly and canHold then controller:enableHoldAutoSwing() end
+			end)
+		end,
 		Tooltip = 'Sets how many hits you land in 10s, for both auras and your own swings.'
 	})
 	swordInput.rate = adjuster:CreateSlider({
@@ -7682,6 +9020,7 @@ run(function()
 	})
 	swordInput.adjuster = adjuster
 end)
+
 
 -- A damage event can arrive late, be missing, or cover a different swing.
 -- Count receipts in the same time window without using them to gate input.
@@ -7766,117 +9105,6 @@ local function withinSwordReach(origin, root, weapon, maxDistance)
 	return (point - closest).Magnitude <= reach
 end
 
-local function attackRemote()
-	local remote = swordInput.remote
-	if remote and remote.Parent then return remote end
-	local ok, call = pcall(function() return bedwars.Client:Get(remotes.AttackEntity) end)
-	swordInput.remote = ok and call and call.instance or nil
-	return swordInput.remote
-end
-
-local function sendAuraHit(remote, controller, sword, meta, requestedDelay, target)
-	local now = workspace:GetServerTimeNow()
-	local base = meta.sword and meta.sword.attackSpeed or 0.3
-	local live = base
-	local fury = lplr.Character and lplr.Character:GetAttribute('StatusEffect_fury_potion')
-	if swingSample.tool == sword.tool and swingSample.character == lplr.Character
-		and now >= swingSample.time and now - swingSample.time <= 1 then
-		live = swingSample.delay
-	elseif type(fury) == 'number' and fury - now > 0.3 then
-		local balance = bedwars.BlackMarketeerBalance
-		live = base * (2 - (balance and balance.FURY_POTION_ATTACK_SPEED_MULTIPLIER or 1.5))
-	end
-	local delay = math.max(swordInput.spacing(base, live), requestedDelay, 0.02)
-	-- A manual hit uses the same server cooldown, so continue from it.
-	local attack = controller.lastAttack
-	if attack and attack ~= swordInput.stamp and attack > lastAuraSwing then
-		swordInput.anchor = math.min(attack, now)
-	end
-	-- Keep a fixed rhythm instead of restarting the timer on a late frame. This
-	-- holds the same hit count at any FPS. Two hits never get closer than 10.5ms
-	-- under the spacing, which is what the server window tolerates.
-	local due = swordInput.anchor + delay
-	local ready = math.max(due - 0.005, lastAuraSwing + delay - 0.0105)
-	if now < ready then return false, ready - now end
-
-	local selfpos = entitylib.character.RootPart.Position
-	local targetpos = target.Character.PrimaryPart.Position
-	local offset = targetpos - selfpos
-	if offset.Magnitude < 0.01 then return false end
-	local dir = offset.Unit
-	local pos = selfpos + dir * math.max(offset.Magnitude - (meta.sword and meta.sword.attackRange or 14.4) + 0.001, 0)
-	local inventories = replicatedStorage:FindFirstChild('Inventories')
-	local inventory = inventories and inventories:FindFirstChild(lplr.Name)
-	remote:FireServer({
-		weapon = inventory and inventory:FindFirstChild(sword.tool.Name) or sword.tool,
-		chargedAttack = {chargeRatio = 0},
-		lastSwingServerTimeDelta = 0.5,
-		entityInstance = target.Character,
-		validate = {
-			raycast = {
-				cameraPosition = {value = pos},
-				cursorDirection = {value = dir}
-			},
-			targetPosition = {value = targetpos},
-			selfPosition = {value = pos}
-		}
-	})
-	swordInput.anchor = now - due < 0.05 and due or now
-	swordInput.stamp, swordInput.sentAt, lastAuraSwing = now, now, now
-	controller.lastAttack = now
-	store.attackReach = (offset.Magnitude * 100) // 1 / 100
-	store.attackReachUpdate = tick() + 1
-	if swordInput.observe then swordInput.observe(now) end
-	task.spawn(function()
-		pcall(function() controller:playSwordEffect(meta, false) end)
-		if meta.displayName and meta.displayName:find(' Scythe') then
-			pcall(function() bedwars.ScytheController:playLocalAnimation() end)
-		end
-		if vape.ThreadFix then setthreadidentity(8) end
-	end)
-	return true
-end
-
-local function swingAuraSword(sword, meta, requestedDelay, target)
-	local controller = bedwars.SwordController
-	if not controller or controller.disableSwingState or not controller.swingSwordAtMouse then return false end
-	if not sword.tool or (liveHandTool() or (store.hand and store.hand.tool)) ~= sword.tool then return false end
-	local remote = attackRemote()
-	if remote then return sendAuraHit(remote, controller, sword, meta, requestedDelay, target) end
-	-- Without the remote, fall back to the game's own swing.
-	local now = workspace:GetServerTimeNow()
-	local cooldown = meta.sword and meta.sword.attackSpeed or 0.3
-	if swingSample.tool == sword.tool and swingSample.character == lplr.Character
-		and now >= swingSample.time and now - swingSample.time <= math.max(1, swingSample.delay) then
-		cooldown = swingSample.delay
-	end
-	local delay = math.max(cooldown, requestedDelay, 0.02)
-	if swordInput.adjuster and swordInput.adjuster.Enabled then
-		delay = math.max(delay, 10 / math.clamp(swordInput.rate.Value, 1, 36))
-	end
-	local ready = math.max(swordInput.retryAfter, math.max(lastAuraSwing, controller.lastAttack or 0) + delay)
-	if now < ready then return false, ready - now end
-	local previous, attack, swing, sample = lastAuraSwing, controller.lastAttack, controller.lastSwing, swingSample.time
-	-- Reserve the slot before the call so a yielding or failed swing cannot be
-	-- retried by another target or the other module on the same frame.
-	lastAuraSwing = now
-	local ok, result = pcall(controller.swingSwordAtMouse, controller)
-	if not ok then
-		if now - lastAuraWarning >= 5 then
-			lastAuraWarning = now
-			warn('[NYX] Sword swing failed: ' .. tostring(result))
-		end
-		return false
-	end
-	-- Release our reservation only on an explicit refusal with no native swing.
-	-- A nil return is normal for controllers that return nothing on success.
-	if result == false and lastAuraSwing == now and controller.lastAttack == attack
-		and controller.lastSwing == swing and swingSample.time == sample then
-		lastAuraSwing = previous
-		swordInput.retryAfter = workspace:GetServerTimeNow() + 0.05
-	end
-	return result ~= false
-end
 
 -- Drive cosmetic motion from native swing evidence, never from proximity
 -- alone. Only the session that owns the wrist may reset it on disable.
@@ -9100,7 +10328,7 @@ run(function()
 
 		local delay = getAttackDelay(meta)
 		if SwingTime.Enabled then delay = math.max(delay, SwingTimeSlider.Value) end
-		local started, remaining = swingAuraSword(sword, meta, delay, v)
+		local started, remaining = swingAuraSword(sword, meta, delay, v, LegitAura and LegitAura.Enabled)
 		if started then lastAttackTime = tick() end
 		return remaining
 	end
@@ -9714,7 +10942,7 @@ run(function()
 									switchItem(sword.tool, 0)
 								end
 							elseif store.hand and store.hand.tool == held then
-								local _, remaining = swingAuraSword(sword, meta, ChargeTime.Value, ownedTarget)
+								local _, remaining = swingAuraSword(sword, meta, ChargeTime.Value, ownedTarget, LegitAura and LegitAura.Enabled)
 								-- At the default update rate or higher, wake on the cooldown
 								-- boundary. Keep deliberately slower refresh settings intact.
 								if remaining and UpdateRate.Value >= 60 then interval = math.min(interval, remaining) end
@@ -10053,56 +11281,8 @@ run(function()
 		vape:Clean(inputService.InputBegan:Connect(markPlayerInput))
 		vape:Clean(inputService.InputChanged:Connect(markPlayerInput))
 
-		if not vape.Libraries.swordtiming then
-			local timing = {
-				SafeSpacing = 0.296,
-				HighSpacing = 0.2925,
-				HitFloor = 0.285,
-				GapFloor = 0.2915,
-				ArrivalFloor = 0.2747,
-				CooldownCorrection = (0.017999999225139618 / 10) + 0.013412
-			}
-			local weaponSpacing = {[0.21] = 0.229, [0.25] = 0.249, [0.35] = 0.345, [0.4] = 0.341, [0.6] = 0.63}
-			function timing.Calculate(speed, fury, high, budget, hits)
-				local stock = speed == 0.3
-				local normal = high and timing.HighSpacing or timing.SafeSpacing
-				local spacing = stock and normal or weaponSpacing[speed] or speed + 0.03
-				if hits and hits ~= 35 then spacing = math.max(spacing, 10 / math.max(hits - 1, 1)) end
-				spacing = math.max(spacing * fury, budget)
-				local scale = spacing / (stock and normal or timing.SafeSpacing)
-				local gap = (scale < 1 and timing.GapFloor or timing.HitFloor) * scale
-				if stock and high then gap = math.max(gap, timing.GapFloor * fury, budget) end
-				return spacing, scale, gap, math.max(speed * fury - timing.CooldownCorrection, 0), stock
-			end
-			vape.Libraries.swordtiming = timing
-		end
-
 		if not bedwars.IdUtil then
 			bedwars.IdUtil = {generateId = function() return httpService:GenerateGUID(false) end}
-		end
-		if not bedwars.StatusEffectUtil then
-			local ok, util = pcall(function()
-				return require(replicatedStorage.TS['status-effect']['status-effect-util']).StatusEffectUtil
-			end)
-			if not (ok and type(util) == 'table') then
-				util = {}
-				function util:isActive(character, name)
-					if not character then return false end
-					local value = character:GetAttribute('StatusEffect_' .. name)
-					if value == nil then return false end
-					if type(value) == 'number' then
-						return value > workspace:GetServerTimeNow()
-					end
-					return value ~= false and value ~= 0
-				end
-			end
-			bedwars.StatusEffectUtil = util
-		end
-		if not bedwars.BlackMarketeerBalance then
-			local ok, balance = pcall(function()
-				return require(replicatedStorage.TS.balance['black-marketeer-balance']).BlackMarketeerBalance
-			end)
-			bedwars.BlackMarketeerBalance = ok and type(balance) == 'table' and balance or {FURY_POTION_ATTACK_SPEED_MULTIPLIER = 1.5}
 		end
 		if not bedwars.getShotData then
 			bedwars.getShotData = function(itemType)
