@@ -7800,16 +7800,114 @@ local function updateSwordAnimation(owner, enabled, mode, speed, noTween)
 end
 
 local Attacking
--- Sword-hit packets arriving faster than the server's ~0.2747s window get
--- muted. One shared floor keeps both auras under it.
-local auraHitSentAt = 0
+-- Sword-hit packets arriving faster than the server's allowed rate get
+-- muted. The floor is read from the real middleware (req/min -> seconds),
+-- defaulting to 216/min = 36 hits per 10s, and is shared by both auras.
+local auraHitSentAt, auraHitFloor = 0, 60 / 216
 local function fireAuraHit(remote, packet)
+	if not fireAuraHit.readRate then
+		fireAuraHit.readRate = true
+		local ok, limit = pcall(function()
+			return bedwars.Handler:Get(remotes.AttackEntity):GetRateLimit()
+		end)
+		if ok and type(limit) == 'number' and limit > 0 then
+			auraHitFloor = 60 / limit
+		end
+	end
 	local now = workspace:GetServerTimeNow()
-	if now - auraHitSentAt < 0.2747 then return false end
+	if now - auraHitSentAt < auraHitFloor then return false end
 	auraHitSentAt = now
-	remote:FireServer(packet)
+	if type(remote) == 'table' and type(remote.SendToServer) == 'function' then
+		remote:SendToServer(packet)
+	else
+		remote:FireServer(packet)
+	end
 	return true
 end
+
+-- The upvalue that holds Knit inside the sword effect functions is located
+-- by VALUE (the Knit table), never by a hardcoded index: the game updates
+-- shift upvalue order and writing the wrong slot corrupts the controller.
+local auraPatched = {}
+local swordEffectGuard = {}
+local function swordEffectFunc()
+	if swordEffectGuard.original then return swordEffectGuard.original end
+	local controller = bedwars.SwordController
+	if not controller then return nil end
+	local mt = getmetatable(controller)
+	if type(mt) == 'table' and type(mt.__index) == 'table' and type(mt.__index.playSwordEffect) == 'function' then
+		return mt.__index.playSwordEffect
+	end
+	return controller.playSwordEffect
+end
+local function patchKnitUpvalue(func, fallbackIndex, value)
+	if type(func) ~= 'function' then return end
+	local dbg = debug
+	if type(dbg) ~= 'table' or type(dbg.getupvalue) ~= 'function' or type(dbg.setupvalue) ~= 'function' then return end
+	if type(islclosure) == 'function' and not islclosure(func) then return end
+	local index, original
+	if type(bedwars.Knit) == 'table' then
+		for i = 1, 20 do
+			local ok, name, v = pcall(dbg.getupvalue, func, i)
+			if not ok or name == nil then break end
+			if v == bedwars.Knit then index, original = i, v break end
+		end
+	end
+	if not index then
+		local ok, _, v = pcall(dbg.getupvalue, func, fallbackIndex)
+		if ok and type(v) == 'table' then index, original = fallbackIndex, v end
+	end
+	if index and pcall(dbg.setupvalue, func, index, value) then
+		table.insert(auraPatched, {func = func, index = index, original = original, value = value})
+	end
+end
+local function restoreKnitUpvalues()
+	for i = #auraPatched, 1, -1 do
+		local p = auraPatched[i]
+		pcall(function()
+			local _, cur = debug.getupvalue(p.func, p.index)
+			if cur == p.value then debug.setupvalue(p.func, p.index, p.original) end
+		end)
+		auraPatched[i] = nil
+	end
+end
+
+-- The game's own swing effect can crash inside animation-util while the
+-- viewmodel remounts; the throw aborts attackEntity mid-call and the sword
+-- stays frozen. Guard it while the aura owns the swing visuals.
+local function guardSwordEffect()
+	local controller = bedwars.SwordController
+	if not controller or swordEffectGuard.target then return end
+	local mt = getmetatable(controller)
+	local target = (type(mt) == 'table' and type(mt.__index) == 'table' and type(mt.__index.playSwordEffect) == 'function') and mt.__index
+		or (type(controller.playSwordEffect) == 'function' and controller or nil)
+	if not target then return end
+	local original = target.playSwordEffect
+	target.playSwordEffect = function(...)
+		local ok, result = pcall(original, ...)
+		if ok then return result end
+		return nil
+	end
+	swordEffectGuard.target, swordEffectGuard.original = target, original
+end
+local function unguardSwordEffect()
+	if swordEffectGuard.target then
+		pcall(function()
+			if swordEffectGuard.target.playSwordEffect ~= swordEffectGuard.original then
+				swordEffectGuard.target.playSwordEffect = swordEffectGuard.original
+			end
+		end)
+		swordEffectGuard.target, swordEffectGuard.original = nil, nil
+	end
+end
+
+-- The crash is game-side and happens on manual swings too (after the aura
+-- is off), so the guard stays installed for the session and is released on
+-- unload rather than per toggle.
+run(function()
+	guardSwordEffect()
+	vape:Clean(unguardSwordEffect)
+end)
 run(function()
 	local Killaura
 	local Targets
@@ -7917,7 +8015,7 @@ run(function()
 		local _remotes = getgenv().remotes or remotes
 		projectileRemote = bedwars.Client:Get(_remotes.FireProjectile).instance
 		pcall(function()
-			AttackRemote = bedwars.Client:Get(_remotes.AttackEntity).instance
+			AttackRemote = bedwars.Client:Get(_remotes.AttackEntity)
 		end)
 	end)
 
@@ -8175,11 +8273,18 @@ run(function()
 		local tool = store.hand and store.hand.tool
 		local toolName = tool and tool.Name:lower() or ""
 
-		-- 1. Fire ClientSyncEvent SwordSwing
+		-- 1. Fire ClientSyncEvent SwordSwing (full field set: the game's own
+		-- listener indexes swordType/attackSpeed and crashes on a bare event)
 		pcall(function()
 			local signal = bedwars.ClientSyncEvents and bedwars.ClientSyncEvents.SwordSwing
-			if signal and signal.Fire then
-				signal:Fire({player = lplr})
+			if signal and signal.Fire and tool then
+				signal:Fire({
+					player = lplr,
+					swordType = tool.Name,
+					attackSpeed = meta and meta.sword and meta.sword.attackSpeed or 0.3,
+					chargedAttack = {chargeRatio = 0},
+					isCancelled = function() return false end
+				})
 			end
 		end)
 
@@ -9970,7 +10075,7 @@ run(function()
 	local anims, AnimDelay, AnimTween, armC0 = vape.Libraries.auraanims, tick()
 	local AttackRemote = {FireServer = function() end}
 	task.spawn(function()
-		AttackRemote = bedwars.Client:Get(remotes.AttackEntity).instance
+		AttackRemote = bedwars.Client:Get(remotes.AttackEntity)
 	end)
 
 	local function getAttackData()
@@ -10008,22 +10113,27 @@ run(function()
 				end
 
 				if Animation.Enabled and not (identifyexecutor and table.find({'Argon', 'Delta'}, ({identifyexecutor()})[1])) then
-					local fake = {
-						Controllers = {
-							ViewmodelController = {
+					local controllers = (bedwars.Knit and bedwars.Knit.Controllers) or {}
+					local vm = controllers.ViewmodelController or bedwars.ViewmodelController
+					local fake = setmetatable({
+						Controllers = setmetatable({
+							ViewmodelController = setmetatable({
 								isVisible = function()
+									if vm then return vm:isVisible() end
 									return not Attacking
 								end,
 								playAnimation = function(...)
-									if not Attacking then
-										bedwars.ViewmodelController:playAnimation(select(2, ...))
+									if vm and not Attacking then
+										return vm:playAnimation(select(2, ...))
 									end
+									return nil
 								end
-							}
-						}
-					}
-					pcall(debug.setupvalue, oldSwing or bedwars.SwordController.playSwordEffect, 6, fake)
-					pcall(debug.setupvalue, bedwars.ScytheController.playLocalAnimation, 3, fake)
+							}, {__index = vm})
+						}, {__index = controllers})
+					}, {__index = bedwars.Knit})
+					patchKnitUpvalue(swordEffectFunc(), 7, fake)
+					patchKnitUpvalue(bedwars.ScytheController and bedwars.ScytheController.playLocalAnimation, 3, fake)
+					guardSwordEffect()
 
 					task.spawn(function()
 						local started = false
@@ -10172,8 +10282,7 @@ run(function()
 						lplr.PlayerGui.MobileUI['2'].Visible = true
 					end)
 				end
-				pcall(debug.setupvalue, oldSwing or bedwars.SwordController.playSwordEffect, 6, bedwars.Knit)
-				pcall(debug.setupvalue, bedwars.ScytheController.playLocalAnimation, 3, bedwars.Knit)
+				restoreKnitUpvalues()
 				Attacking = false
 				if armC0 then
 					AnimTween = tweenService:Create(gameCamera.Viewmodel.RightHand.RightWrist, TweenInfo.new(AnimationTween.Enabled and 0.001 or 0.3, Enum.EasingStyle.Exponential), {
