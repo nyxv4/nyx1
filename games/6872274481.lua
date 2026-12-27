@@ -7817,6 +7817,9 @@ local function fireAuraHit(remote, packet)
 	local now = workspace:GetServerTimeNow()
 	if now - auraHitSentAt < auraHitFloor then return false end
 	auraHitSentAt = now
+	if type(packet) == 'table' and packet.lastSwingServerTimeDelta == nil then
+		packet.lastSwingServerTimeDelta = 0.5
+	end
 	if type(remote) == 'table' and type(remote.SendToServer) == 'function' then
 		remote:SendToServer(packet)
 	else
@@ -10267,7 +10270,7 @@ run(function()
 						entitylib.character.RootPart.CFrame = CFrame.lookAt(entitylib.character.RootPart.Position, Vector3.new(vec.X, entitylib.character.RootPart.Position.Y + 0.001, vec.Z))
 					end
 
-					task.wait(#attacked > 0 and #attacked * 0.02 or 1 / UpdateRate.Value)
+					task.wait(#attacked > 0 and math.max(#attacked * 0.02, auraHitFloor) or math.max(1 / UpdateRate.Value, auraHitFloor))
 				until not Killaura.Enabled
 			else
 				store.KillauraTarget = nil
@@ -10283,6 +10286,7 @@ run(function()
 					end)
 				end
 				restoreKnitUpvalues()
+				unguardSwordEffect()
 				Attacking = false
 				if armC0 then
 					AnimTween = tweenService:Create(gameCamera.Viewmodel.RightHand.RightWrist, TweenInfo.new(AnimationTween.Enabled and 0.001 or 0.3, Enum.EasingStyle.Exponential), {
