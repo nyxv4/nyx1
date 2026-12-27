@@ -7636,22 +7636,6 @@ run(function()
 	end)
 end)
 
-run(function()
-	local adjuster = vape.Categories.Combat:CreateModule({
-		Name = 'HitregAdjuster',
-		Function = function() end,
-		Tooltip = 'Limits automatic swings from either aura. Manual input and weapon cooldowns stay under game control.'
-	})
-	swordInput.rate = adjuster:CreateSlider({
-		Name = 'Hitreg',
-		Min = 1,
-		Max = 36,
-		Default = 36,
-		Suffix = function(value) return value == 1 and 'swing / 10s' or 'swings / 10s' end,
-		Tooltip = 'Target rate for automatic swings. Slower weapons keep their own cooldown.'
-	})
-	swordInput.adjuster = adjuster
-end)
 
 -- A damage event can arrive late, be missing, or cover a different swing.
 -- Count receipts in the same time window without using them to gate input.
@@ -7816,16 +7800,6 @@ local function updateSwordAnimation(owner, enabled, mode, speed, noTween)
 end
 
 local Attacking
--- The server mutes players whose sword-hit packets arrive faster than the
--- real hit window. One shared floor keeps both auras under it.
-local auraHitSentAt = 0
-local function fireAuraHit(remote, packet, spacing)
-	local now = workspace:GetServerTimeNow()
-	if now - auraHitSentAt < (spacing or 0.285) then return false end
-	auraHitSentAt = now
-	remote:FireServer(packet)
-	return true
-end
 run(function()
 	local Killaura
 	local Targets
@@ -8033,7 +8007,7 @@ run(function()
 		local dir = CFrame.lookAt(selfPos, targetPos).LookVector
 		local pos = selfPos + dir * math.max(delta - 14.399, 0)
 
-		return fireAuraHit(AttackRemote, {
+		AttackRemote:FireServer({
 			weapon = weapon,
 			chargedAttack = {chargeRatio = 0},
 			entityInstance = entityInstance,
@@ -8046,6 +8020,7 @@ run(function()
 				selfPosition = {value = pos}
 			}
 		})
+		return true
 	end
 
 	local function isOnTinker()
@@ -10137,7 +10112,7 @@ run(function()
 									store.attackReachUpdate = tick() + 1
 
 									-- Higher update rate = tighter hit floor: 120hz->36, 60->35, 30->34 per 10s
-									fireAuraHit(AttackRemote, {
+									AttackRemote:FireServer({
 										weapon = sword.tool,
 										chargedAttack = {chargeRatio = 0},
 										entityInstance = v.Character,
@@ -10149,7 +10124,7 @@ run(function()
 											targetPosition = {value = actualRoot.Position},
 											selfPosition = {value = pos}
 										}
-									}, 10 / math.floor(33.5 + UpdateRate.Value / 40))
+									})
 								end
 							end
 						end
@@ -24207,7 +24182,7 @@ run(function()
 end)
 
 run(function()
-	-- Enhancement port: Nuker (World) and its supporting components.
+	-- Enhancement port: Nuker (World), HitregAdjuster (Combat) and the components they share.
 	-- Short names are kept from the source so the logic stays 1 of 1; the adapters below map them onto this file's APIs.
 	local a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r, s, t, u, v, w, x, y, z, A, B, C, D, E, F, G, H, I, J =
 		math, table, string, task, os, bit32, buffer, coroutine, debug, Vector2, Vector3, CFrame, Color3, UDim, UDim2,
@@ -24330,6 +24305,83 @@ run(function()
 		end
 	end)()
 
+	K.Ping2 = { Median = 0, Jitter = 0, Limit = nil, Pending = nil, Samples = {}, Streak = 0, Began = 0, Back = 0 }
+	K.Sample = (function()
+		local a_ = K.Services
+		local a0 = K.Ping2
+		return function()
+			repeat
+				a0.Pending = e.clock()
+				local a1 = B(function()
+					a_.RobloxReplicatedStorage.GetServerVersion:InvokeServer()
+				end)
+				local a2 = e.clock() - a0.Pending
+				if a1 and a0.Pending > a0.Began then
+					a0.Began, a0.Back = a0.Pending, e.clock()
+				end
+				a0.Pending = nil
+				if a1 then
+					if a0.Limit and a2 > a0.Limit then
+						a0.Streak += 1
+						if a0.Streak >= 10 then
+							b.clear(a0.Samples)
+							a0.Streak, a0.Limit = 0, nil
+						end
+					else
+						a0.Streak = 0
+						b.insert(a0.Samples, a2)
+						if #a0.Samples > 60 then
+							b.remove(a0.Samples, 1)
+						end
+					end
+					local a3 = b.clone(a0.Samples)
+					b.sort(a3)
+					if #a3 > 0 then
+						a0.Median = a3[(#a3 + 1) // 2]
+						a0.Jitter = a3[a.ceil(#a3 * 0.9)] - a0.Median
+						a0.Limit = #a3 >= 20 and a0.Median + a.max(0.03, a0.Jitter * 3) or nil
+					end
+				end
+				d.wait(a1 and a.max(0.1 - a2, 0) or 1)
+			until false
+		end
+	end)()
+	local a_ = (function()
+		local a_ = K.Ping2
+		a_.Witness = (function()
+			local a0 = K.Services
+			local a1 = K.Ping2
+			return function()
+				local a2 = e.clock()
+				local a3 = B(function()
+					a0.RobloxReplicatedStorage.GetServerVersion:InvokeServer()
+				end)
+				if a3 and a2 > a1.Began then
+					a1.Began, a1.Back = a2, e.clock()
+				end
+			end
+		end)()
+		a_.Get = (function()
+			local a0 = K.Ping2
+			return function()
+				local a1 = a0.Pending and e.clock() - a0.Pending or 0
+				local a2 = a0.Limit ~= nil and a1 > a0.Limit
+				return a.max(a0.Median, a1), a2
+			end
+		end)()
+		local SampleThread = d.spawn(K.Sample)
+		av.Cat:Clean(function()
+			B(d.cancel, SampleThread)
+		end)
+		return a_
+	end)()
+	store.roundTrip = a_.Get
+	av.Cat:Clean(function()
+		if store.roundTrip == a_.Get then
+			store.roundTrip = nil
+		end
+	end)
+
 	K.SlotController2 = {
 		Calls = {},
 		Owner = nil,
@@ -24382,6 +24434,750 @@ run(function()
 			end
 			return a7.Value == a6 and a4.Frame >= a4.Changed + 2
 		end
+	end)()
+
+	K.Constants6 = {
+		Stock = 0.3,
+		Tolerance = 0.019,
+		Margin = 0.03,
+		Correction = (0.017999999225139618 / 10) + 0.013412,
+		Budget = 0.2,
+		Floors = { Arrival = 0.2747, Gap = 0.2915, Hit = 0.285 },
+		Safe = { Spacing = 0.296, Floor = 0.296 },
+		High = { Spacing = 0.2925, Floor = 0.2925 },
+		Weapons = { [0.21] = 0.229, [0.25] = 0.249, [0.35] = 0.345, [0.4] = 0.341, [0.6] = 0.63 },
+		Fixed = { frosty_hammer = 0.3 },
+		Lock = {
+			Tick = 1 / 60,
+			Drift = 0.004,
+			Nudge = 0.001,
+			Phase = 0.0085,
+			Edge = 0.0035,
+			Floor = 0.25,
+			Ghost = 0.3,
+			Ping = 0.2,
+			Stride = 600 / 36,
+		},
+		Anchor = {
+			Tick = 1 / 60,
+			Stride = 17,
+			Wait = 2,
+			Lost = 1.5,
+			Ping = 0.4,
+			Margin = 0.004,
+			Quantile = 0.85,
+			Fast = 0.003,
+			Cold = 0,
+			Even = 0.5,
+			Step = 0.0008,
+			Bump = 0.001,
+			Cap = 0.005,
+			Floor = 0.4,
+			Guard = 0.0035,
+			Lead = 0.0025,
+			Fury = { Floor = 0.4, Guard = 0.0035, Lead = 0.0025 },
+			Spread = 0.008,
+			Reach = 0.011,
+			Raise = 0.003,
+			Ceiling = 0.01,
+			Decay = 0.0005,
+			Settle = 20,
+			Drop = 0.005,
+			Fine = 1 / 45,
+			Learn = 1 / 18,
+			Ring = 6,
+			Wide = 0.008,
+			Wider = 0.012,
+			Slow = 1 / 8,
+			Least = 0.005,
+			Baseline = 0.03,
+			Stretch = 0.15,
+			Every = 8,
+			Off = 0.25,
+			Strays = 3,
+			Blend = 0.2,
+			Hold = 20,
+			Near = 0.06,
+			Hand = 0.036,
+			Ease = 0.00025,
+			Far = 0.16,
+			Spikes = 3,
+			Widen = 0.00005,
+			Nudge = 0.0005,
+			Late = 0.005,
+			Room = 0.026,
+			Inch = 0.002,
+			Center = 0.0095,
+			Skew = 0.1,
+			Back = 0.0015,
+		},
+	}
+	K.Spin = function(a4, a5)
+		local a6 = a4.Frame == a4.Frame and a4.Frame or 0
+		local a7 = a6 <= 0.006 and 0.002 or a.min(a6 * 0.5, 0.004)
+		if not (a5 > 0 and a5 < a7) then
+			return a5
+		end
+		local a8 = e.clock() + a5
+		repeat
+		until e.clock() >= a8
+		return 0
+	end
+	local a4 = (function()
+		local a4 = {
+			Anchor = (function()
+				local a4 = {
+					Due = (function()
+						local a4 = K.Services
+						local a5 = K.Constants6
+						local a6 = a_
+						return function(a7, a8, a9)
+							local ba = a5.Anchor
+							local bb = a4.LocalPlayer
+							local bc, bd = false
+							if bb then
+								bc, bd = B(bb.GetNetworkPing, bb)
+							end
+							if bc and y(bd) == "number" and bd == bd and a.abs(bd) < a.huge then
+								local be = a.min(a9 - a7.Checked, ba.Settle)
+								a7.Low = if bd < a7.Low then bd else a7.Low + (bd - a7.Low) * be / ba.Settle
+								a7.Least = bd > 0 and a.min(a7.Least, bd) or a7.Least
+							end
+							a7.Checked = a9
+							local be = a7.Least < 1
+									and a.max((a7.Least - ba.Room) / 2, 0) + a.clamp(
+										(a7.Least - ba.Near) / 4,
+										0,
+										ba.Tick * 1.5
+									)
+								or 0
+							if
+								a7.Mid
+								and a7.Least < 1
+								and a7.Least > ba.Hand + a.max(ba.Hold - a7.Hits, 0) * ba.Ease
+							then
+								a7.Shift, a7.Stage =
+									a.clamp(
+										a7.Mid
+											- ba.Reach
+											+ ba.Guard
+											- ba.Lead
+											- ba.Tick
+											+ (a7.Low > ba.Far and ba.Tick / 2 or ba.Late),
+										0,
+										be
+									),
+									2
+							elseif a7.Shift > be then
+								a7.Shift, a7.Stage, a7.Streak, a7.Slack = be, 0, 0, a.huge
+							end
+							local bf = a7.Pending
+								and a7.Mid ~= nil
+								and a7.Mid < (a7.Pace - 2) * ba.Tick
+								and a7.Phase ~= nil
+								and (a7.Low > ba.Far or a7.Low + a7.Frame > a7.Pace * ba.Tick)
+								and a7.Low < 1
+							if a7.Pending and a7.Proof == 0 and a6.Began >= a7.Sent then
+								a7.Proof = a6.Back
+							end
+							local bg = a7.Pending and a9 - a7.Sent > ba.Lost
+							-- A rejected hit never confirms, and the witness invoke can be slow or unavailable.
+							local ConfirmDeadline =
+								a.clamp(a.max(a6.Median, a7.Low * 2) + 0.12, a7.Stride * ba.Tick, ba.Lost)
+							local bh = a7.Pending
+								and not bg
+								and not bf
+								and (
+									a7.Proof > 0 and a9 > a7.Proof + a.min(a.max(ba.Tick, a7.Frame) * 2, 0.1)
+									or a9 - a7.Sent > ConfirmDeadline
+								)
+							if bg or bh then
+								if y(getgenv) == "function" and getgenv().KaDebug then
+									warn(
+										string.format(
+											"[ka] unconfirmed hit dropped after %.3fs, proof=%s, deadline=%.3f, median=%.3f, low=%.3f",
+											a9 - a7.Sent,
+											tostring(a7.Proof > 0),
+											ConfirmDeadline,
+											a6.Median,
+											a7.Low
+										)
+									)
+								end
+								a7.Pending, a7.Count, a7.Probe = false, 0, true
+								a7.Held = bh and a7.Sent + a7.Pace * ba.Tick + ba.Margin or 0
+								if bh or a9 - a7.Sent < ba.Wait then
+									a7.Stamp = bh and a7.Stamp or a.max(a7.Stamp, a8)
+									local bi = a7.Sends[#a7.Sends]
+									if bi then
+										bi.Lost = true
+									end
+									a7.Lost += 1
+								end
+							end
+							bf = bf and a7.Pending
+							if
+								a7.Pending
+								and a7.Stamp == 0
+								and #a7.Sends == 1
+								and a7.Low + a7.Frame > (a7.Stride + 3) * ba.Tick
+								and a7.Low < 1
+							then
+								return a7.Sent + (a7.Stride + 1) * ba.Tick - a9
+							end
+							if a7.Pending and not bf and not a7.Void then
+								return ba.Lost
+							end
+							if a7.Stamp == 0 then
+								return a.max(-1, a7.Held - a9)
+							end
+							local bi = a7.Server + (a7.Mid or 0)
+							local bj = bf
+									and not a7.Void
+									and a.max(a7.Stamp, bi + (((a7.Phase or 0) - bi * 60) % 1) * ba.Tick)
+								or a7.Stamp
+							a7.Base, a7.Piped = bj, bf
+							a7.Pace = a.max(a7.Stride, a7.Prior)
+							local bk = a7.Pace < ba.Stride and ba.Fury or ba
+							local bl = (a7.Pace - 1) * ba.Tick
+								- a.min(a.max(a7.Low * bk.Floor, a7.Low / 2 - ba.Spread), ba.Reach)
+								+ bk.Guard
+								+ a7.Guard
+								- a7.Shift
+								- (a7.Frame > ba.Slow and 0 or bk.Lead)
+							if a7.Mid then
+								local bm = a.min(a7.Frame * 0.35, 0.004)
+								local bn = a7.Hits <= 2 and 0.55 or 0.8
+								local bo = a7.Low < 1 and a.min(a7.Mid, a7.Low * bn) or a7.Mid
+								local bp = (a7.Pace - 0.45) * ba.Tick - bo + a7.Guard - bm
+								local bq = (a7.Pace - 1) * ba.Tick - a.min(a7.Low * bn + 0.002, 0.16) + a7.Guard
+								a7.Goal = bj + a.max(bp, bq)
+							else
+								a7.Goal = bj + bl
+								if a7.Up then
+									local bm = a.clamp(a7.Up, ba.Least, a.max(a7.Low + ba.Cap, ba.Least))
+									local bn = a7.Pace * ba.Tick
+										- bm
+										- (
+											a7.Frame > ba.Slow and ba.Wide
+											or a7.Probe and 0
+											or a7.Frame > ba.Fine and ba.Wide
+											or ba.Margin
+										)
+									a7.Goal = bj + a.max(bn, bl)
+								end
+							end
+							if a7.Void and a7.Goal < a8 then
+								local bm = a.max(a.ceil((a8 - a7.Goal) / ba.Tick - ba.Skew), 0) * ba.Tick
+								a7.Base, a7.Goal = bj + bm, a7.Goal + bm
+							end
+							return a.max(
+								a7.Goal - a8,
+								a7.Held - a9,
+								bf and not a7.Void and a7.Sent + (a7.Pace - 2) * ba.Tick - a9 or -1
+							)
+						end
+					end)(),
+					Hear = (function()
+						local a4 = K.Services
+						return function(a5, a6, a7)
+							local a8 = a4.LocalPlayer
+							if x(a6) ~= "Instance" or not a8 then
+								return
+							end
+							local a9, ba = a6:GetAttribute("LastDamageTakenTime"), a6:GetAttribute("LastDamagedByUser")
+							local bb = (a5.Up or a5.Low / 2) + 2 / 60
+							if
+								y(a9) == "number"
+								and a9 > a5.Stamp
+								and (
+									ba == nil
+									or ba == a8.UserId
+									or a7 and a5.Pending and a9 >= a5.Server and a9 - a5.Server <= bb
+								)
+							then
+								a5:Settle(a9)
+							end
+							if not a5.Pending or w:GetServerTimeNow() - a5.Server <= (a5.Up or 0.02) + 0.01 then
+								return
+							end
+							local bc = a6:GetAttributeChangedSignal("LastDamageTakenTime"):Once(function()
+								local bc, bd =
+									a6:GetAttribute("LastDamageTakenTime"), a6:GetAttribute("LastDamagedByUser")
+								if
+									y(bc) == "number"
+									and bc > a5.Stamp
+									and (
+										bd == nil
+										or bd == a8.UserId
+										or a7 and a5.Pending and bc >= a5.Server and bc - a5.Server <= bb
+									)
+								then
+									a5:Settle(bc)
+								end
+							end)
+							d.delay(0.15, function()
+								if bc.Connected then
+									bc:Disconnect()
+								end
+							end)
+						end
+					end)(),
+					Mark = (function()
+						local a4 = K.Constants6
+						local a5 = a_
+						return function(a6, a7, a8, a9, ba)
+							local bb = a4.Anchor
+							a6.Free = a7 < -bb.Tick or a6.Stamp == 0 or a6.Held > 0
+							a6.Held = 0
+							if a6.Pending and not a6.Free and not a6.Piped and #a6.Sends > 0 then
+								a6.Sends[#a6.Sends].Lost = true
+								a6.Lost += 1
+							end
+							a6.Sent, a6.Server, a6.Pending, a6.Proof = a9, a8, true, 0
+							a6.Prior = a6.Stride
+							b.insert(a6.Sends, {
+								Server = a8,
+								Base = a6.Base,
+								Free = a6.Free,
+								Slip = a8 - a6.Goal,
+								Stride = a6.Pace,
+								Done = false,
+								Probe = a6.Probe and a6.Frame <= bb.Slow,
+								Lost = false,
+								Loose = ba == true,
+								Piped = a6.Piped,
+								Fix = a6.Void,
+								Early = false,
+							})
+							if #a6.Sends > bb.Ring then
+								b.remove(a6.Sends, 1)
+							end
+							a6.Piped, a6.Void = false, false
+							d.defer(a5.Witness)
+						end
+					end)(),
+					Settle = (function()
+						local a4 = K.Services
+						local a5 = K.Constants6
+						return function(a6, a7)
+							if y(a7) ~= "number" or a7 ~= a7 then
+								return
+							end
+							local a8 = a5.Anchor
+							local a9
+							local ba = 0
+							for bb = #a6.Sends, 1, -1 do
+								local bc = a6.Sends[bb]
+								if
+									bc.Server
+										+ (bc.Fix and (a6.Mid or 0) - a8.Tick / 4 or bc.Piped and (a6.Mid or 0) / 2 or 0)
+									< a7
+								then
+									a9, ba = bc, bb
+									break
+								end
+							end
+							local bb = a4.LocalPlayer
+							local bc, bd = false
+							if bb then
+								bc, bd = B(bb.GetNetworkPing, bb)
+							end
+							local be = if bc
+									and y(bd) == "number"
+									and bd == bd
+									and a.abs(bd) < a.huge
+								then bd
+								elseif a6.Low < a.huge then a6.Low
+								else 0
+							local bf = a9 ~= nil and a9.Lost
+							local bg = 0
+							if a9 and not a9.Done and a7 > a6.Stamp then
+								for bh = 1, ba - 1 do
+									local bi = a6.Sends[bh]
+									if not bi.Done and not bi.Lost and a6.Sends[bh + 1].Piped then
+										bi.Early, bi.Lost, bi.Loose, a6.Lost = not bi.Loose, true, true, a6.Lost + 1
+									end
+								end
+							end
+							for bh, bi in a6.Sends do
+								if bi.Lost and bi.Server < a7 then
+									bi.Lost, a6.Lost = false, a6.Lost - 1
+									if not bf and not bi.Free and bi.Loose and a6.Least > a8.Near and a6.Least < 1 then
+										a6.Guard = a.min(a6.Guard + a8.Decay, a8.Ceiling)
+									end
+									if not bf and not bi.Loose and not bi.Free then
+										local bj = bi.Base + (bi.Stride - 1) * a8.Tick - bi.Server
+										if a6.Top and bj < a6.Top then
+											a6.Top, a6.Bottom = bj, bj - a8.Tick / 2
+										end
+										a6.Guard = a.min(a6.Guard + a8.Raise, a8.Ceiling)
+										a6.Shift, a6.Stage, a6.Streak, a6.Slack = 0, 0, 0, a.huge
+										if a6.Up then
+											a6.Up -= a8.Drop
+										end
+									end
+									bg += (bi.Early and not bf and not bi.Free) and a8.Back or 0
+									bi.Free, bi.Early = true, false
+								end
+							end
+							local bh = a9 and a7 - a9.Server or -1
+							if not a9 or a9.Done or a7 <= a6.Stamp or bh > a8.Wait then
+								a6.Stamp = a.max(a6.Stamp, a7)
+								return
+							end
+							a9.Done = true
+							local bi = a6.Stamp
+							local bj = a6.Phase and (a7 * 60 - a6.Phase + 0.5) % 1 - 0.5 or 0
+							local bk = a.abs(bj) > a8.Off
+							a6.Strays = bk and a6.Strays + 1 or 0
+							if not a6.Phase or a6.Strays > a8.Strays then
+								a6.Phase, a6.Strays, bk = a7 * 60 % 1, 0, false
+							elseif not bk then
+								a6.Phase = (a6.Phase + bj * a8.Blend) % 1
+							end
+							a6.Stamp, a6.Hits = bk and a7 + ((a6.Phase - a7 * 60) % 1) * a8.Tick or a7, a6.Hits + 1
+							if a9.Server == a6.Server then
+								a6.Pending, a6.Void = false, false
+							end
+							a6.Held = 0
+							local bl = a6.Sends[ba + 1]
+							if bl and bl.Piped and not bl.Done then
+								a6.Void = a6.Pending and bl.Server == a6.Server and a6.Stamp - bl.Base > a8.Tick / 2
+								bl.Slip, bl.Free =
+									bl.Slip + bl.Base - a6.Stamp, bl.Free or a6.Stamp - bl.Base > a8.Tick / 2
+								bl.Base = a6.Stamp
+							end
+							local bm = a6.Low > a8.Far and a6.Low < 1
+							local bn = a6.Top and bh - a8.Tick - a6.Top or 0
+							local bo = bm and a8.Nudge or 0
+							a6.Spikes = bn > 0 and a6.Spikes + 1 or 0
+							if not a6.Top or (a6.Spikes > a8.Spikes and (not bm or bn > a8.Tick)) then
+								a6.Top, a6.Bottom, a6.Spikes = bh, bh - a8.Tick, 0
+							elseif bh < a6.Bottom then
+								a6.Top, a6.Bottom = bh, bh - a8.Tick / 2
+							elseif bn > 0 then
+								a6.Top, a6.Bottom = a6.Top + bo, a6.Bottom + bo
+							else
+								a6.Top, a6.Bottom =
+									a.min(a6.Top + (bm and 0 or a8.Widen), bh),
+									a.max(
+										a6.Bottom - (bm and 0 or a8.Widen),
+										bm and a.min(bh - a8.Tick, a6.Bottom + bo) or bh - a8.Tick
+									)
+							end
+							a6.Top, a6.Bottom = a6.Top - bg, a6.Bottom - bg
+							a6.Mid = (a6.Top + a6.Bottom) / 2
+							a6.Guard = a.max(a6.Guard - a8.Decay, 0)
+							if not a6.Up then
+								a6.Up, a6.Count, a6.Probe = a.min(be, a6.Low) + a8.Cap, 0, false
+								return
+							end
+							if a9.Free or bi == 0 then
+								a6.Probe = a6.Count < a8.Cold
+								return
+							end
+							if a6.Stage < 2 and a.abs(a9.Slip) <= a8.Tick / 4 and a6.Frame <= a8.Learn then
+								a6.Streak += 1
+								a6.Slack = a.min(a6.Slack, a.round((a7 - a9.Base) / a8.Tick) - a9.Stride)
+								if a6.Slack <= 0 then
+									if a6.Stage == 1 then
+										a6.Shift, a6.Stage = a6.Shift + a8.Center, 2
+									end
+									a6.Streak, a6.Slack = 0, a.huge
+								elseif a6.Streak >= a8.Hold then
+									a6.Shift += a6.Slack > 1 and (a6.Slack - 1) * a8.Tick or a8.Inch
+									a6.Stage, a6.Streak, a6.Slack = a6.Slack > 1 and 0 or 1, 0, a.huge
+								end
+							end
+							local bp = a7 - a9.Base > (a9.Stride + 0.5) * a8.Tick
+							if a9.Probe then
+								local bq = a6.Count < a8.Cold
+								local br = bq and a8.Fast or a8.Step
+								local bs = bq and a8.Even or a8.Quantile
+								a6.Up += bp and br * bs or -br * (1 - bs)
+								a6.Count += 1
+								a6.Up = a.min(a6.Up, a.min(be, a6.Low) + a8.Cap)
+								a6.Lates = 0
+								if y(getgenv) == "function" then
+									local bt, bu = B(getgenv)
+									if bt and y(bu) == "table" then
+										bu.EnhanceHitregUp = a6.Up
+									end
+								end
+							elseif bp then
+								a6.Lates += 1
+								a6.Up = a.min(a6.Up + a8.Bump, a.min(be, a6.Low) + a8.Cap)
+								a6.Probe = true
+								return
+							else
+								a6.Lates = 0
+							end
+							a6.Probe = a6.Count < a8.Cold or a6.Hits % a8.Every == 0
+						end
+					end)(),
+					Spin = K.Spin,
+				}
+				a4.__index = a4
+				a4.new = function()
+					local a5
+					if y(getgenv) == "function" then
+						local a6, a7 = B(getgenv)
+						if a6 and y(a7) == "table" then
+							a5 = a7.EnhanceHitregUp
+						end
+					end
+					return (
+						J({
+							Frame = 0,
+							Sent = 0,
+							Server = 0,
+							Stamp = 0,
+							Base = 0,
+							Goal = 0,
+							Sends = {},
+							Phase = nil,
+							Strays = 0,
+							Stride = 17,
+							Prior = 0,
+							Pace = 17,
+							Up = y(a5) == "number" and a5 == a5 and a.abs(a5) < a.huge and a5 or nil,
+							Low = a.huge,
+							Least = a.huge,
+							Shift = 0,
+							Stage = 0,
+							Streak = 0,
+							Slack = a.huge,
+							Guard = 0,
+							Checked = e.clock(),
+							Count = 0,
+							Hits = 0,
+							Lates = 0,
+							Lost = 0,
+							Held = 0,
+							Proof = 0,
+							Top = nil,
+							Bottom = 0,
+							Spikes = 0,
+							Mid = nil,
+							Piped = false,
+							Void = false,
+							Pending = false,
+							Probe = true,
+							Free = true,
+						}, a4)
+					)
+				end
+				return a4
+			end)(),
+			Constants = K.Constants6,
+			Delay = (function()
+				local a4 = K.Constants6
+				local a5 = {}
+				a5.Base = function(a6, a7, a8, a9, ba, bb)
+					return a.max(a6, a7, a8 + (a9 * ba - a4.Correction) - bb)
+				end
+				a5.Reach = function(a6, a7, a8, a9)
+					local ba = a.max(a9, 0.001)
+					return a.clamp(a6 * (a.min(a8, ba) / ba), a7, a6)
+				end
+				return a5
+			end)(),
+			Lock = (function()
+				local a4 = {
+					Learn = (function()
+						local a4 = K.Constants6
+						return function(a5, a6)
+							if a6 <= a5.Stamp then
+								return
+							end
+							for a7, a8 in a5.Sends do
+								if a8.Done or a6 < a8.Server - 0.05 or a6 > a8.Server + 0.24 then
+									continue
+								end
+								a8.Done = true
+								local a9 = a5.Sends[a7 - 1]
+								local ba = 0
+								if a9 and a9.Done and a5.Stamp > 0 then
+									ba = a.round((a6 - a5.Stamp) / a4.Lock.Tick)
+										- a.round((a8.Server - a9.Server) / a4.Lock.Tick)
+								end
+								local bb = a6 - a8.Server
+								local bc = a5.Search
+									and ba == 1
+									and a5.Offset ~= nil
+									and (a5.Offset - a4.Lock.Drift + a4.Lock.Tick - bb) > a4.Lock.Edge
+								a5.Offset = bb - (a5.Search and ba > 0 and ba * a4.Lock.Tick or 0)
+								if ba == 1 and a5.Search and not bc then
+									a5.Search = false
+									a5.Space = a4.Lock.Tick * a4.Lock.Stride
+									a5.Target += a4.Lock.Tick - a4.Lock.Drift * 0.5 - a4.Lock.Phase
+								elseif ba >= 1 and ba <= 45 then
+									a5.Target += ba * a4.Lock.Tick - (a5.Search and 0 or a4.Lock.Nudge)
+								end
+								a5.Stamp = a6
+								return
+							end
+						end
+					end)(),
+					Record = function(a4, a5, a6)
+						if a4.Target == 0 or a.abs(a5 - a4.Target) > 0.05 then
+							a4.Target = a5
+						end
+						a4.Target += a4.Space
+						a4.Sent = a5
+						b.insert(a4.Sends, { Server = a6, Done = false })
+						if #a4.Sends > 6 then
+							b.remove(a4.Sends, 1)
+						end
+					end,
+					Remaining = (function()
+						local a4 = K.Constants6
+						return function(a5, a6, a7, a8)
+							local a9 = a5.Sends[#a5.Sends]
+							if a9 and not a9.Done and a8 - a5.Sent > 0.25 + a5.Frame * 2 then
+								a9.Done = true
+								a5.Stamp, a5.Offset, a5.Search = 0, nil, true
+								a5.Space = a4.Lock.Tick * a4.Lock.Stride + a4.Lock.Drift
+								a5.Target = a5.Sent + a4.Lock.Ghost
+							end
+							if a5.Target > 0 and a8 - a5.Target > 0.05 then
+								if a8 - a5.Target < 10 then
+									a5.Target += a.ceil((a8 - a5.Target) / a4.Lock.Tick) * a4.Lock.Tick
+								else
+									a5.Target, a5.Stamp, a5.Search, a5.Offset = 0, 0, true, nil
+									a5.Space = a4.Lock.Tick * a4.Lock.Stride + a4.Lock.Drift
+								end
+							end
+							return a.max(a6 + a4.Lock.Floor - a7, a5.Target - a8)
+						end
+					end)(),
+					Reset = (function()
+						local a4 = K.Constants6
+						return function(a5)
+							a5.Target, a5.Sent, a5.Stamp, a5.Search, a5.Offset = 0, 0, 0, true, nil
+							a5.Space = a4.Lock.Tick * a4.Lock.Stride + a4.Lock.Drift
+							b.clear(a5.Sends)
+						end
+					end)(),
+					Spin = K.Spin,
+				}
+				a4.__index = a4
+				a4.new = function()
+					local a5 = (
+						J(
+							{
+								Sends = {},
+								Frame = 0,
+								Sent = 0,
+								Target = 0,
+								Stamp = 0,
+								Space = 0,
+								Search = true,
+								Offset = nil,
+							},
+							a4
+						)
+					)
+					a5:Reset()
+					return a5
+				end
+				return a4
+			end)(),
+			Spacing = (function()
+				local a4 = K.Constants6
+				return function(a5, a6, a7)
+					local a8 = a5 == a4.Stock
+					local a9 = a7 and a4.High or a4.Safe
+					local ba = (a8 and a9.Spacing or a4.Weapons[a5] or a5 + a4.Margin) * a6
+					return ba, a8 and a9.Floor * a6 or ba, a8
+				end
+			end)(),
+			SwordTiming = (function()
+				local a4 = {
+					SafeSpacing = 0.296,
+					HighSpacing = 0.2925,
+					HitFloor = 0.285,
+					GapFloor = 0.2915,
+					ArrivalFloor = 0.2747,
+					CooldownCorrection = (0.017999999225139618 / 10) + 0.013412,
+				}
+				local a5 = { [0.21] = 0.229, [0.25] = 0.249, [0.35] = 0.345, [0.4] = 0.341, [0.6] = 0.63 }
+				a4.Calculate = function(a6, a7, a8, a9, ba)
+					local bb = a6 == 0.3
+					local bc = a8 and a4.HighSpacing or a4.SafeSpacing
+					local bd = bb and bc or a5[a6] or a6 + 0.03
+					if ba and ba ~= 35 then
+						bd = a.max(bd, 10 / a.max(ba - 1, 1))
+					end
+					bd = a.max(bd * a7, a9)
+					local be = bd / (bb and bc or a4.SafeSpacing)
+					local bf = (be < 1 and a4.GapFloor or a4.HitFloor) * be
+					if bb and a8 then
+						bf = a.max(bf, a4.GapFloor * a7, a9)
+					end
+					return bd, be, bf, a.max(a6 * a7 - a4.CooldownCorrection, 0), bb
+				end
+				return a4
+			end)(),
+			Trail = (function()
+				local a4 = {}
+				a4.__index = a4
+				a4.new = function()
+					return J({ Times = {}, Positions = {}, Head = 1 }, a4)
+				end
+				a4.Track = function(a5, a6, a7)
+					local a8 = a5.Times
+					local a9 = a5.Positions
+					local ba = (a5).Head or 1
+					local bb = #a8
+					if bb >= ba and a7 - a8[bb] > 0.25 then
+						b.clear(a8)
+						b.clear(a9)
+						ba, bb = 1, 0
+					end
+					bb += 1
+					a8[bb] = a7
+					a9[bb] = a6
+					while bb - ba >= 2 and a7 - a8[ba + 1] >= 0.3 do
+						ba += 1
+					end
+					if ba > 64 then
+						local bc = bb - ba + 1
+						b.move(a8, ba, bb, 1)
+						b.move(a9, ba, bb, 1)
+						for bd = bc + 1, bb do
+							a8[bd] = nil
+							a9[bd] = nil
+						end
+						ba = 1
+					end
+					(a5).Head = ba
+				end
+				a4.At = function(a5, a6, a7)
+					local a8 = a5.Times
+					local a9 = a5.Positions
+					local ba = (a5).Head or 1
+					local bb = #a8
+					if bb < ba then
+						return a7
+					end
+					if a6 <= a8[ba] then
+						return a9[ba]
+					end
+					for bc = ba + 1, bb do
+						if a8[bc] >= a6 then
+							local bd = a8[bc] - a8[bc - 1]
+							return a9[bc - 1]:Lerp(a9[bc], bd > 0 and (a6 - a8[bc - 1]) / bd or 1)
+						end
+					end
+					return a9[bb]
+				end
+				return a4
+			end)(),
+		}
+		a4.Shared = a4.Anchor.new()
+		return a4
 	end)()
 
 	K.Break2 = {
@@ -25459,6 +26255,289 @@ run(function()
 		ci.Block = K.Block
 		return ci
 	end)()
+
+	do
+		local ce, cf = B(function()
+			local ce = av.Cat
+			local cf = K.Services
+			local cg = cf.Players.LocalPlayer
+			local ch = a4
+			local ci = ch.Constants
+			local cj
+			local ck
+			local cl = 0
+			local cm = ch.Shared
+			cj = ce.Categories.Combat:CreateModule({
+				Name = "HitregAdjuster",
+				Function = function(cn)
+					if cn then
+						local co = bX.Controllers.SwordController
+						if not co or y(co.sendServerRequest) ~= "function" then
+							ce:CreateNotification(
+								"HitregAdjuster",
+								"Your executor cannot run this module",
+								8,
+								"warning"
+							)
+							d.defer(function()
+								if cj.Enabled then
+									cj:Toggle(false)
+								end
+							end)
+							return
+						end
+						local cp = ci.Stock
+						local cq, cr = 0, ci.Stock
+						local cs, cu, cv
+						local swordSwing = bX.Instances.SyncEvents and bX.Instances.SyncEvents.SwordSwing
+						local swingEvents = swordSwing and y(swordSwing.setPriority) == "function" and B(function()
+							cs = swordSwing:setPriority(150):connect(function(cs)
+							cp = cs.attackSpeed
+							local cu = cg.Character and cg.Character:GetAttribute("StatusEffect_fury_potion")
+							local cv = 1
+								- (bX.Instances.BlackMarketeerBalance.FURY_POTION_ATTACK_SPEED_MULTIPLIER - 1)
+							local cw = (A(cu) or 0) - w:GetServerTimeNow() > 0.3 and cv or 1
+							local cx = cp / (cu and cv or 1)
+							local cy = bX.Instances.Items[cs.swordType]
+							local cz = cy and cy.sword and cy.sword.attackSpeed
+							if cz and a.abs(cx - cz) < 0.000001 then
+								cx = cz
+							end
+							cm.Stride = a.max(a.ceil((cx * cw - ci.Tolerance) * 60 - 0.001), 1)
+							if 36 >= 35 then
+								cr, cs.attackSpeed = ci.Lock.Floor * cw, 0
+								return
+							end
+							local cA = cx == ci.Stock
+							local cB = 36 >= 35 and ci.High or ci.Safe
+							local cC = cA and cB.Spacing or ci.Weapons[cx] or cx + ci.Margin
+							if 36 ~= 35 then
+								cC = a.max(cC, 10 / a.max(36 - 1, 1))
+							end
+							cC = a.max(cC * cw, ci.Budget)
+							cr, cs.attackSpeed = a.max(cC, a.max(cx * cw - ci.Correction, 0)), 0
+						end)
+								cu = swordSwing:setPriority(300):connect(function(cu)
+									cu.attackSpeed = cp
+								end)
+								cv = swordSwing:setPriority(500):connect(function(cv)
+									if not cv:isCancelled() then
+										cq = e.clock()
+									end
+								end)
+								return true
+							end)
+						if not swingEvents then
+							if cs then cs:Destroy() end
+							if cu then cu:Destroy() end
+							if cv then cv:Destroy() end
+							cs, cu, cv = nil, nil, nil
+							ce:CreateNotification(
+								"HitregAdjuster",
+								"Sword swing events unavailable - running at the default pace",
+								6,
+								"warning"
+							)
+						end
+						local cw = co.sendServerRequest
+						local cx = true
+						local cy = bX.Controllers.ClientScript:Get("SwordHit")
+						local cz = ch.Trail.new()
+						local cA, cB = 0
+						local function Ready(cC)
+							local cD = cC and cC:GetAttribute("LastDamageTakenTime")
+							if cC and y(cD) == "number" and cD > cm.Stamp then
+								if cm.Stamp == 0 and not cm.Pending then
+									cm.Stamp = cD
+								elseif cm.Pending and cC:GetAttribute("LastDamagedByUser") == cg.UserId then
+									cm:Settle(cD)
+								end
+							end
+							local cE = cm:Due(w:GetServerTimeNow(), e.clock())
+							if 36 < 35 then
+								cE = a.max(cE, cm.Sent + 10 / a.max(36 - 1, 1) - e.clock())
+							end
+							local cF = co:getHandItem()
+							local cG = cF and cF.tool
+							if cG and not b7.Settled(cG) then
+								return false, cE
+							end
+							return cm:Spin(cE) <= 0, cE
+						end
+						local function Send(cC, cD)
+							local cE = cC[2]
+							local cF = cE and cE.getInstance and cE:getInstance()
+							local cG = cF and cF.PrimaryPart
+							local cH = cF and cF:FindFirstChildOfClass("Humanoid")
+							local cI = co:getHandItem()
+							local cJ = cI and cI.tool
+							local cK = cJ and bX.Instances.Items[cJ.Name]
+							if
+								not cG
+								or not cG:IsDescendantOf(w)
+								or cH and cH.Health <= 0
+								or not cJ
+								or not cK
+								or not cK.sword
+								or not aR.Alive
+								or co.disableSwingState
+							then
+								return false
+							end
+							local cL = aR.RootPart
+							local cM = e.clock()
+							local cN = cK.sword.attackRange or bX.Storage.SwordDistance
+							local cO, cP = cz:At(cM - 0.07, cL.Position), cz:At(cM - 0.11, cL.Position)
+							local cQ = 0.01 + (cm.Low < 1 and a.min(cm.Low * 1.35, 0.45) or 0)
+							local cR = cG.AssemblyLinearVelocity * k.new(1, 0, 1) * cQ
+							local cS = cG.Position + (cR.Magnitude > 8 and cR.Unit * 8 or cR)
+							local cT = a.max((cG.Position - cO).Magnitude, (cG.Position - cP).Magnitude)
+							local cU = a.max((cS - cO).Magnitude, (cS - cP).Magnitude, cT - 3)
+							if cU > cN + 3.4 then
+								return false
+							end
+							local cV = cG.AssemblyLinearVelocity * 0.05
+							local cW = cG.Position - (cV.Magnitude > 2 and cV.Unit * 2 or cV)
+							local cX = cW - cz:At(cM - 0.09, cL.Position)
+							local cY = cX.Magnitude > 0.001 and cX.Unit or k.new(0, -1, 0)
+							local cZ = cW - cY * a.min(cX.Magnitude, cN - 1)
+							cm:Mark(
+								cD,
+								w:GetServerTimeNow(),
+								e.clock(),
+								cU > cN + 0.4
+									or cG.AssemblyLinearVelocity.Magnitude > 21
+									or a.abs(cG.AssemblyLinearVelocity.Y) > 1
+									or a.abs(cL.AssemblyLinearVelocity.Y) > 1
+							)
+							cy:SendToServer({
+								weapon = cJ,
+								chargedAttack = { chargeRatio = cC[3] or 0 },
+								entityInstance = cF,
+								validate = {
+									raycast = { cameraPosition = { value = cZ }, cursorDirection = { value = cY } },
+									targetPosition = { value = cW },
+									selfPosition = { value = cZ },
+								},
+							})
+							return true
+						end
+						local function Hook(...)
+							if not cx then
+								return cw(...)
+							end
+							if bX.Storage.Attacking then
+								return nil
+							end
+							local cC = cB ~= nil
+							cB, cA = b.pack(...), e.clock() + a.max(0.2, cm.Stride * ci.Anchor.Tick) + cm.Frame
+							if not cC then
+								d.spawn(function()
+									repeat
+										local cD = (cB)[2]
+										local cE, cF, cG = B(Ready, cD and cD.getInstance and cD:getInstance())
+										local cH = false
+										if cE and cF then
+											cE, cH = B(Send, cB, cG)
+										end
+										if not cE or cH then
+											cB = nil
+										else
+											cf.RunService.Heartbeat:Wait()
+											if
+												e.clock() >= cA
+												or not cx
+												or not cj.Enabled
+												or bX.Storage.Attacking
+											then
+												cB = nil
+											end
+										end
+									until not cB
+								end)
+							end
+							return nil
+						end
+						co.sendServerRequest = Hook
+						cj:Clean(cf.RunService.Heartbeat:Connect(function(cC)
+							cm.Frame = a.min(cC * 2, a.max(cC, 0.01))
+							if aR.Alive then
+								cz:Track(aR.RootPart.Position, e.clock())
+							end
+						end))
+						cj:Clean(bX.Events.EntityDamageEvent:Connect(function(cC)
+							if cC.fromEntity ~= cg.Character or cC.damageType ~= 0 or not cC.entityInstance then
+								return
+							end
+							cm:Hear(cC.entityInstance, true)
+						end))
+						local cC = cf.UserInputService.TouchEnabled
+						local cD = y(co.isHoldAutoSwingDisabled) == "function"
+							and y(co.disableHoldAutoSwing) == "function"
+							and y(co.enableHoldAutoSwing) == "function"
+						local cE = if cD then co:isHoldAutoSwingDisabled() else true
+						if not cC and cD then
+							co:disableHoldAutoSwing()
+						end
+						cj:Clean(cf.UserInputService.InputBegan:Connect(function(cF)
+							if
+								cC
+								or cF.UserInputType ~= q.UserInputType.Gamepad1
+								or cF.KeyCode ~= q.KeyCode.ButtonR2
+							then
+								return
+							end
+							cl += 1
+							local cG = cl
+							d.spawn(function()
+								repeat
+									if
+										e.clock() - cq >= cr
+										and bX.Storage.Hand.Type == "sword"
+										and not co.disableSwingState
+									then
+										co:swingSwordAtMouse()
+									end
+									cf.RunService.Heartbeat:Wait()
+								until cl ~= cG
+									or not cf.UserInputService:IsGamepadButtonDown(cF.UserInputType, cF.KeyCode)
+							end)
+						end))
+						cj:Clean(function()
+							cx = false
+							if co.sendServerRequest == Hook then
+								co.sendServerRequest = cw
+							end
+							cB = nil
+							if cs then cs:Destroy() end
+							if cu then cu:Destroy() end
+							if cv then cv:Destroy() end
+							cl += 1
+							if not cE and not cC then
+								co:enableHoldAutoSwing()
+							end
+						end)
+					end
+				end,
+				Tooltip = "Swaps the games attack cooldown for a hit count of your own",
+			})
+			ck = cj:CreateSlider({
+				Name = "Hitreg",
+				Min = 1,
+				Max = 36,
+				Default = 35,
+				Suffix = function(cn)
+					return cn == 1 and "hit / 10s" or "hits / 10s"
+				end,
+				Tooltip = [[35 and 36 time every hit to the server hit window like Killaura, lower values space your hits out (fury potion still speeds it up)]],
+			})
+		end)
+		if ce then
+			K.HitregAdjuster = cf
+		else
+			G([[[enhancement] games/bedwars/main/options/Combat/HitregAdjuster failed to load: ]] .. z(cf))
+		end
+	end
 
 	do
 		local cj, ck = B(function()
