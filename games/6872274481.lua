@@ -8007,24 +8007,19 @@ run(function()
 		local dir = CFrame.lookAt(selfPos, targetPos).LookVector
 		local pos = selfPos + dir * math.max(delta - 14.399, 0)
 
-		local adjuster = vape.Modules and vape.Modules.HitregAdjuster
-		if adjuster and adjuster.Enabled and bedwars.SwordController and type(bedwars.SwordController.sendServerRequest) == 'function' then
-			pcall(bedwars.SwordController.sendServerRequest, nil, {getInstance = function() return entityInstance end}, 0)
-		else
-			AttackRemote:FireServer({
-				weapon = weapon,
-				chargedAttack = {chargeRatio = 0},
-				entityInstance = entityInstance,
-				validate = {
-					raycast = {
-						cameraPosition = {value = pos},
-						cursorDirection = {value = dir}
-					},
-					targetPosition = {value = targetPos},
-					selfPosition = {value = pos}
-				}
-			})
-		end
+		AttackRemote:FireServer({
+			weapon = weapon,
+			chargedAttack = {chargeRatio = 0},
+			entityInstance = entityInstance,
+			validate = {
+				raycast = {
+					cameraPosition = {value = pos},
+					cursorDirection = {value = dir}
+				},
+				targetPosition = {value = targetPos},
+				selfPosition = {value = pos}
+			}
+		})
 		return true
 	end
 
@@ -10117,25 +10112,19 @@ run(function()
 									store.attackReachUpdate = tick() + 1
 
 									-- Higher update rate = tighter hit floor: 120hz->36, 60->35, 30->34 per 10s
-									local adjuster = vape.Modules and vape.Modules.HitregAdjuster
-									if adjuster and adjuster.Enabled and bedwars.SwordController and type(bedwars.SwordController.sendServerRequest) == 'function' then
-										local char = v.Character
-										pcall(bedwars.SwordController.sendServerRequest, nil, {getInstance = function() return char end}, 0)
-									else
-										AttackRemote:FireServer({
-											weapon = sword.tool,
-											chargedAttack = {chargeRatio = 0},
-											entityInstance = v.Character,
-											validate = {
-												raycast = {
-													cameraPosition = {value = pos},
-													cursorDirection = {value = dir}
-												},
-												targetPosition = {value = actualRoot.Position},
-												selfPosition = {value = pos}
-											}
-										})
-									end
+									AttackRemote:FireServer({
+										weapon = sword.tool,
+										chargedAttack = {chargeRatio = 0},
+										entityInstance = v.Character,
+										validate = {
+											raycast = {
+												cameraPosition = {value = pos},
+												cursorDirection = {value = dir}
+											},
+											targetPosition = {value = actualRoot.Position},
+											selfPosition = {value = pos}
+										}
+									})
 								end
 							end
 						end
