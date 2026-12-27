@@ -7819,9 +7819,9 @@ local Attacking
 -- The server mutes players whose sword-hit packets arrive faster than the
 -- real hit window. One shared floor keeps both auras under it.
 local auraHitSentAt = 0
-local function fireAuraHit(remote, packet)
+local function fireAuraHit(remote, packet, spacing)
 	local now = workspace:GetServerTimeNow()
-	if now - auraHitSentAt < 0.285 then return false end
+	if now - auraHitSentAt < (spacing or 0.285) then return false end
 	auraHitSentAt = now
 	remote:FireServer(packet)
 	return true
@@ -8188,24 +8188,24 @@ run(function()
 
 	-- Play First-Person & Viewmodel Swing Animation (Supports All Hephaestus Chainsaw Tiers & Standard Swords)
 	local function triggerFirstPersonSwing(meta)
+		local tool = store.hand and store.hand.tool
+		local toolName = tool and tool.Name:lower() or ""
+
+		-- 1. Fire ClientSyncEvent SwordSwing
 		pcall(function()
-			local tool = store.hand and store.hand.tool
-			local toolName = tool and tool.Name:lower() or ""
-
-			-- 1. Fire ClientSyncEvent SwordSwing
-			local syncEvents = bedwars.ClientSyncEvents or (bedwars.Client and bedwars.Client:GetNamespace('Default'))
-			if syncEvents and syncEvents:Get('SwordSwing') then
-				syncEvents:Get('SwordSwing'):Fire({
-					player = lplr
-				})
+			local signal = bedwars.ClientSyncEvents and bedwars.ClientSyncEvents.SwordSwing
+			if signal and signal.Fire then
+				signal:Fire({player = lplr})
 			end
+		end)
 
-			-- 2. Play Sword Effect if meta is available (pass false to prevent forcing weapon-speed animation reset)
-			if bedwars.SwordController and meta then
-				bedwars.SwordController:playSwordEffect(meta, false)
-			end
+		-- 2. Play Sword Effect if meta is available (pass false to prevent forcing weapon-speed animation reset)
+		if bedwars.SwordController and meta then
+			pcall(function() bedwars.SwordController:playSwordEffect(meta, false) end)
+		end
 
-			-- 3. Force Viewmodel & Arm Swing for Wood/Base Chainsaw & All Tiers
+		-- 3. Force Viewmodel & Arm Swing for Wood/Base Chainsaw & All Tiers
+		pcall(function()
 			if bedwars.ViewmodelController and bedwars.ViewmodelController.playAnimation then
 				if toolName:find('chainsaw') or toolName:find('tinker') or toolName:find('wood') then
 					bedwars.ViewmodelController:playAnimation(bedwars.AnimationType.SWORD_SWING or bedwars.AnimationType.FP_USE_ITEM or 15)
@@ -10038,8 +10038,8 @@ run(function()
 							}
 						}
 					}
-					debug.setupvalue(oldSwing or bedwars.SwordController.playSwordEffect, 6, fake)
-					debug.setupvalue(bedwars.ScytheController.playLocalAnimation, 3, fake)
+					pcall(debug.setupvalue, oldSwing or bedwars.SwordController.playSwordEffect, 6, fake)
+					pcall(debug.setupvalue, bedwars.ScytheController.playLocalAnimation, 3, fake)
 
 					task.spawn(function()
 						local started = false
@@ -10136,6 +10136,7 @@ run(function()
 									store.attackReach = (delta.Magnitude * 100) // 1 / 100
 									store.attackReachUpdate = tick() + 1
 
+									-- Higher update rate = tighter hit floor: 120hz->36, 60->35, 30->34 per 10s
 									fireAuraHit(AttackRemote, {
 										weapon = sword.tool,
 										chargedAttack = {chargeRatio = 0},
@@ -10148,7 +10149,7 @@ run(function()
 											targetPosition = {value = actualRoot.Position},
 											selfPosition = {value = pos}
 										}
-									})
+									}, 10 / math.floor(33.5 + UpdateRate.Value / 40))
 								end
 							end
 						end
@@ -10187,8 +10188,8 @@ run(function()
 						lplr.PlayerGui.MobileUI['2'].Visible = true
 					end)
 				end
-				debug.setupvalue(oldSwing or bedwars.SwordController.playSwordEffect, 6, bedwars.Knit)
-				debug.setupvalue(bedwars.ScytheController.playLocalAnimation, 3, bedwars.Knit)
+				pcall(debug.setupvalue, oldSwing or bedwars.SwordController.playSwordEffect, 6, bedwars.Knit)
+				pcall(debug.setupvalue, bedwars.ScytheController.playLocalAnimation, 3, bedwars.Knit)
 				Attacking = false
 				if armC0 then
 					AnimTween = tweenService:Create(gameCamera.Viewmodel.RightHand.RightWrist, TweenInfo.new(AnimationTween.Enabled and 0.001 or 0.3, Enum.EasingStyle.Exponential), {
@@ -10213,8 +10214,8 @@ run(function()
 	SwingRange = Killaura:CreateSlider({
 		Name = 'Swing range',
 		Min = 1,
-		Max = 28,
-		Default = 28,
+		Max = 40,
+		Default = 40,
 		Suffix = function(val)
 			return val == 1 and 'stud' or 'studs'
 		end
@@ -10222,8 +10223,8 @@ run(function()
 	AttackRange = Killaura:CreateSlider({
 		Name = 'Attack range',
 		Min = 1,
-		Max = 28,
-		Default = 28,
+		Max = 22,
+		Default = 22,
 		Suffix = function(val)
 			return val == 1 and 'stud' or 'studs'
 		end
