@@ -7816,6 +7816,16 @@ local function updateSwordAnimation(owner, enabled, mode, speed, noTween)
 end
 
 local Attacking
+-- The server mutes players whose sword-hit packets arrive faster than the
+-- real hit window. One shared floor keeps both auras under it.
+local auraHitSentAt = 0
+local function fireAuraHit(remote, packet)
+	local now = workspace:GetServerTimeNow()
+	if now - auraHitSentAt < 0.285 then return false end
+	auraHitSentAt = now
+	remote:FireServer(packet)
+	return true
+end
 run(function()
 	local Killaura
 	local Targets
@@ -8023,7 +8033,7 @@ run(function()
 		local dir = CFrame.lookAt(selfPos, targetPos).LookVector
 		local pos = selfPos + dir * math.max(delta - 14.399, 0)
 
-		AttackRemote:FireServer({
+		return fireAuraHit(AttackRemote, {
 			weapon = weapon,
 			chargedAttack = {chargeRatio = 0},
 			entityInstance = entityInstance,
@@ -8036,7 +8046,6 @@ run(function()
 				selfPosition = {value = pos}
 			}
 		})
-		return true
 	end
 
 	local function isOnTinker()
@@ -10127,7 +10136,7 @@ run(function()
 									store.attackReach = (delta.Magnitude * 100) // 1 / 100
 									store.attackReachUpdate = tick() + 1
 
-									AttackRemote:FireServer({
+									fireAuraHit(AttackRemote, {
 										weapon = sword.tool,
 										chargedAttack = {chargeRatio = 0},
 										entityInstance = v.Character,
