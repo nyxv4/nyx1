@@ -7800,6 +7800,16 @@ local function updateSwordAnimation(owner, enabled, mode, speed, noTween)
 end
 
 local Attacking
+-- Sword-hit packets arriving faster than the server's ~0.2747s window get
+-- muted. One shared floor keeps both auras under it.
+local auraHitSentAt = 0
+local function fireAuraHit(remote, packet)
+	local now = workspace:GetServerTimeNow()
+	if now - auraHitSentAt < 0.2747 then return false end
+	auraHitSentAt = now
+	remote:FireServer(packet)
+	return true
+end
 run(function()
 	local Killaura
 	local Targets
@@ -8007,7 +8017,7 @@ run(function()
 		local dir = CFrame.lookAt(selfPos, targetPos).LookVector
 		local pos = selfPos + dir * math.max(delta - 14.399, 0)
 
-		AttackRemote:FireServer({
+		return fireAuraHit(AttackRemote, {
 			weapon = weapon,
 			chargedAttack = {chargeRatio = 0},
 			entityInstance = entityInstance,
@@ -8020,7 +8030,6 @@ run(function()
 				selfPosition = {value = pos}
 			}
 		})
-		return true
 	end
 
 	local function isOnTinker()
@@ -10090,9 +10099,9 @@ run(function()
 									store.KillauraTarget = v
 									if not Swing.Enabled and AnimDelay < tick() and not LegitAura.Enabled then
 										AnimDelay = tick() + (meta.sword.respectAttackSpeedForEffects and meta.sword.attackSpeed or 0.11)
-										bedwars.SwordController:playSwordEffect(meta, false)
+										pcall(bedwars.SwordController.playSwordEffect, bedwars.SwordController, meta, false)
 										if meta.displayName:find(' Scythe') then
-											bedwars.ScytheController:playLocalAnimation()
+											pcall(bedwars.ScytheController.playLocalAnimation, bedwars.ScytheController)
 										end
 
 										if vape.ThreadFix then
@@ -10112,7 +10121,7 @@ run(function()
 									store.attackReachUpdate = tick() + 1
 
 									-- Higher update rate = tighter hit floor: 120hz->36, 60->35, 30->34 per 10s
-									AttackRemote:FireServer({
+									fireAuraHit(AttackRemote, {
 										weapon = sword.tool,
 										chargedAttack = {chargeRatio = 0},
 										entityInstance = v.Character,
