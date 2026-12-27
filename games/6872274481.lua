@@ -7921,9 +7921,7 @@ run(function()
 	task.spawn(function()
 		task.wait()
 		local _remotes = getgenv().remotes or remotes
-		pcall(function()
-			projectileRemote = bedwars.Client:Get(_remotes.FireProjectile).instance
-		end)
+		projectileRemote = bedwars.Client:Get(_remotes.FireProjectile).instance
 		pcall(function()
 			AttackRemote = bedwars.Client:Get(_remotes.AttackEntity).instance
 		end)
@@ -8017,11 +8015,6 @@ run(function()
 	end
 
 	local function FireAttackRemote(weapon, entityInstance, selfPos, targetPos)
-		if not AttackRemote then
-			pcall(function()
-				AttackRemote = bedwars.Client:Get((getgenv().remotes or remotes).AttackEntity).instance
-			end)
-		end
 		if not AttackRemote then return false end
 
 		local delta = (targetPos - selfPos).Magnitude
@@ -8033,7 +8026,6 @@ run(function()
 		AttackRemote:FireServer({
 			weapon = weapon,
 			chargedAttack = {chargeRatio = 0},
-			lastSwingServerTimeDelta = 0.5,
 			entityInstance = entityInstance,
 			validate = {
 				raycast = {
@@ -9985,9 +9977,7 @@ run(function()
 	local anims, AnimDelay, AnimTween, armC0 = vape.Libraries.auraanims, tick()
 	local AttackRemote = {FireServer = function() end}
 	task.spawn(function()
-		pcall(function()
-			AttackRemote = bedwars.Client:Get(remotes.AttackEntity).instance
-		end)
+		AttackRemote = bedwars.Client:Get(remotes.AttackEntity).instance
 	end)
 
 	local function getAttackData()
@@ -10039,8 +10029,8 @@ run(function()
 							}
 						}
 					}
-					pcall(function() debug.setupvalue(oldSwing or bedwars.SwordController.playSwordEffect, 6, fake) end)
-					pcall(function() debug.setupvalue(bedwars.ScytheController.playLocalAnimation, 3, fake) end)
+					debug.setupvalue(oldSwing or bedwars.SwordController.playSwordEffect, 6, fake)
+					debug.setupvalue(bedwars.ScytheController.playLocalAnimation, 3, fake)
 
 					task.spawn(function()
 						local started = false
@@ -10117,9 +10107,9 @@ run(function()
 									store.KillauraTarget = v
 									if not Swing.Enabled and AnimDelay < tick() and not LegitAura.Enabled then
 										AnimDelay = tick() + (meta.sword.respectAttackSpeedForEffects and meta.sword.attackSpeed or math.max(ChargeTime.Value, 0.11))
-										pcall(function() bedwars.SwordController:playSwordEffect(meta, false) end)
+										bedwars.SwordController:playSwordEffect(meta, false)
 										if meta.displayName:find(' Scythe') then
-											pcall(function() bedwars.ScytheController:playLocalAnimation() end)
+											bedwars.ScytheController:playLocalAnimation()
 										end
 
 										if vape.ThreadFix then
@@ -10129,15 +10119,10 @@ run(function()
 								end
 
 								if delta.Magnitude > AttackRange.Value then continue end
-								if (tick() - swingCooldown) < math.max(ChargeTime.Value, 0.02) then continue end
+								if delta.Magnitude < 14.4 and (tick() - swingCooldown) < math.max(ChargeTime.Value, 0.02) then continue end
 
 								local actualRoot = v.Character.PrimaryPart
 								if actualRoot then
-									if typeof(AttackRemote) ~= 'Instance' then
-										pcall(function()
-											AttackRemote = bedwars.Client:Get(remotes.AttackEntity).instance
-										end)
-									end
 									local dir = CFrame.lookAt(selfpos, actualRoot.Position).LookVector
 									local pos = selfpos + dir * math.max(delta.Magnitude - 14.399, 0)
 									swingCooldown = tick()
@@ -10202,8 +10187,8 @@ run(function()
 						lplr.PlayerGui.MobileUI['2'].Visible = true
 					end)
 				end
-				pcall(function() debug.setupvalue(oldSwing or bedwars.SwordController.playSwordEffect, 6, bedwars.Knit) end)
-				pcall(function() debug.setupvalue(bedwars.ScytheController.playLocalAnimation, 3, bedwars.Knit) end)
+				debug.setupvalue(oldSwing or bedwars.SwordController.playSwordEffect, 6, bedwars.Knit)
+				debug.setupvalue(bedwars.ScytheController.playLocalAnimation, 3, bedwars.Knit)
 				Attacking = false
 				if armC0 then
 					AnimTween = tweenService:Create(gameCamera.Viewmodel.RightHand.RightWrist, TweenInfo.new(AnimationTween.Enabled and 0.001 or 0.3, Enum.EasingStyle.Exponential), {
