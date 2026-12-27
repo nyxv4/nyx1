@@ -89,6 +89,13 @@ local function exercise(names, cooldown, baseCooldown, test)
 		swingListener = callback
 		return {Destroy = function() swingListener = nil end}
 	end}
+	swingEvent.handlers = {}
+	swingEvent.setPriority = function(_, priority)
+		return {connect = function(_, callback)
+			swingEvent.handlers[priority] = callback
+			return {Destroy = function() swingEvent.handlers[priority] = nil end}
+		end}
+	end
 	local fail, decline, falseAfterSwing = false, false, false
 	local receipts, reports, swingTimes = {}, {}, {}
 	local damageListener
@@ -189,10 +196,17 @@ local function exercise(names, cooldown, baseCooldown, test)
 	if test and test.noSignal then env.bedwars.ClientSyncEvents.SwordSwing = nil end
 	luau.load(code, {environment = env})()
 	local adjuster, fix = modules.HitregAdjuster, modules.HitFix
+	if test and test.direct then
+		test.direct({
+			env = env, modules = modules, controller = controller, player = player, other = other,
+			target = target, sword = sword, advance = advance, clock = clock, reports = reports, event = swingEvent, unload = function() disconnect() end
+		})
+		return
+	end
 	assert(adjuster and fix and adjuster.options.Hitreg.Value == 36)
 	if test and test.noSignal then
 		fix:Toggle()
-		assert(not fix.Enabled and not damageListener and #reports == 1, "missing swing signal left monitor running")
+		assert(fix.Enabled and not damageListener and #reports == 0, "HitFix turned itself off without the swing signal")
 		controller.lastAttack = 0
 		controller:swingSwordAtMouse()
 		assert(forwarded == 1, "no manual input without signal")
@@ -229,7 +243,9 @@ local function exercise(names, cooldown, baseCooldown, test)
 		assert(#reports == 1 and reports[1] == ("10s · %d swings · %d melee damage events"):format(swings, inWindow), "bad 10s report")
 		assert(controller.sendServerRequest == nativeSend and patches == 0, "patched native controller")
 		assert(swings == expected and forwarded == swings, "late response triggered more input")
-		assert(not fix.Enabled and not damageListener, "monitor still running after sample")
+		assert(fix.Enabled, "HitFix turned itself off after the sample")
+		fix:Toggle()
+		assert(not damageListener, "HitFix listener leaked")
 		adjuster:Toggle()
 		assert(not damageListener and controller.sendServerRequest == nativeSend and patches == 0, "toggle leaked")
 		if not test.jitter then
@@ -505,3 +521,83 @@ for _, fps in {100, 120, 144, 165, 240, 360, 1000, 9999} do
 end
 exercise({"Killaura"}, 0.21, nil, {fps = 120, limit = 20})
 exercise({"Killaura"}, 0.3, nil, {fps = 120, noSignal = true})
+
+-- Direct sends: count hits on [0, 10s) and check spacing at every frame rate.
+local function direct(name, fps, opts)
+	exercise({name}, 0.3, nil, {fps = fps, direct = function(t)
+		local sends, floor = {}, opts.floor or 0.2749
+		local remote = {Parent = true, FireServer = function(_, data)
+			assert(data.entityInstance == t.target.Character and data.weapon == t.sword.tool)
+			table.insert(sends, t.clock())
+		end}
+		t.env.bedwars.Client.Get = function() return {instance = remote} end
+		t.controller.swingSwordAtMouse = function() error("native swing used with the remote available") end
+		t.controller.lastAttack = 0
+		if opts.fury then
+			t.player.Character.GetAttribute = function(_, key) return key == "StatusEffect_fury_potion" and 1000 or nil end
+		end
+		if opts.limit then
+			t.modules.HitregAdjuster:Toggle()
+			t.modules.HitregAdjuster.options.Hitreg.Value = opts.limit
+		end
+		t.modules.HitFix:Toggle()
+		t.modules[name]:Toggle()
+		assert(#sends == 1 and sends[1] == t.clock(), "first hit delayed")
+		t.advance(10 * fps - 1)
+		for i = 2, #sends do
+			assert(sends[i] - sends[i - 1] >= floor, ("%d FPS: gap %.4f"):format(fps, sends[i] - sends[i - 1]))
+		end
+		assert(#sends == opts.expect, ("%s %d FPS: %d hits"):format(name, fps, #sends))
+		t.advance(fps)
+		assert(#t.reports == 1 and t.reports[1]:find(opts.expect .. " swings", 1, true), t.reports[1])
+		assert(t.modules.HitFix.Enabled, "HitFix turned itself off")
+		-- A manual hit restarts the shared cooldown.
+		local manual, count = t.clock(), #sends
+		t.controller.lastAttack = manual
+		t.advance(fps)
+		assert(sends[count + 1] - manual >= floor, "hit too soon after a manual hit")
+		-- Coming back into reach must hit on the next poll.
+		t.other.Position = r.Vector3.new(0, 0, -40)
+		t.advance(fps)
+		count = #sends
+		t.other.Position = r.Vector3.new(0, 0, -5)
+		local back = t.clock()
+		t.advance(fps)
+		assert(sends[count + 1] - back <= 0.08, "slow to resume")
+		print(name, fps, "FPS direct hits", opts.expect)
+	end})
+end
+for _, fps in {100, 120, 144, 165, 240, 360, 1000, 9999} do
+	for _, name in {"Killaura", "grandkillaura"} do
+		direct(name, fps, {expect = 36})
+		direct(name, fps, {expect = 36, limit = 36})
+		direct(name, fps, {expect = 20, limit = 20})
+	end
+end
+direct("Killaura", 240, {expect = 71, fury = true, floor = 0.132})
+
+-- Manual swings: only the cooldown stage sees the shorter value.
+exercise({"Killaura"}, 0.3, nil, {direct = function(t)
+	local early, late = t.event.handlers[150], t.event.handlers[300]
+	local event = {swordType = "wood_sword", attackSpeed = 0.3}
+	early(event) late(event)
+	assert(event.attackSpeed == 0.3, "changed manual cooldown while disabled")
+	t.modules.HitregAdjuster:Toggle()
+	early(event)
+	assert(math.abs(event.attackSpeed - 0.2855) < 1e-6)
+	late(event)
+	assert(event.attackSpeed == 0.3, "event speed not restored")
+	t.unload()
+	assert(not next(t.event.handlers), "swing listener leaked")
+	-- HitFix swaps only the raycast and restores the original on disable.
+	local world, current = t.env.workspace, t.env.workspace
+	t.env.bedwars.QueryUtil = {raycast = function(_, a, b) return a + b end}
+	t.env.debug.getconstants = function() return {"Raycast"} end
+	t.env.debug.getupvalues = function() return {1, current} end
+	t.env.debug.setupvalue = function(_, i, value) assert(i == 2) current = value end
+	t.modules.HitFix:Toggle()
+	assert(current ~= world and current:Raycast(2, 3) == 5 and current:GetServerTimeNow() == t.clock())
+	t.modules.HitFix:Toggle()
+	assert(current == world, "raycast not restored")
+	print("Manual cooldown + HitFix raycast passed")
+end})

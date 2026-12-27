@@ -7603,13 +7603,22 @@ run(function()
 	})
 end)
 
--- Both auras use the same equipped sword. Let the controller handle hit detection,
--- swing events and its own timestamps, including swings started by the player.
+-- Both auras share one sword cooldown with the swings started by the player.
 local lastAuraSwing, lastAuraWarning = -math.huge, -math.huge
 -- The controller reports the current cooldown, which can differ from the
 -- inventory base value. Only use a fresh observation from this equipped tool.
 local swingSample = {}
-local swordInput = {retryAfter = 0}
+local swordInput = {retryAfter = 0, anchor = -math.huge}
+-- Server hit window per weapon speed. A stock 0.3 sword lands 36 hits in 10s at 0.2855.
+local swordSpacing = {[0.21] = 0.229, [0.25] = 0.249, [0.3] = 0.2855, [0.35] = 0.345, [0.4] = 0.341, [0.6] = 0.63}
+function swordInput.spacing(base, live)
+	local delay = (swordSpacing[base] or base + 0.03) * live / base
+	if swordInput.adjuster and swordInput.adjuster.Enabled then
+		delay = math.max(delay, 9.99 / math.max(swordInput.rate.Value - 1, 1))
+	end
+	return delay
+end
+
 run(function()
 	local signal = bedwars.ClientSyncEvents and bedwars.ClientSyncEvents.SwordSwing
 	local connect = signal and (signal.connect or signal.Connect)
@@ -7618,17 +7627,38 @@ run(function()
 		local tool = liveHandTool() or (store.hand and store.hand.tool)
 		if not event or not tool or event.swordType ~= tool.Name then return end
 		if event.isCancelled and event:isCancelled() then return end
-		local speed = event.attackSpeed
+		local speed = swordInput.rawEvent == event and swordInput.rawSpeed or event.attackSpeed
 		if type(speed) ~= 'number' or not (speed > 0 and speed < math.huge) then return end
 		swingSample.tool = tool
 		swingSample.character = lplr.Character
 		swingSample.delay = speed
 		swingSample.time = workspace:GetServerTimeNow()
-		if swordInput.observe then swordInput.observe(swingSample.time) end
+		if swordInput.observe and swingSample.time - (swordInput.sentAt or 0) > 0.05 then swordInput.observe(swingSample.time) end
 	end)
+	-- HitregAdjuster shortens the cooldown the game applies to manual swings.
+	-- The hit itself is still sent by the game right away, nothing is queued.
+	local early, late
+	if signal.setPriority then
+		pcall(function()
+			early = signal:setPriority(150):connect(function(event)
+				swordInput.rawEvent = nil
+				local speed = event.attackSpeed
+				local meta = bedwars.ItemMeta[event.swordType]
+				local base = meta and meta.sword and meta.sword.attackSpeed
+				if not swordInput.adjuster.Enabled or not base or type(speed) ~= 'number' or speed <= 0 then return end
+				swordInput.rawEvent, swordInput.rawSpeed = event, speed
+				event.attackSpeed = swordInput.spacing(base, speed)
+			end)
+			late = signal:setPriority(300):connect(function(event)
+				if swordInput.rawEvent == event then event.attackSpeed = swordInput.rawSpeed end
+			end)
+		end)
+	end
 	swordInput.hasSignal = true
 	vape:Clean(function()
 		swordInput.hasSignal, swordInput.observe = false, nil
+		if early then early:Destroy() end
+		if late then late:Destroy() end
 		if connection.Destroy then connection:Destroy()
 		elseif connection.Disconnect then connection:Disconnect()
 		else connection:disconnect() end
@@ -7640,15 +7670,15 @@ run(function()
 	local adjuster = vape.Categories.Combat:CreateModule({
 		Name = 'HitregAdjuster',
 		Function = function() end,
-		Tooltip = 'Limits automatic swings from either aura. Manual input and weapon cooldowns stay under game control.'
+		Tooltip = 'Sets how many hits you land in 10s, for both auras and your own swings.'
 	})
 	swordInput.rate = adjuster:CreateSlider({
 		Name = 'Hitreg',
 		Min = 1,
 		Max = 36,
 		Default = 36,
-		Suffix = function(value) return value == 1 and 'swing / 10s' or 'swings / 10s' end,
-		Tooltip = 'Target rate for automatic swings. Slower weapons keep their own cooldown.'
+		Suffix = function(value) return value == 1 and 'hit / 10s' or 'hits / 10s' end,
+		Tooltip = '36 is the server hit window for a normal sword. Slower weapons keep their own cooldown.'
 	})
 	swordInput.adjuster = adjuster
 end)
@@ -7657,16 +7687,36 @@ end)
 -- Count receipts in the same time window without using them to gate input.
 run(function()
 	local HitFix
-	HitFix = vape.Categories.Legit:CreateModule({
-		Name = 'HitFix',
-		Tooltip = 'Counts your sword swings and melee damage events for 10 seconds from your next swing, then turns off.',
-		Function = function(enabled)
-			if not enabled or not HitFix.Enabled then return end
-			if not swordInput.hasSignal then
-				HitFix:Toggle()
-				vape:CreateNotification('HitFix', 'Sword events are unavailable in this session.', 5, 'warning')
+	-- Only the raycast changes. Every other workspace call in the swing function
+	-- still reaches the real workspace, so swings cannot start erroring mid-fight.
+	local function patchRaycast()
+		local func = bedwars.SwordController and bedwars.SwordController.swingSwordAtMouse
+		if not func or not table.find(debug.getconstants(func), 'Raycast') then return end
+		for i, value in debug.getupvalues(func) do
+			if value == workspace then
+				local proxy = setmetatable({
+					Raycast = function(_, ...) return bedwars.QueryUtil:raycast(...) end
+				}, {
+					__index = function(_, key)
+						local member = workspace[key]
+						if type(member) ~= 'function' then return member end
+						return function(_, ...) return member(workspace, ...) end
+					end,
+					__newindex = function(_, key, new) workspace[key] = new end
+				})
+				debug.setupvalue(func, i, proxy)
+				HitFix:Clean(function() debug.setupvalue(func, i, workspace) end)
 				return
 			end
+		end
+	end
+	HitFix = vape.Categories.Legit:CreateModule({
+		Name = 'HitFix',
+		Tooltip = 'Stops ignored parts from blocking your sword swings. Also reports your swings and hits for the first 10 seconds.',
+		Function = function(enabled)
+			if not enabled or not HitFix.Enabled then return end
+			pcall(patchRaycast)
+			if not swordInput.hasSignal then return end
 			local deadline, character
 			local swings, damageEvents = 0, 0
 			local function observeSwing(now)
@@ -7674,7 +7724,7 @@ run(function()
 					deadline, character = now + 10, lplr.Character
 					task.delay(10, function()
 						if swordInput.observe ~= observeSwing or not HitFix.Enabled then return end
-						HitFix:Toggle()
+						swordInput.observe = nil
 						if not character or character ~= lplr.Character then return end
 						vape:CreateNotification('HitFix', ('10s · %d swings · %d melee damage events'):format(swings, damageEvents), 6)
 					end)
@@ -7716,10 +7766,84 @@ local function withinSwordReach(origin, root, weapon, maxDistance)
 	return (point - closest).Magnitude <= reach
 end
 
-local function swingAuraSword(sword, meta, requestedDelay)
+local function attackRemote()
+	local remote = swordInput.remote
+	if remote and remote.Parent then return remote end
+	local ok, call = pcall(function() return bedwars.Client:Get(remotes.AttackEntity) end)
+	swordInput.remote = ok and call and call.instance or nil
+	return swordInput.remote
+end
+
+local function sendAuraHit(remote, controller, sword, meta, requestedDelay, target)
+	local now = workspace:GetServerTimeNow()
+	local base = meta.sword and meta.sword.attackSpeed or 0.3
+	local live = base
+	local fury = lplr.Character and lplr.Character:GetAttribute('StatusEffect_fury_potion')
+	if swingSample.tool == sword.tool and swingSample.character == lplr.Character
+		and now >= swingSample.time and now - swingSample.time <= 1 then
+		live = swingSample.delay
+	elseif type(fury) == 'number' and fury - now > 0.3 then
+		local balance = bedwars.BlackMarketeerBalance
+		live = base * (2 - (balance and balance.FURY_POTION_ATTACK_SPEED_MULTIPLIER or 1.5))
+	end
+	local delay = math.max(swordInput.spacing(base, live), requestedDelay, 0.02)
+	-- A manual hit uses the same server cooldown, so continue from it.
+	local attack = controller.lastAttack
+	if attack and attack ~= swordInput.stamp and attack > lastAuraSwing then
+		swordInput.anchor = math.min(attack, now)
+	end
+	-- Keep a fixed rhythm instead of restarting the timer on a late frame. This
+	-- holds the same hit count at any FPS. Two hits never get closer than 10.5ms
+	-- under the spacing, which is what the server window tolerates.
+	local due = swordInput.anchor + delay
+	local ready = math.max(due - 0.005, lastAuraSwing + delay - 0.0105)
+	if now < ready then return false, ready - now end
+
+	local selfpos = entitylib.character.RootPart.Position
+	local targetpos = target.Character.PrimaryPart.Position
+	local offset = targetpos - selfpos
+	if offset.Magnitude < 0.01 then return false end
+	local dir = offset.Unit
+	local pos = selfpos + dir * math.max(offset.Magnitude - (meta.sword and meta.sword.attackRange or 14.4) + 0.001, 0)
+	local inventories = replicatedStorage:FindFirstChild('Inventories')
+	local inventory = inventories and inventories:FindFirstChild(lplr.Name)
+	remote:FireServer({
+		weapon = inventory and inventory:FindFirstChild(sword.tool.Name) or sword.tool,
+		chargedAttack = {chargeRatio = 0},
+		lastSwingServerTimeDelta = 0.5,
+		entityInstance = target.Character,
+		validate = {
+			raycast = {
+				cameraPosition = {value = pos},
+				cursorDirection = {value = dir}
+			},
+			targetPosition = {value = targetpos},
+			selfPosition = {value = pos}
+		}
+	})
+	swordInput.anchor = now - due < 0.05 and due or now
+	swordInput.stamp, swordInput.sentAt, lastAuraSwing = now, now, now
+	controller.lastAttack = now
+	store.attackReach = (offset.Magnitude * 100) // 1 / 100
+	store.attackReachUpdate = tick() + 1
+	if swordInput.observe then swordInput.observe(now) end
+	task.spawn(function()
+		pcall(function() controller:playSwordEffect(meta, false) end)
+		if meta.displayName and meta.displayName:find(' Scythe') then
+			pcall(function() bedwars.ScytheController:playLocalAnimation() end)
+		end
+		if vape.ThreadFix then setthreadidentity(8) end
+	end)
+	return true
+end
+
+local function swingAuraSword(sword, meta, requestedDelay, target)
 	local controller = bedwars.SwordController
 	if not controller or controller.disableSwingState or not controller.swingSwordAtMouse then return false end
 	if not sword.tool or (liveHandTool() or (store.hand and store.hand.tool)) ~= sword.tool then return false end
+	local remote = attackRemote()
+	if remote then return sendAuraHit(remote, controller, sword, meta, requestedDelay, target) end
+	-- Without the remote, fall back to the game's own swing.
 	local now = workspace:GetServerTimeNow()
 	local cooldown = meta.sword and meta.sword.attackSpeed or 0.3
 	if swingSample.tool == sword.tool and swingSample.character == lplr.Character
@@ -8976,7 +9100,7 @@ run(function()
 
 		local delay = getAttackDelay(meta)
 		if SwingTime.Enabled then delay = math.max(delay, SwingTimeSlider.Value) end
-		local started, remaining = swingAuraSword(sword, meta, delay)
+		local started, remaining = swingAuraSword(sword, meta, delay, v)
 		if started then lastAttackTime = tick() end
 		return remaining
 	end
@@ -9590,7 +9714,7 @@ run(function()
 									switchItem(sword.tool, 0)
 								end
 							elseif store.hand and store.hand.tool == held then
-								local _, remaining = swingAuraSword(sword, meta, ChargeTime.Value)
+								local _, remaining = swingAuraSword(sword, meta, ChargeTime.Value, ownedTarget)
 								-- At the default update rate or higher, wake on the cooldown
 								-- boundary. Keep deliberately slower refresh settings intact.
 								if remaining and UpdateRate.Value >= 60 then interval = math.min(interval, remaining) end
