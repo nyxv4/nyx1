@@ -7803,7 +7803,8 @@ end
 
 local Attacking
 -- The server counts every SwordHit request, rejected ones included, against a
--- per-minute limit. Space sends for 36 per 10s and stay inside that limit;
+-- per-minute limit, and rejects hits sent before the weapon's cooldown is over.
+-- Space sends by the held weapon's own attack speed and stay inside the limit;
 -- swings the game sends itself are recorded by the Client.Get wrapper.
 local auraHitLimit
 local function fireAuraHit(remote, packet)
@@ -7811,11 +7812,14 @@ local function fireAuraHit(remote, packet)
 		local ok, limit = pcall(function()
 			return bedwars.Handler:Get(remotes.AttackEntity):GetRateLimit()
 		end)
-		auraHitLimit = ok and type(limit) == 'number' and limit > 0 and limit or 210
+		-- A 0.3s sword needs 200 a minute, so a lower value is not the real limit.
+		auraHitLimit = ok and type(limit) == 'number' and limit >= 200 and limit or 210
 	end
 	local now, sent = os.clock(), store.swordHitTimes
 	while sent[1] and now - sent[1] > 61 do table.remove(sent, 1) end
-	if #sent >= auraHitLimit or sent[1] and now - sent[#sent] < 10 / 36 then return false end
+	local meta = packet.weapon and bedwars.ItemMeta[packet.weapon.Name]
+	local spacing = (meta and meta.sword and meta.sword.attackSpeed or 0.3) - 0.004
+	if #sent >= auraHitLimit or sent[1] and now - sent[#sent] < spacing then return false end
 	if type(packet) == 'table' and packet.lastSwingServerTimeDelta == nil then
 		packet.lastSwingServerTimeDelta = 0.5
 	end
@@ -7825,6 +7829,7 @@ local function fireAuraHit(remote, packet)
 		table.insert(sent, now)
 		remote:FireServer(packet)
 	end
+	store.auraHitReady = now + spacing
 	return true
 end
 
@@ -10168,12 +10173,12 @@ run(function()
 								if actualRoot then
 									local dir = CFrame.lookAt(selfpos, actualRoot.Position).LookVector
 									local pos = selfpos + dir * math.max(delta.Magnitude - 14.399, 0)
-									bedwars.SwordController.lastAttack = workspace:GetServerTimeNow()
 									store.attackReach = (delta.Magnitude * 100) // 1 / 100
 									store.attackReachUpdate = tick() + 1
 
-									-- Higher update rate = tighter hit floor: 120hz->36, 60->35, 30->34 per 10s
-									fireAuraHit(AttackRemote, {
+									-- Only a hit that was really sent may start the sword's cooldown,
+									-- otherwise manual swings stay locked while a target is in range
+									if fireAuraHit(AttackRemote, {
 										weapon = sword.tool,
 										chargedAttack = {chargeRatio = 0},
 										entityInstance = v.Character,
@@ -10185,7 +10190,9 @@ run(function()
 											targetPosition = {value = actualRoot.Position},
 											selfPosition = {value = pos}
 										}
-									})
+									}) then
+										bedwars.SwordController.lastAttack = workspace:GetServerTimeNow()
+									end
 								end
 							end
 						end
@@ -26420,6 +26427,9 @@ run(function()
 							local cF = co:getHandItem()
 							local cG = cF and cF.tool
 							if cG and not b7.Settled(cG) then
+								return false, cE
+							end
+							if e.clock() < (store.auraHitReady or 0) then
 								return false, cE
 							end
 							return cm:Spin(cE) <= 0, cE
