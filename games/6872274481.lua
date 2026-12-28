@@ -36260,6 +36260,50 @@ run(function()
 				end
 				task.wait(0.1)
 			until not Session.Active
+		end,
+
+		farmer_cletus = function(Session)
+			local cropDrops = {carrot = true, carrot_seeds = true, melon = true, melon_seeds = true, watermelon = true, pumpkin = true, pumpkin_block = true, pumpkin_seeds = true}
+			local nextAction = 0
+			local function harvestCrop(here, rangeSq)
+				local myTeam = lplr:GetAttribute('Team')
+				for _, crop in collectionService:GetTagged('HarvestableCrop') do
+					if not crop:IsA('BasePart') then continue end
+					local pos = crop.Position
+					local delta = pos - here
+					if delta:Dot(delta) > rangeSq then continue end
+					local placedBy = crop:GetAttribute('PlacedByUserId') or 0
+					local placer = placedBy ~= 0 and playersService:GetPlayerByUserId(placedBy) or nil
+					if not placer or placer:GetAttribute('Team') == myTeam then
+						bedwars.Client:Get(remotes.Harvest):CallServer({position = bedwars.BlockController:getBlockPosition(pos)})
+						return true
+					end
+				end
+				return false
+			end
+			local function collectDrop(here, rangeSq)
+				local now = workspace:GetServerTimeNow()
+				for _, drop in collectionService:GetTagged('ItemDrop') do
+					if not cropDrops[drop.Name] then continue end
+					local delta = drop.Position - here
+					if delta:Dot(delta) <= rangeSq and (drop:GetAttribute('PickupReadyTime') or math.huge) < now then
+						bedwars.Client:Get(remotes.PickupItem or 'PickupItemDrop'):CallServerAsync({itemDrop = drop})
+						return true
+					end
+				end
+				return false
+			end
+			repeat
+				local now = tick()
+				if entitylib.isAlive and now >= nextAction then
+					local here = entitylib.character.RootPart.Position
+					local studs = range(6, 25)
+					if harvestCrop(here, studs * studs) or collectDrop(here, studs * studs) then
+						nextAction = tick() + 0.15
+					end
+				end
+				task.wait(0.1)
+			until not Session.Active
 		end
 	}
 
@@ -36287,7 +36331,8 @@ run(function()
 		jailor = 'legit = grabs souls within 14 studs, off = 40 studs',
 		grim_reaper = 'legit = eats souls within 14 studs, off = 150 studs',
 		gun_blade = 'legit = shoots enemies within 10 studs, off = 40 studs',
-		sheep_herder = 'legit = tames sheep within 14 studs, off = any distance'
+		sheep_herder = 'legit = tames sheep within 14 studs, off = any distance',
+		farmer_cletus = 'legit = harvests crops and picks up drops within 6 studs, off = 25 studs'
 	}
 
 	local function StopKits()
