@@ -1,6 +1,7 @@
 local _args = ...
 if type(_args) ~= "table" then _args = {} end
-local pinnedCommit = type(_args.Commit) == 'string' and _args.Commit ~= '' and _args.Commit or nil
+-- Server-change reloads pass the commit they started on; ignore it so they still update.
+local pinnedCommit = not shared.vapereload and type(_args.Commit) == 'string' and _args.Commit ~= '' and _args.Commit or nil
 
 local isfile = isfile or function(file)
 	local suc, res = pcall(function() return readfile(file) end)
