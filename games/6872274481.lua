@@ -7963,7 +7963,7 @@ run(function()
 		local _remotes = getgenv().remotes or remotes
 		projectileRemote = bedwars.Client:Get(_remotes.FireProjectile).instance
 		pcall(function()
-			AttackRemote = bedwars.Client:Get(_remotes.AttackEntity)
+			AttackRemote = bedwars.Client:Get(_remotes.AttackEntity).instance
 		end)
 	end)
 
@@ -8063,7 +8063,7 @@ run(function()
 		local dir = CFrame.lookAt(selfPos, targetPos).LookVector
 		local pos = selfPos + dir * math.max(delta - 14.399, 0)
 
-		return fireAuraHit(AttackRemote, {
+		AttackRemote:FireServer({
 			weapon = weapon,
 			chargedAttack = {chargeRatio = 0},
 			entityInstance = entityInstance,
@@ -8076,6 +8076,7 @@ run(function()
 				selfPosition = {value = pos}
 			}
 		})
+		return true
 	end
 
 	local function isOnTinker()
@@ -8218,31 +8219,24 @@ run(function()
 
 	-- Play First-Person & Viewmodel Swing Animation (Supports All Hephaestus Chainsaw Tiers & Standard Swords)
 	local function triggerFirstPersonSwing(meta)
-		local tool = store.hand and store.hand.tool
-		local toolName = tool and tool.Name:lower() or ""
-
-		-- 1. Fire ClientSyncEvent SwordSwing (full field set: the game's own
-		-- listener indexes swordType/attackSpeed and crashes on a bare event)
 		pcall(function()
-			local signal = bedwars.ClientSyncEvents and bedwars.ClientSyncEvents.SwordSwing
-			if signal and signal.Fire and tool then
-				signal:Fire({
-					player = lplr,
-					swordType = tool.Name,
-					attackSpeed = meta and meta.sword and meta.sword.attackSpeed or 0.3,
-					chargedAttack = {chargeRatio = 0},
-					isCancelled = function() return false end
+			local tool = store.hand and store.hand.tool
+			local toolName = tool and tool.Name:lower() or ""
+
+			-- 1. Fire ClientSyncEvent SwordSwing
+			local syncEvents = bedwars.ClientSyncEvents or (bedwars.Client and bedwars.Client:GetNamespace('Default'))
+			if syncEvents and syncEvents:Get('SwordSwing') then
+				syncEvents:Get('SwordSwing'):Fire({
+					player = lplr
 				})
 			end
-		end)
 
-		-- 2. Play Sword Effect if meta is available (pass false to prevent forcing weapon-speed animation reset)
-		if bedwars.SwordController and meta then
-			pcall(function() bedwars.SwordController:playSwordEffect(meta, false) end)
-		end
+			-- 2. Play Sword Effect if meta is available (pass false to prevent forcing weapon-speed animation reset)
+			if bedwars.SwordController and meta then
+				bedwars.SwordController:playSwordEffect(meta, false)
+			end
 
-		-- 3. Force Viewmodel & Arm Swing for Wood/Base Chainsaw & All Tiers
-		pcall(function()
+			-- 3. Force Viewmodel & Arm Swing for Wood/Base Chainsaw & All Tiers
 			if bedwars.ViewmodelController and bedwars.ViewmodelController.playAnimation then
 				if toolName:find('chainsaw') or toolName:find('tinker') or toolName:find('wood') then
 					bedwars.ViewmodelController:playAnimation(bedwars.AnimationType.SWORD_SWING or bedwars.AnimationType.FP_USE_ITEM or 15)
