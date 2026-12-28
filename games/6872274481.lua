@@ -1663,6 +1663,7 @@ run(function()
 
 	OldBreak = bedwars.BlockController.isBlockBreakable
 
+	store.swordHitTimes = store.swordHitTimes or {}
 	Client.Get = function(self, remoteName, ...)
 		local call = OldGet(self, remoteName, ...)
 
@@ -1670,6 +1671,7 @@ run(function()
 			return {
 				instance = call.instance,
 				SendToServer = function(_, attackTable, ...)
+					table.insert(store.swordHitTimes, os.clock())
 					local validate = attackTable and attackTable.validate
 					local selfpos = validate and validate.selfPosition and validate.selfPosition.value
 					local targetpos = validate and validate.targetPosition and validate.targetPosition.value
@@ -7800,117 +7802,55 @@ local function updateSwordAnimation(owner, enabled, mode, speed, noTween)
 end
 
 local Attacking
--- Sword-hit packets arriving faster than the server's allowed rate get
--- muted. The floor is read from the real middleware (req/min -> seconds),
--- defaulting to 216/min = 36 hits per 10s, and is shared by both auras.
-local auraHitSentAt, auraHitFloor = 0, 60 / 216
+-- The server counts every SwordHit request, rejected ones included, against a
+-- per-minute limit. Space sends for 36 per 10s and stay inside that limit;
+-- swings the game sends itself are recorded by the Client.Get wrapper.
+local auraHitLimit
 local function fireAuraHit(remote, packet)
-	if not fireAuraHit.readRate then
-		fireAuraHit.readRate = true
+	if not auraHitLimit then
 		local ok, limit = pcall(function()
 			return bedwars.Handler:Get(remotes.AttackEntity):GetRateLimit()
 		end)
-		if ok and type(limit) == 'number' and limit > 0 then
-			auraHitFloor = 60 / limit
-		end
+		auraHitLimit = ok and type(limit) == 'number' and limit > 0 and limit or 210
 	end
-	local now = workspace:GetServerTimeNow()
-	if now - auraHitSentAt < auraHitFloor then return false end
-	auraHitSentAt = now
+	local now, sent = os.clock(), store.swordHitTimes
+	while sent[1] and now - sent[1] > 61 do table.remove(sent, 1) end
+	if #sent >= auraHitLimit or sent[1] and now - sent[#sent] < 10 / 36 then return false end
 	if type(packet) == 'table' and packet.lastSwingServerTimeDelta == nil then
 		packet.lastSwingServerTimeDelta = 0.5
 	end
 	if type(remote) == 'table' and type(remote.SendToServer) == 'function' then
 		remote:SendToServer(packet)
 	else
+		table.insert(sent, now)
 		remote:FireServer(packet)
 	end
 	return true
 end
 
--- The upvalue that holds Knit inside the sword effect functions is located
--- by VALUE (the Knit table), never by a hardcoded index: the game updates
--- shift upvalue order and writing the wrong slot corrupts the controller.
+-- Find the upvalue holding Knit by value. Its index moves between game builds,
+-- and writing another slot breaks the sword controller until rejoin.
 local auraPatched = {}
-local swordEffectGuard = {}
-local function swordEffectFunc()
-	if swordEffectGuard.original then return swordEffectGuard.original end
-	local controller = bedwars.SwordController
-	if not controller then return nil end
-	local mt = getmetatable(controller)
-	if type(mt) == 'table' and type(mt.__index) == 'table' and type(mt.__index.playSwordEffect) == 'function' then
-		return mt.__index.playSwordEffect
-	end
-	return controller.playSwordEffect
-end
-local function patchKnitUpvalue(func, fallbackIndex, value)
+local function patchKnitUpvalue(func, value)
 	if type(func) ~= 'function' then return end
-	local dbg = debug
-	if type(dbg) ~= 'table' or type(dbg.getupvalue) ~= 'function' or type(dbg.setupvalue) ~= 'function' then return end
-	if type(islclosure) == 'function' and not islclosure(func) then return end
-	local index, original
-	if type(bedwars.Knit) == 'table' then
-		for i = 1, 20 do
-			local ok, name, v = pcall(dbg.getupvalue, func, i)
-			if not ok or name == nil then break end
-			if v == bedwars.Knit then index, original = i, v break end
+	for i = 1, 60 do
+		local ok, current = pcall(debug.getupvalue, func, i)
+		if not ok then return end
+		if current ~= nil and current == bedwars.Knit then
+			if pcall(debug.setupvalue, func, i, value) then
+				table.insert(auraPatched, {func = func, index = i, original = current})
+			end
+			return
 		end
-	end
-	if not index then
-		local ok, _, v = pcall(dbg.getupvalue, func, fallbackIndex)
-		if ok and type(v) == 'table' then index, original = fallbackIndex, v end
-	end
-	if index and pcall(dbg.setupvalue, func, index, value) then
-		table.insert(auraPatched, {func = func, index = index, original = original, value = value})
 	end
 end
 local function restoreKnitUpvalues()
-	for i = #auraPatched, 1, -1 do
-		local p = auraPatched[i]
-		pcall(function()
-			local _, cur = debug.getupvalue(p.func, p.index)
-			if cur == p.value then debug.setupvalue(p.func, p.index, p.original) end
-		end)
-		auraPatched[i] = nil
+	for _, p in auraPatched do
+		pcall(debug.setupvalue, p.func, p.index, p.original)
 	end
+	table.clear(auraPatched)
 end
 
--- The game's own swing effect can crash inside animation-util while the
--- viewmodel remounts; the throw aborts attackEntity mid-call and the sword
--- stays frozen. Guard it while the aura owns the swing visuals.
-local function guardSwordEffect()
-	local controller = bedwars.SwordController
-	if not controller or swordEffectGuard.target then return end
-	local mt = getmetatable(controller)
-	local target = (type(mt) == 'table' and type(mt.__index) == 'table' and type(mt.__index.playSwordEffect) == 'function') and mt.__index
-		or (type(controller.playSwordEffect) == 'function' and controller or nil)
-	if not target then return end
-	local original = target.playSwordEffect
-	target.playSwordEffect = function(...)
-		local ok, result = pcall(original, ...)
-		if ok then return result end
-		return nil
-	end
-	swordEffectGuard.target, swordEffectGuard.original = target, original
-end
-local function unguardSwordEffect()
-	if swordEffectGuard.target then
-		pcall(function()
-			if swordEffectGuard.target.playSwordEffect ~= swordEffectGuard.original then
-				swordEffectGuard.target.playSwordEffect = swordEffectGuard.original
-			end
-		end)
-		swordEffectGuard.target, swordEffectGuard.original = nil, nil
-	end
-end
-
--- The crash is game-side and happens on manual swings too (after the aura
--- is off), so the guard stays installed for the session and is released on
--- unload rather than per toggle.
-run(function()
-	guardSwordEffect()
-	vape:Clean(unguardSwordEffect)
-end)
 run(function()
 	local Killaura
 	local Targets
@@ -10134,9 +10074,8 @@ run(function()
 							}, {__index = vm})
 						}, {__index = controllers})
 					}, {__index = bedwars.Knit})
-					patchKnitUpvalue(swordEffectFunc(), 7, fake)
-					patchKnitUpvalue(bedwars.ScytheController and bedwars.ScytheController.playLocalAnimation, 3, fake)
-					guardSwordEffect()
+					patchKnitUpvalue(bedwars.SwordController.playSwordEffect, fake)
+					patchKnitUpvalue(bedwars.ScytheController and bedwars.ScytheController.playLocalAnimation, fake)
 
 					task.spawn(function()
 						local started = false
@@ -10270,7 +10209,7 @@ run(function()
 						entitylib.character.RootPart.CFrame = CFrame.lookAt(entitylib.character.RootPart.Position, Vector3.new(vec.X, entitylib.character.RootPart.Position.Y + 0.001, vec.Z))
 					end
 
-					task.wait(#attacked > 0 and math.max(#attacked * 0.02, auraHitFloor) or math.max(1 / UpdateRate.Value, auraHitFloor))
+					task.wait(1 / UpdateRate.Value)
 				until not Killaura.Enabled
 			else
 				store.KillauraTarget = nil
@@ -10286,7 +10225,6 @@ run(function()
 					end)
 				end
 				restoreKnitUpvalues()
-				unguardSwordEffect()
 				Attacking = false
 				if armC0 then
 					AnimTween = tweenService:Create(gameCamera.Viewmodel.RightHand.RightWrist, TweenInfo.new(AnimationTween.Enabled and 0.001 or 0.3, Enum.EasingStyle.Exponential), {
