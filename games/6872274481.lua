@@ -20795,6 +20795,212 @@ run(function()
 end)
 	
 run(function()
+	-- Framebuffer: frame pacing and input latency through the FPS cap. It can only change what the executor's
+	-- setfpscap changes: the render rate. Physics and network timing are untouched.
+	local Framebuffer
+	local Mode
+	local FixedCap
+	local MinCap
+	local MaxCap
+	local RestoreCap
+	local Debug
+
+	local FRAME_KEEP = 600
+	local EVAL_WINDOW = 300
+	local EVAL_INTERVAL = 2
+	local MIN_SAMPLES = 60
+
+	-- Frame-time statistics over the newest `window` samples of a ring buffer. Times are seconds.
+	local function summarize(ring, written, window)
+		local count = math.min(written, FRAME_KEEP, window)
+		if count < MIN_SAMPLES then return nil end
+		local list, sum = {}, 0
+		for i = 1, count do
+			local dt = ring[((written - i) % FRAME_KEEP) + 1]
+			list[i] = dt
+			sum = sum + dt
+		end
+		table.sort(list)
+		local mean = sum / count
+		local variance = 0
+		for i = 1, count do
+			variance = variance + (list[i] - mean) ^ 2
+		end
+		local function at(p) return list[math.max(1, math.ceil(p * count))] end
+		return {
+			fps = 1 / mean,
+			p50 = at(0.50),
+			p75 = at(0.75),
+			p95 = at(0.95),
+			p99 = at(0.99),
+			jitterMs = math.sqrt(variance / count) * 1000,
+		}
+	end
+
+	-- Chooses the next FPS cap from the typical frame (75th percentile), so isolated spikes, which a lower
+	-- cap cannot fix, never trigger a drop. A drop needs two slow evaluations in a row, then climbing is blocked
+	-- for 20s. Otherwise it probes upward in small steps.
+	local function stepController(state, p50, p75, now, minCap, maxCap)
+		local period = 1 / state.cap
+		if p75 > period * 1.15 then
+			state.slowStrikes = (state.slowStrikes or 0) + 1
+			if state.slowStrikes >= 2 then
+				state.slowStrikes = 0
+				state.climbBlockedUntil = now + 20
+				return math.clamp(math.floor(1 / p75 * 0.97), minCap, maxCap)
+			end
+			return state.cap
+		end
+		state.slowStrikes = 0
+		if now >= state.climbBlockedUntil and p75 <= period * 1.08 and p50 <= period * 1.05 then
+			return math.min(state.cap + 4, maxCap)
+		end
+		return state.cap
+	end
+
+	local ring = {}
+	local written = 0
+	local state = {cap = 60, climbBlockedUntil = 0, slowStrikes = 0}
+	local startCap
+	local nextEval = 0
+	local nextReport = 0
+
+	local function setCap(value)
+		local fn = setfpscap
+		if type(fn) ~= 'function' then return false end
+		return (pcall(fn, math.floor(value)))
+	end
+
+	local function applyMode()
+		written = 0
+		local mode = Mode.Value
+		if mode == 'Smooth' then
+			state.cap = math.clamp(FixedCap.Value, MinCap.Value, MaxCap.Value)
+			state.climbBlockedUntil = 0
+			state.slowStrikes = 0
+			setCap(state.cap)
+		elseif mode == 'Fixed' then
+			setCap(FixedCap.Value)
+		else
+			setCap(MaxCap.Value)
+		end
+		nextEval = os.clock() + EVAL_INTERVAL
+	end
+
+	local function onFrame(dt)
+		if dt > 0 and dt < 0.5 then
+			ring[(written % FRAME_KEEP) + 1] = dt
+			written = written + 1
+		end
+		local now = os.clock()
+		if now < nextEval then return end
+		nextEval = now + EVAL_INTERVAL
+		local stats = summarize(ring, written, EVAL_WINDOW)
+		if not stats then return end
+		if Mode.Value == 'Smooth' then
+			local target = stepController(state, stats.p50, stats.p75, now, MinCap.Value, MaxCap.Value)
+			if math.abs(target - state.cap) >= 2 then
+				state.cap = target
+				setCap(target)
+				written = 0
+				nextEval = now + EVAL_INTERVAL
+			end
+		end
+		if Debug.Enabled and now >= nextReport then
+			nextReport = now + 5
+			local shown = Mode.Value == 'Smooth' and state.cap or (Mode.Value == 'Fixed' and FixedCap.Value or MaxCap.Value)
+			pcall(function()
+				vape:CreateNotification('Framebuffer', string.format('%.0f fps | 1%% low %.0f | jitter %.1fms | cap %d', stats.fps, 1 / stats.p99, stats.jitterMs, shown), 4)
+			end)
+		end
+	end
+
+	Framebuffer = vape.Categories.Render:CreateModule({
+		Name = 'Framebuffer',
+		Function = function(callback)
+			if callback then
+				if type(setfpscap) ~= 'function' then
+					pcall(function()
+						vape:CreateNotification('Framebuffer', 'this executor has no setfpscap, so the frame cap cannot be changed', 6)
+					end)
+					task.defer(function()
+						if Framebuffer.Enabled then Framebuffer:Toggle() end
+					end)
+					return
+				end
+				startCap = nil
+				if type(getfpscap) == 'function' then
+					local ok, current = pcall(getfpscap)
+					startCap = ok and tonumber(current) or nil
+				end
+				applyMode()
+				Framebuffer:Clean(runService.RenderStepped:Connect(onFrame))
+			else
+				setCap(startCap or RestoreCap.Value)
+				written = 0
+			end
+		end,
+		Tooltip = 'Smooths frame pacing or lowers input delay by managing the FPS cap'
+	})
+
+	Mode = Framebuffer:CreateDropdown({
+		Name = 'Mode',
+		List = {'Smooth', 'Fixed', 'Latency'},
+		Default = 'Smooth',
+		Tooltip = 'Smooth: starts at Cap and follows what your PC can hold\nFixed: holds Cap\nLatency: runs at Max cap for the lowest input delay',
+		Function = function()
+			if Framebuffer.Enabled then applyMode() end
+		end
+	})
+
+	FixedCap = Framebuffer:CreateSlider({
+		Name = 'Cap',
+		Min = 30,
+		Max = 360,
+		Default = 144,
+		Suffix = ' fps',
+		Function = function()
+			if Framebuffer.Enabled then applyMode() end
+		end
+	})
+
+	MinCap = Framebuffer:CreateSlider({
+		Name = 'Min cap',
+		Min = 20,
+		Max = 120,
+		Default = 30,
+		Suffix = ' fps',
+		Tooltip = 'Smooth never goes below this'
+	})
+
+	MaxCap = Framebuffer:CreateSlider({
+		Name = 'Max cap',
+		Min = 60,
+		Max = 360,
+		Default = 240,
+		Suffix = ' fps',
+		Tooltip = 'Smooth never goes above this, and Latency mode runs at this',
+		Function = function()
+			if Framebuffer.Enabled then applyMode() end
+		end
+	})
+
+	RestoreCap = Framebuffer:CreateSlider({
+		Name = 'Restore cap',
+		Min = 30,
+		Max = 360,
+		Default = 60,
+		Suffix = ' fps',
+		Tooltip = 'Cap set when the module is turned off, used only if the executor cannot read your current cap'
+	})
+
+	Debug = Framebuffer:CreateToggle({
+		Name = 'Debug',
+		Tooltip = 'Shows fps, 1% low, jitter and the active cap every few seconds'
+	})
+end)
+
+run(function()
 	local AntiAfk
 
 	AntiAfk = vape.Categories.World:CreateModule({
