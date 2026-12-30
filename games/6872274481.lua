@@ -4662,6 +4662,7 @@ end
 	local TargetPart
 	local SortMethod
 	local Prediction
+	local LatencySolver
 	local FOV
 	local Range
 	local SAFOVCircle
@@ -4863,6 +4864,186 @@ end
 		})
 	end
 
+	-- LATENCY SOLVER: rebuilds the target's motion from timestamped position samples (the replicated
+	-- velocity of a remote character is stale), pushes it forward by smoothed ping * the Prediction slider
+	-- plus the arrow's flight time, models vertical motion with the target's own gravity, clamps to the floor,
+	-- and solves the launch velocity for that moving point. Falls back to the library solver if it finds nothing.
+	local latencySamples = setmetatable({}, {__mode = 'k'})
+	local pingSmooth
+	local SAMPLE_KEEP = 0.5
+	local FIT_LONG, FIT_SHORT = 0.30, 0.12
+	local SPEED_CAP = 150
+	local LEAD_CAP = 0.8
+	local SCAN_STEP = 0.01
+
+	local function isFiniteVec(v)
+		return typeof(v) == 'Vector3' and v.X == v.X and v.Y == v.Y and v.Z == v.Z and v.Magnitude < 1e6
+	end
+
+	-- Least-squares velocity over the samples inside `window` seconds. Needs 3 samples.
+	local function fitVelocity(samples, now, window)
+		local n, st, stt = 0, 0, 0
+		local sx, sy, sz, stx, sty, stz = 0, 0, 0, 0, 0, 0
+		for i = #samples, 1, -1 do
+			local s = samples[i]
+			if now - s.t > window then break end
+			local t = s.t - now
+			n = n + 1
+			st = st + t
+			stt = stt + t * t
+			sx = sx + s.p.X
+			sy = sy + s.p.Y
+			sz = sz + s.p.Z
+			stx = stx + t * s.p.X
+			sty = sty + t * s.p.Y
+			stz = stz + t * s.p.Z
+		end
+		if n < 3 then return nil end
+		local denom = n * stt - st * st
+		if math.abs(denom) < 1e-9 then return nil end
+		return Vector3.new((n * stx - st * sx) / denom, (n * sty - st * sy) / denom, (n * stz - st * sz) / denom)
+	end
+
+	local function estimateVelocity(samples, now, fallback)
+		local long = samples and fitVelocity(samples, now, FIT_LONG)
+		local short = samples and fitVelocity(samples, now, FIT_SHORT)
+		local vel
+		if long and short then
+			vel = short * 0.6 + long * 0.4
+			local sh, lh = Vector3.new(short.X, 0, short.Z), Vector3.new(long.X, 0, long.Z)
+			if sh.Magnitude > 4 and lh.Magnitude > 4 and sh:Dot(lh) < 0 then
+				vel = Vector3.new(vel.X * 0.5, vel.Y, vel.Z * 0.5)
+			end
+		else
+			vel = long or short or fallback or Vector3.new(0, 0, 0)
+		end
+		if not isFiniteVec(vel) then vel = Vector3.new(0, 0, 0) end
+		local flat = Vector3.new(vel.X, 0, vel.Z)
+		if flat.Magnitude > SPEED_CAP then
+			flat = flat.Unit * SPEED_CAP
+			vel = Vector3.new(flat.X, vel.Y, flat.Z)
+		end
+		return vel
+	end
+
+	-- Where the target root will be `dt` seconds after its newest sample.
+	local function targetAt(state, dt)
+		local x = state.pos.X + state.vel.X * dt
+		local z = state.pos.Z + state.vel.Z * dt
+		local y = state.pos.Y
+		if state.airborne then
+			y = state.pos.Y + state.vel.Y * dt - 0.5 * state.gravity * dt * dt
+			if state.floorY and y < state.floorY + state.floorOffset then
+				y = state.floorY + state.floorOffset
+			end
+		end
+		return Vector3.new(x, y, z)
+	end
+
+	-- Smallest flight time t where a projectile of `speed` under `gravity` reaches positionAt(t).
+	-- Returns flight, launchVelocity, aimPoint (or nil when no intercept inside `lifetime`).
+	local function solveIntercept(origin, speed, gravity, lifetime, positionAt)
+		local function evaluate(t)
+			local d = positionAt(t) - origin + Vector3.new(0, 0.5 * gravity * t * t, 0)
+			return d.Magnitude / t - speed, d / t
+		end
+		local lo = SCAN_STEP
+		if evaluate(lo) <= 0 then return nil end
+		local steps = math.floor(lifetime / SCAN_STEP)
+		for i = 2, steps do
+			local hi = i * SCAN_STEP
+			if evaluate(hi) <= 0 then
+				for _ = 1, 24 do
+					local mid = (lo + hi) * 0.5
+					if evaluate(mid) > 0 then lo = mid else hi = mid end
+				end
+				local _, v = evaluate(hi)
+				if not (v.Magnitude > 1e-6) then return nil end
+				local point = positionAt(hi)
+				return hi, v.Unit * speed, point
+			end
+			lo = hi
+		end
+		return nil
+	end
+
+	local function recordSample(root, now)
+		local pos = root.Position
+		if not isFiniteVec(pos) then return end
+		local list = latencySamples[root]
+		if not list then
+			list = {}
+			latencySamples[root] = list
+		end
+		local last = list[#list]
+		if last and (pos - last.p).Magnitude > 40 and now - last.t < 0.2 then
+			table.clear(list)
+			last = nil
+		end
+		if last and (pos - last.p).Magnitude < 0.001 and now - last.t < 0.1 then return end
+		list[#list + 1] = {t = now, p = pos}
+		while #list > 0 and (now - list[1].t > SAMPLE_KEEP or #list > 60) do
+			table.remove(list, 1)
+		end
+	end
+
+	local function trackLatency()
+		local now = os.clock()
+		local raw = netPing()
+		if pingSmooth then
+			pingSmooth = pingSmooth + (math.clamp(raw, pingSmooth * 0.5, pingSmooth * 2) - pingSmooth) * 0.08
+		else
+			pingSmooth = raw
+		end
+		for _, ent in entitylib.List do
+			local root = ent.RootPart
+			if root and root.Parent then recordSample(root, now) end
+		end
+	end
+
+	local function findFloor(from)
+		local hit = workspace:Raycast(from, Vector3.new(0, -300, 0), rayCheck)
+		return hit and hit.Position.Y or nil
+	end
+
+	-- Returns launch velocity, flight time and the lead (seconds) used, or nothing when no intercept exists.
+	local function solveLatencyShot(origin, speed, gravity, lifetime, plr, part, playerGravity, airborne, fallbackVel)
+		local root = plr.RootPart
+		if not (root and part and speed > 0 and isFiniteVec(origin) and isFiniteVec(root.Position) and isFiniteVec(part.Position)) then return end
+		local vel = estimateVelocity(latencySamples[root], os.clock(), fallbackVel)
+		local lead = math.clamp((pingSmooth or netPing()) * (Prediction and Prediction.Value or 1), 0, LEAD_CAP)
+		local offset = part.Position - root.Position
+		local state = {
+			pos = root.Position,
+			vel = vel,
+			airborne = airborne == true,
+			gravity = playerGravity,
+			floorOffset = (plr.HipHeight or 2) + root.Size.Y / 2
+		}
+		if not state.airborne then
+			state.vel = Vector3.new(vel.X, 0, vel.Z)
+		else
+			state.floorY = findFloor(root.Position + Vector3.new(0, 1, 0))
+		end
+		local function solveWith()
+			return solveIntercept(origin, speed, gravity, lifetime, function(t)
+				return targetAt(state, lead + t) + offset
+			end)
+		end
+		local flight, launch, aim = solveWith()
+		if flight and state.airborne then
+			local landing = aim - offset
+			local floorY = findFloor(Vector3.new(landing.X, root.Position.Y + 1, landing.Z))
+			if floorY ~= state.floorY then
+				state.floorY = floorY
+				local flight2, launch2, aim2 = solveWith()
+				if flight2 then flight, launch, aim = flight2, launch2, aim2 end
+			end
+		end
+		if not flight then return end
+		return launch, flight, lead
+	end
+
 	local function solveSilent(args)
 		diagReason, diagTarget, diagShot = '', nil, ''
 		local projType, origin, velocity, velocityIndex = locateLaunch(args)
@@ -4974,7 +5155,15 @@ end
 			LatencyScale = Prediction and Prediction.Value or 1
 		}
 		local lifetime = tonumber(meta.predictionLifetimeSec) or tonumber(meta.lifetimeSec) or 3
+		local latencyLead
 		local function solveAt(part)
+			if LatencySolver and LatencySolver.Enabled then
+				local ok, launch, flight, lead = pcall(solveLatencyShot, origin, sendSpeed, gravity, lifetime, plr, part, playerGravity, foeInAir, rawVel)
+				if ok and launch then
+					latencyLead = lead
+					return launch, flight
+				end
+			end
 			local aim, _, flight = prediction.SolveTrajectory(
 				origin,
 				sendSpeed,
@@ -5021,7 +5210,9 @@ end
 		pcall(prediction.trackShot, plr.RootPart)
 
 		diagReason = 'redirected at '..tostring(diagTarget)
-		diagShot = string.format('%.0f studs/s, %.2fs flight, ping %.0fms, %s, vy %.1f', sendSpeed, travelTime, netPing() * 1000, foeInAir and 'target airborne' or 'target grounded', rawVel.Y)..(sendDraw and string.format(' with a %.2fs draw', sendDraw) or '')
+		diagShot = string.format('%.0f studs/s, %.2fs flight, ping %.0fms, %s, vy %.1f', sendSpeed, travelTime, (pingSmooth or netPing()) * 1000, foeInAir and 'target airborne' or 'target grounded', rawVel.Y)
+			..(latencyLead and string.format(', latency solver (%.0fms lead)', latencyLead * 1000) or ', library solver')
+			..(sendDraw and string.format(' with a %.2fs draw', sendDraw) or '')
 		return launch, velocityIndex, sendDraw
 	end
 
@@ -5223,6 +5414,7 @@ end
 					runFOVCircle(true)
 				end
 				installClientHooks()
+				SilentAim:Clean(runService.Heartbeat:Connect(trackLatency))
 
 				if not namecallHooked and hookmetamethod then
 					namecallHooked = true
@@ -5259,6 +5451,8 @@ end
 			else
 				lockedRandomPart = nil
 				table.clear(aimedShots)
+				table.clear(latencySamples)
+				pingSmooth = nil
 				runFOVCircle(false)
 			end
 		end
@@ -5390,6 +5584,12 @@ end
 		Min = 1,
 		Max = 100,
 		Default = 100
+	})
+
+	LatencySolver = SilentAim:CreateToggle({
+		Name = 'Latency Solver',
+		Default = true,
+		Tooltip = 'rebuilds target motion from timed samples, leads it by smoothed ping and models jumps and landings. falls back to the old solver if it finds nothing'
 	})
 
 	Debug = SilentAim:CreateToggle({
