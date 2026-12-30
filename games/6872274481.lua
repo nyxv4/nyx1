@@ -20795,14 +20795,19 @@ run(function()
 end)
 	
 run(function()
-	-- Framebuffer: frame pacing and input latency through the FPS cap. It can only change what the executor's
-	-- setfpscap changes: the render rate. Physics and network timing are untouched.
+	-- Framebuffer: frame pacing and input latency through the FPS cap, plus best-effort dynamic
+	-- resolution / quality FastFlags. It can only change what the executor's setfpscap/setfflag
+	-- change: the render rate and render resolution. Physics and network timing are untouched.
 	local Framebuffer
 	local Mode
 	local FixedCap
 	local MinCap
 	local MaxCap
+	local Uncapped
 	local RestoreCap
+	local DynRes
+	local ResKpx
+	local LowQuality
 	local Debug
 
 	local FRAME_KEEP = 600
@@ -20871,6 +20876,64 @@ run(function()
 		return (pcall(fn, math.floor(value)))
 	end
 
+	-- A plain high number for "no cap": setfpscap(0) freezes rendering on some executors.
+	local UNCAPPED_CAP = 10000
+
+	local function latencyCap()
+		return Uncapped.Enabled and UNCAPPED_CAP or MaxCap.Value
+	end
+
+	-- FastFlags are read by the engine mostly at startup and the client allowlist blocks many of them,
+	-- so runtime writes through setfflag are best-effort: they apply only if the executor exposes the
+	-- function and the engine re-reads the flag. Original values are restored on disable when getfflag
+	-- could read them; otherwise a rejoin is needed to revert.
+	local flagOriginals = {}
+
+	local function readFlag(name)
+		if type(getfflag) ~= 'function' then return nil end
+		local ok, value = pcall(getfflag, name)
+		return ok and value or nil
+	end
+
+	local function writeFlag(name, value)
+		if type(setfflag) ~= 'function' then return false end
+		if flagOriginals[name] == nil then
+			local old = readFlag(name)
+			flagOriginals[name] = old ~= nil and old or false
+		end
+		return (pcall(setfflag, name, tostring(value)))
+	end
+
+	local function restoreFlags()
+		for name, old in pairs(flagOriginals) do
+			if old ~= false then pcall(setfflag, name, tostring(old)) end
+		end
+		flagOriginals = {}
+	end
+
+	local function applyFlags()
+		if not (DynRes.Enabled or LowQuality.Enabled) then return end
+		if type(setfflag) ~= 'function' then
+			pcall(function()
+				vape:CreateNotification('Framebuffer', 'this executor has no setfflag, so the render flags cannot be set', 6)
+			end)
+			return
+		end
+		if DynRes.Enabled then
+			writeFlag('FFlagRenderDynamicResolutionScale9', 'True')
+			writeFlag('DFIntDebugDynamicRenderKiloPixels', math.floor(ResKpx.Value))
+		end
+		if LowQuality.Enabled then
+			writeFlag('DFIntDebugFRMQualityLevelOverride', 1)
+		end
+	end
+
+	-- Restore everything readable first so turning a flag option off also unwrites it.
+	local function refreshFlags()
+		restoreFlags()
+		applyFlags()
+	end
+
 	local function applyMode()
 		written = 0
 		local mode = Mode.Value
@@ -20882,7 +20945,7 @@ run(function()
 		elseif mode == 'Fixed' then
 			setCap(FixedCap.Value)
 		else
-			setCap(MaxCap.Value)
+			setCap(latencyCap())
 		end
 		nextEval = os.clock() + EVAL_INTERVAL
 	end
@@ -20908,7 +20971,7 @@ run(function()
 		end
 		if Debug.Enabled and now >= nextReport then
 			nextReport = now + 5
-			local shown = Mode.Value == 'Smooth' and state.cap or (Mode.Value == 'Fixed' and FixedCap.Value or MaxCap.Value)
+			local shown = Mode.Value == 'Smooth' and state.cap or (Mode.Value == 'Fixed' and FixedCap.Value or latencyCap())
 			pcall(function()
 				vape:CreateNotification('Framebuffer', string.format('%.0f fps | 1%% low %.0f | jitter %.1fms | cap %d', stats.fps, 1 / stats.p99, stats.jitterMs, shown), 4)
 			end)
@@ -20934,8 +20997,10 @@ run(function()
 					startCap = ok and tonumber(current) or nil
 				end
 				applyMode()
+				applyFlags()
 				Framebuffer:Clean(runService.RenderStepped:Connect(onFrame))
 			else
+				restoreFlags()
 				setCap(startCap or RestoreCap.Value)
 				written = 0
 			end
@@ -20956,7 +21021,7 @@ run(function()
 	FixedCap = Framebuffer:CreateSlider({
 		Name = 'Cap',
 		Min = 30,
-		Max = 360,
+		Max = 1000,
 		Default = 144,
 		Suffix = ' fps',
 		Function = function()
@@ -20976,12 +21041,48 @@ run(function()
 	MaxCap = Framebuffer:CreateSlider({
 		Name = 'Max cap',
 		Min = 60,
-		Max = 360,
-		Default = 240,
+		Max = 1000,
+		Default = 360,
 		Suffix = ' fps',
-		Tooltip = 'Smooth never goes above this, and Latency mode runs at this',
+		Tooltip = 'Smooth never goes above this, and Latency mode runs at this unless Uncapped is on',
 		Function = function()
 			if Framebuffer.Enabled then applyMode() end
+		end
+	})
+
+	Uncapped = Framebuffer:CreateToggle({
+		Name = 'Uncapped',
+		Tooltip = 'Latency mode runs with no fps ceiling (uses a 10000 fps cap, not 0, which freezes some executors)',
+		Function = function()
+			if Framebuffer.Enabled then applyMode() end
+		end
+	})
+
+	DynRes = Framebuffer:CreateToggle({
+		Name = 'Dynamic resolution',
+		Tooltip = 'Best-effort: asks the engine to scale render resolution under load through FastFlags. Roblox ignores most flags set after startup, so this is not guaranteed to do anything',
+		Function = function()
+			if Framebuffer.Enabled then refreshFlags() end
+		end
+	})
+
+	ResKpx = Framebuffer:CreateSlider({
+		Name = 'Resolution target',
+		Min = 400,
+		Max = 2100,
+		Default = 900,
+		Suffix = ' kpx',
+		Tooltip = 'Kilopixels per frame the dynamic resolution aims for. Lower is blurrier but lighter on the GPU: ~410 is 480p, ~920 is 720p, ~2070 is 1080p',
+		Function = function()
+			if Framebuffer.Enabled and DynRes.Enabled then refreshFlags() end
+		end
+	})
+
+	LowQuality = Framebuffer:CreateToggle({
+		Name = 'Low quality render',
+		Tooltip = 'Best-effort: forces the lowest graphics quality tier through a FastFlag override. May need a rejoin to revert',
+		Function = function()
+			if Framebuffer.Enabled then refreshFlags() end
 		end
 	})
 
