@@ -5380,13 +5380,21 @@ end
 			if typeof(remote) ~= 'Instance' or remote.Name ~= 'ProjectileFire' then
 				return projectileAim.Namecall(...)
 			end
+			-- Resolve runs string and instance method calls, and each one overwrites the stored namecall
+			-- method. Restore it before handing the call on, or the game sees the wrong method and the shot dies.
+			local method = getnamecallmethod()
 			local args = table.pack(select(2, ...))
 			local entry = projectileAim.Resolve(args, 'packet')
 			if entry and entry.Velocity then
 				args[6] = entry.Velocity
 				if entry.Data then args[8] = entry.Data end
 			end
-			return projectileAim.Namecall(remote, table.unpack(args, 1, args.n))
+			if setnamecallmethod then
+				setnamecallmethod(method)
+				return projectileAim.Namecall(remote, table.unpack(args, 1, args.n))
+			end
+			if store.captureShot then pcall(store.captureShot, args) end
+			return remote.InvokeServer(remote, table.unpack(args, 1, args.n))
 		end))
 	end
 
@@ -7702,7 +7710,14 @@ run(function()
 			oldNamecall = hookmetamethod(game, '__namecall', (newcclosure or function(f) return f end)(function(self, ...)
 				if hitArmed and getnamecallmethod() == 'InvokeServer' and not (checkcaller and checkcaller())
 					and typeof(self) == 'Instance' and self.Name == 'ProjectileFire' then
+					-- captureShot connects a Heartbeat listener, which overwrites the stored namecall method.
+					local method = getnamecallmethod()
 					pcall(captureShot, table.pack(...))
+					if setnamecallmethod then
+						setnamecallmethod(method)
+					else
+						return self.InvokeServer(self, ...)
+					end
 				end
 				return oldNamecall(self, ...)
 			end))
