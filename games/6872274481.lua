@@ -5021,7 +5021,7 @@ end
 		pcall(prediction.trackShot, plr.RootPart)
 
 		diagReason = 'redirected at '..tostring(diagTarget)
-		diagShot = string.format('%.0f studs/s, %.2fs flight', sendSpeed, travelTime)..(sendDraw and string.format(' with a %.2fs draw', sendDraw) or '')
+		diagShot = string.format('%.0f studs/s, %.2fs flight, ping %.0fms, %s, vy %.1f', sendSpeed, travelTime, netPing() * 1000, foeInAir and 'target airborne' or 'target grounded', rawVel.Y)..(sendDraw and string.format(' with a %.2fs draw', sendDraw) or '')
 		return launch, velocityIndex, sendDraw
 	end
 
