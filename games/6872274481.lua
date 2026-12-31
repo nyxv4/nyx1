@@ -4874,6 +4874,10 @@ end
 	local FIT_LONG, FIT_SHORT = 0.30, 0.12
 	local SPEED_CAP = 150
 	local LEAD_CAP = 0.8
+	-- Player:GetNetworkPing reads about half of the Shift+F3 ping in community tests (undocumented by Roblox), so
+	-- netPing() is treated as one-way. The target is seen one trip late and the shot lands one trip later, so the
+	-- lead covers both. Compare the Debug ping with your Shift+F3 ping; if they match, set this to 1.
+	local PING_TO_ROUNDTRIP = 2
 	local SCAN_STEP = 0.01
 
 	local function isFiniteVec(v)
@@ -5011,7 +5015,7 @@ end
 		local root = plr.RootPart
 		if not (root and part and speed > 0 and isFiniteVec(origin) and isFiniteVec(root.Position) and isFiniteVec(part.Position)) then return end
 		local vel = estimateVelocity(latencySamples[root], os.clock(), fallbackVel)
-		local lead = math.clamp((pingSmooth or netPing()) * (Prediction and Prediction.Value or 1), 0, LEAD_CAP)
+		local lead = math.clamp((pingSmooth or netPing()) * PING_TO_ROUNDTRIP * (Prediction and Prediction.Value or 1), 0, LEAD_CAP)
 		local offset = part.Position - root.Position
 		local state = {
 			pos = root.Position,
@@ -5432,13 +5436,16 @@ end
 						local remote = ...
 						if not isFireRemote(remote) then
 							if Debug and Debug.Enabled and typeof(remote) == 'Instance' and tick() > nextDiag then
-								local method = tostring(getnamecallmethod())
+								local passMethod = getnamecallmethod()
+								local method = tostring(passMethod)
 								local name = remote.Name
+								-- string.find is a plain call. name:find would overwrite the stored method and break this remote.
 								if (method == 'InvokeServer' or method == 'FireServer' or method == 'FireAllClients')
-									and (name:find('rojectile') or name:find('Fire')) then
+									and (string.find(name, 'rojectile', 1, true) or string.find(name, 'Fire', 1, true)) then
 									nextDiag = tick() + 3
 									task.defer(notif, 'SilentAim', 'saw '..name..' fired through '..method..', which is not the shot remote', 4, 'warning')
 								end
+								if setnamecallmethod then setnamecallmethod(passMethod) end
 							end
 							return namecall(...)
 						end
@@ -20795,311 +20802,196 @@ run(function()
 end)
 	
 run(function()
-	-- Framebuffer: frame pacing and input latency through the FPS cap, plus best-effort dynamic
-	-- resolution / quality FastFlags. It can only change what the executor's setfpscap/setfflag
-	-- change: the render rate and render resolution. Physics and network timing are untouched.
+	-- Framebuffer: Roblox FastFlags for frame buffering and dynamic resolution.
+	-- The flag NAMES come from the request. Roblox's client FastFlag allowlist ignores many flags, and most
+	-- render flags are only read at startup, so a runtime write is verified by reading the flag back and the
+	-- result is reported. The "Copy FastFlag JSON" button exports the same set for a Bloxstrap/Fishstrap launch.
 	local Framebuffer
-	local Mode
-	local FixedCap
-	local MinCap
-	local MaxCap
-	local Uncapped
-	local RestoreCap
 	local DynRes
-	local ResKpx
-	local LowQuality
-	local Debug
+	local ResScale
+	local BufferSize
+	local Extra
+	local Report
 
-	local FRAME_KEEP = 600
-	local EVAL_WINDOW = 300
-	local EVAL_INTERVAL = 2
-	local MIN_SAMPLES = 60
+	local FLAG_DYNRES = 'FFlagRenderDynamicResolutionScale9'
+	local FLAG_KILOPIXELS = 'DFIntDebugDynamicRenderKiloPixels'
+	local FLAG_BUFFER = 'DFIntMaxFrameBufferSize'
 
-	-- Frame-time statistics over the newest `window` samples of a ring buffer. Times are seconds.
-	local function summarize(ring, written, window)
-		local count = math.min(written, FRAME_KEEP, window)
-		if count < MIN_SAMPLES then return nil end
-		local list, sum = {}, 0
-		for i = 1, count do
-			local dt = ring[((written - i) % FRAME_KEEP) + 1]
-			list[i] = dt
-			sum = sum + dt
-		end
-		table.sort(list)
-		local mean = sum / count
-		local variance = 0
-		for i = 1, count do
-			variance = variance + (list[i] - mean) ^ 2
-		end
-		local function at(p) return list[math.max(1, math.ceil(p * count))] end
-		return {
-			fps = 1 / mean,
-			p50 = at(0.50),
-			p75 = at(0.75),
-			p95 = at(0.95),
-			p99 = at(0.99),
-			jitterMs = math.sqrt(variance / count) * 1000,
-		}
-	end
-
-	-- Chooses the next FPS cap from the typical frame (75th percentile), so isolated spikes, which a lower
-	-- cap cannot fix, never trigger a drop. A drop needs two slow evaluations in a row, then climbing is blocked
-	-- for 20s. Otherwise it probes upward in small steps.
-	local function stepController(state, p50, p75, now, minCap, maxCap)
-		local period = 1 / state.cap
-		if p75 > period * 1.15 then
-			state.slowStrikes = (state.slowStrikes or 0) + 1
-			if state.slowStrikes >= 2 then
-				state.slowStrikes = 0
-				state.climbBlockedUntil = now + 20
-				return math.clamp(math.floor(1 / p75 * 0.97), minCap, maxCap)
-			end
-			return state.cap
-		end
-		state.slowStrikes = 0
-		if now >= state.climbBlockedUntil and p75 <= period * 1.08 and p50 <= period * 1.05 then
-			return math.min(state.cap + 4, maxCap)
-		end
-		return state.cap
-	end
-
-	local ring = {}
-	local written = 0
-	local state = {cap = 60, climbBlockedUntil = 0, slowStrikes = 0}
-	local startCap
-	local nextEval = 0
-	local nextReport = 0
-
-	local function setCap(value)
-		local fn = setfpscap
-		if type(fn) ~= 'function' then return false end
-		return (pcall(fn, math.floor(value)))
-	end
-
-	-- A plain high number for "no cap": setfpscap(0) freezes rendering on some executors.
-	local UNCAPPED_CAP = 10000
-
-	local function latencyCap()
-		return Uncapped.Enabled and UNCAPPED_CAP or MaxCap.Value
-	end
-
-	-- FastFlags are read by the engine mostly at startup and the client allowlist blocks many of them,
-	-- so runtime writes through setfflag are best-effort: they apply only if the executor exposes the
-	-- function and the engine re-reads the flag. Original values are restored on disable when getfflag
-	-- could read them; otherwise a rejoin is needed to revert.
-	local flagOriginals = {}
+	local originals = {}
 
 	local function readFlag(name)
 		if type(getfflag) ~= 'function' then return nil end
 		local ok, value = pcall(getfflag, name)
-		return ok and value or nil
+		if ok and value ~= nil then return tostring(value) end
+		return nil
 	end
 
-	local function writeFlag(name, value)
-		if type(setfflag) ~= 'function' then return false end
-		if flagOriginals[name] == nil then
-			local old = readFlag(name)
-			flagOriginals[name] = old ~= nil and old or false
+	local function sameValue(a, b)
+		return tostring(a):lower() == tostring(b):lower()
+	end
+
+	-- Builds the flag list from the options. A flag with no value set is left out, never guessed.
+	local function buildFlagSet()
+		local list = {}
+		if DynRes.Enabled then
+			list[#list + 1] = {FLAG_DYNRES, 'True'}
+			local camera = workspace.CurrentCamera
+			local size = camera and camera.ViewportSize
+			if size and size.X > 0 and size.Y > 0 then
+				-- Assumption: the flag's unit is thousands of pixels, as its name says.
+				local kilopixels = math.floor(size.X * size.Y / 1000 * ResScale.Value / 100)
+				list[#list + 1] = {FLAG_KILOPIXELS, tostring(kilopixels)}
+			end
 		end
-		return (pcall(setfflag, name, tostring(value)))
+		if BufferSize.Value > 0 then
+			list[#list + 1] = {FLAG_BUFFER, tostring(math.floor(BufferSize.Value))}
+		end
+		for _, entry in ipairs(Extra.ListEnabled or {}) do
+			local name, value = tostring(entry):match('^%s*([%w_]+)%s*=%s*(.-)%s*$')
+			if name and value ~= '' then
+				list[#list + 1] = {name, value}
+			end
+		end
+		return list
+	end
+
+	local function notify(text, seconds)
+		pcall(function() vape:CreateNotification('Framebuffer', text, seconds or 7) end)
 	end
 
 	local function restoreFlags()
-		for name, old in pairs(flagOriginals) do
-			if old ~= false then pcall(setfflag, name, tostring(old)) end
+		if type(setfflag) == 'function' then
+			for name, old in pairs(originals) do
+				if old ~= false then pcall(setfflag, name, old) end
+			end
 		end
-		flagOriginals = {}
+		originals = {}
 	end
 
 	local function applyFlags()
-		if not (DynRes.Enabled or LowQuality.Enabled) then return end
 		if type(setfflag) ~= 'function' then
-			pcall(function()
-				vape:CreateNotification('Framebuffer', 'this executor has no setfflag, so the render flags cannot be set', 6)
-			end)
+			notify('this executor has no setfflag, so use Copy FastFlag JSON and set the flags before launching Roblox', 8)
 			return
 		end
-		if DynRes.Enabled then
-			writeFlag('FFlagRenderDynamicResolutionScale9', 'True')
-			writeFlag('DFIntDebugDynamicRenderKiloPixels', math.floor(ResKpx.Value))
+		local verified, unverified, ignored = {}, {}, {}
+		for _, flag in ipairs(buildFlagSet()) do
+			local name, value = flag[1], flag[2]
+			if originals[name] == nil then
+				originals[name] = readFlag(name) or false
+			end
+			if not pcall(setfflag, name, value) then
+				ignored[#ignored + 1] = name
+			else
+				local back = readFlag(name)
+				if back == nil then
+					unverified[#unverified + 1] = name
+				elseif sameValue(back, value) then
+					verified[#verified + 1] = name
+				else
+					ignored[#ignored + 1] = name
+				end
+			end
 		end
-		if LowQuality.Enabled then
-			writeFlag('DFIntDebugFRMQualityLevelOverride', 1)
+		if Report.Enabled then
+			local text = string.format('%d verified, %d unverified (could not read back)', #verified, #unverified)
+			if #ignored > 0 then
+				text = text .. ', ignored by the client: ' .. table.concat(ignored, ', ')
+			end
+			notify(text, 9)
 		end
 	end
 
-	-- Restore everything readable first so turning a flag option off also unwrites it.
 	local function refreshFlags()
 		restoreFlags()
 		applyFlags()
-	end
-
-	local function applyMode()
-		written = 0
-		local mode = Mode.Value
-		if mode == 'Smooth' then
-			state.cap = math.clamp(FixedCap.Value, MinCap.Value, MaxCap.Value)
-			state.climbBlockedUntil = 0
-			state.slowStrikes = 0
-			setCap(state.cap)
-		elseif mode == 'Fixed' then
-			setCap(FixedCap.Value)
-		else
-			setCap(latencyCap())
-		end
-		nextEval = os.clock() + EVAL_INTERVAL
-	end
-
-	local function onFrame(dt)
-		if dt > 0 and dt < 0.5 then
-			ring[(written % FRAME_KEEP) + 1] = dt
-			written = written + 1
-		end
-		local now = os.clock()
-		if now < nextEval then return end
-		nextEval = now + EVAL_INTERVAL
-		local stats = summarize(ring, written, EVAL_WINDOW)
-		if not stats then return end
-		if Mode.Value == 'Smooth' then
-			local target = stepController(state, stats.p50, stats.p75, now, MinCap.Value, MaxCap.Value)
-			if math.abs(target - state.cap) >= 2 then
-				state.cap = target
-				setCap(target)
-				written = 0
-				nextEval = now + EVAL_INTERVAL
-			end
-		end
-		if Debug.Enabled and now >= nextReport then
-			nextReport = now + 5
-			local shown = Mode.Value == 'Smooth' and state.cap or (Mode.Value == 'Fixed' and FixedCap.Value or latencyCap())
-			pcall(function()
-				vape:CreateNotification('Framebuffer', string.format('%.0f fps | 1%% low %.0f | jitter %.1fms | cap %d', stats.fps, 1 / stats.p99, stats.jitterMs, shown), 4)
-			end)
-		end
 	end
 
 	Framebuffer = vape.Categories.Render:CreateModule({
 		Name = 'Framebuffer',
 		Function = function(callback)
 			if callback then
-				if type(setfpscap) ~= 'function' then
-					pcall(function()
-						vape:CreateNotification('Framebuffer', 'this executor has no setfpscap, so the frame cap cannot be changed', 6)
-					end)
-					task.defer(function()
-						if Framebuffer.Enabled then Framebuffer:Toggle() end
-					end)
-					return
-				end
-				startCap = nil
-				if type(getfpscap) == 'function' then
-					local ok, current = pcall(getfpscap)
-					startCap = ok and tonumber(current) or nil
-				end
-				applyMode()
 				applyFlags()
-				Framebuffer:Clean(runService.RenderStepped:Connect(onFrame))
+				local camera = workspace.CurrentCamera
+				if camera then
+					local pending = false
+					Framebuffer:Clean(camera:GetPropertyChangedSignal('ViewportSize'):Connect(function()
+						if pending or not DynRes.Enabled then return end
+						pending = true
+						task.delay(0.5, function()
+							pending = false
+							if Framebuffer.Enabled then refreshFlags() end
+						end)
+					end))
+				end
 			else
 				restoreFlags()
-				setCap(startCap or RestoreCap.Value)
-				written = 0
 			end
 		end,
-		Tooltip = 'Smooths frame pacing or lowers input delay by managing the FPS cap'
-	})
-
-	Mode = Framebuffer:CreateDropdown({
-		Name = 'Mode',
-		List = {'Smooth', 'Fixed', 'Latency'},
-		Default = 'Smooth',
-		Tooltip = 'Smooth: starts at Cap and follows what your PC can hold\nFixed: holds Cap\nLatency: runs at Max cap for the lowest input delay',
-		Function = function()
-			if Framebuffer.Enabled then applyMode() end
-		end
-	})
-
-	FixedCap = Framebuffer:CreateSlider({
-		Name = 'Cap',
-		Min = 30,
-		Max = 1000,
-		Default = 144,
-		Suffix = ' fps',
-		Function = function()
-			if Framebuffer.Enabled then applyMode() end
-		end
-	})
-
-	MinCap = Framebuffer:CreateSlider({
-		Name = 'Min cap',
-		Min = 20,
-		Max = 120,
-		Default = 30,
-		Suffix = ' fps',
-		Tooltip = 'Smooth never goes below this'
-	})
-
-	MaxCap = Framebuffer:CreateSlider({
-		Name = 'Max cap',
-		Min = 60,
-		Max = 1000,
-		Default = 360,
-		Suffix = ' fps',
-		Tooltip = 'Smooth never goes above this, and Latency mode runs at this unless Uncapped is on',
-		Function = function()
-			if Framebuffer.Enabled then applyMode() end
-		end
-	})
-
-	Uncapped = Framebuffer:CreateToggle({
-		Name = 'Uncapped',
-		Tooltip = 'Latency mode runs with no fps ceiling (uses a 10000 fps cap, not 0, which freezes some executors)',
-		Function = function()
-			if Framebuffer.Enabled then applyMode() end
-		end
+		Tooltip = 'Sets framebuffer and dynamic resolution FastFlags to lower GPU load. Roblox ignores many flags, so it checks each one and tells you which took effect'
 	})
 
 	DynRes = Framebuffer:CreateToggle({
 		Name = 'Dynamic resolution',
-		Tooltip = 'Best-effort: asks the engine to scale render resolution under load through FastFlags. Roblox ignores most flags set after startup, so this is not guaranteed to do anything',
+		Default = true,
+		Tooltip = 'Enables dynamic resolution scaling and sets the target render size',
 		Function = function()
 			if Framebuffer.Enabled then refreshFlags() end
 		end
 	})
 
-	ResKpx = Framebuffer:CreateSlider({
-		Name = 'Resolution target',
-		Min = 400,
-		Max = 2100,
-		Default = 900,
-		Suffix = ' kpx',
-		Tooltip = 'Kilopixels per frame the dynamic resolution aims for. Lower is blurrier but lighter on the GPU: ~410 is 480p, ~920 is 720p, ~2070 is 1080p',
+	ResScale = Framebuffer:CreateSlider({
+		Name = 'Resolution scale',
+		Min = 25,
+		Max = 100,
+		Default = 75,
+		Suffix = '%',
+		Tooltip = 'Share of your current window pixels to render. Lower is blurrier and lighter on the GPU',
 		Function = function()
 			if Framebuffer.Enabled and DynRes.Enabled then refreshFlags() end
 		end
 	})
 
-	LowQuality = Framebuffer:CreateToggle({
-		Name = 'Low quality render',
-		Tooltip = 'Best-effort: forces the lowest graphics quality tier through a FastFlag override. May need a rejoin to revert',
+	BufferSize = Framebuffer:CreateSlider({
+		Name = 'Max frame buffer',
+		Min = 0,
+		Max = 16,
+		Default = 0,
+		Tooltip = 'Value for DFIntMaxFrameBufferSize. Its meaning is not publicly documented, so 0 leaves it untouched. Try small values and watch frame times',
 		Function = function()
 			if Framebuffer.Enabled then refreshFlags() end
 		end
 	})
 
-	RestoreCap = Framebuffer:CreateSlider({
-		Name = 'Restore cap',
-		Min = 30,
-		Max = 360,
-		Default = 60,
-		Suffix = ' fps',
-		Tooltip = 'Cap set when the module is turned off, used only if the executor cannot read your current cap'
+	Extra = Framebuffer:CreateTextList({
+		Name = 'Extra flags',
+		Placeholder = 'FlagName=Value',
+		Function = function()
+			if Framebuffer.Enabled then refreshFlags() end
+		end
 	})
 
-	Debug = Framebuffer:CreateToggle({
-		Name = 'Debug',
-		Tooltip = 'Shows fps, 1% low, jitter and the active cap every few seconds'
+	Report = Framebuffer:CreateToggle({
+		Name = 'Show result',
+		Default = true,
+		Tooltip = 'Shows which flags were verified or ignored when they are applied'
+	})
+
+	Framebuffer:CreateButton({
+		Name = 'Copy FastFlag JSON',
+		Function = function()
+			local data = {}
+			for _, flag in ipairs(buildFlagSet()) do data[flag[1]] = flag[2] end
+			local ok, json = pcall(function() return httpService:JSONEncode(data) end)
+			if ok and type(setclipboard) == 'function' then
+				pcall(setclipboard, json)
+				notify('copied the FastFlag JSON, paste it into your Bloxstrap or Fishstrap FastFlag editor', 6)
+			else
+				notify(ok and json or 'could not build the JSON', 10)
+			end
+		end
 	})
 end)
+
 
 run(function()
 	local AntiAfk
@@ -26130,7 +26022,7 @@ run(function()
 														cV = true
 													end)
 													if b7.Select(cR.tool) then
-														local cX = F() + cC
+														local cX = F() + a.min(cC, 0.25)
 														repeat
 															if not cV then
 																d.wait()
@@ -27159,7 +27051,7 @@ run(function()
 				Name = "Break delay",
 				Min = 0,
 				Max = 0.3,
-				Default = 0.25,
+				Default = 0.05,
 				Decimal = 100,
 				Suffix = "seconds",
 				Tooltip = "Wait after each hit before the next one",
@@ -27223,8 +27115,8 @@ run(function()
 				Name = "Switch delay",
 				Min = 0,
 				Max = 1,
-				DefaultMin = 0.15,
-				DefaultMax = 0.3,
+				DefaultMin = 0,
+				DefaultMax = 0,
 				Decimal = 100,
 				Tooltip = [[Random wait in seconds between both ends before swapping to the tool a block needs
 	Only applies when your hand has to change, 0 on both ends swaps instantly]],
