@@ -4865,32 +4865,39 @@ end
 	end
 
 	-- LATENCY SOLVER: rebuilds the target's motion from timestamped position samples (the replicated
-	-- velocity of a remote character is stale), pushes it forward by smoothed ping * the Prediction slider
-	-- plus the arrow's flight time, models vertical motion with the target's own gravity, clamps to the floor,
-	-- and solves the launch velocity for that moving point. Falls back to the library solver if it finds nothing.
+	-- velocity of a remote character is stale), pushes it forward by the round-trip lead plus the arrow's flight
+	-- time, models vertical motion with the target's own gravity, clamps to the floor, and solves the launch
+	-- velocity for that moving point. Head shots fall back to the torso when the target's motion is unsteady.
+	-- Shared with ProjectileAimbot through vape.Libraries.latencysolver.
 	local latencySamples = setmetatable({}, {__mode = 'k'})
 	local pingSmooth
 	local SAMPLE_KEEP = 0.5
 	local FIT_LONG, FIT_SHORT = 0.30, 0.12
 	local SPEED_CAP = 150
 	local LEAD_CAP = 0.8
+	local SCAN_STEP = 0.01
+	-- Head shots fall back to the torso when the fitted motion is this unsure by the time the arrow lands (studs).
+	-- Tuning default, not game data.
+	local UNCERTAINTY_LIMIT = 0.7
 	-- Player:GetNetworkPing reads about half of the Shift+F3 ping in community tests (undocumented by Roblox), so
 	-- netPing() is treated as one-way. The target is seen one trip late and the shot lands one trip later, so the
 	-- lead covers both. Compare the Debug ping with your Shift+F3 ping; if they match, set this to 1.
 	local PING_TO_ROUNDTRIP = 2
-	local SCAN_STEP = 0.01
 
 	local function isFiniteVec(v)
 		return typeof(v) == 'Vector3' and v.X == v.X and v.Y == v.Y and v.Z == v.Z and v.Magnitude < 1e6
 	end
 
-	-- Least-squares velocity over the samples inside `window` seconds. Needs 3 samples.
-	local function fitVelocity(samples, now, window)
+	-- Least-squares velocity over the newest samples. It keeps taking older samples until at least 3 are used
+	-- and they span `minSpan` seconds, and never looks back further than `maxAge`. Needs 3 samples.
+	local function fitVelocity(samples, now, minSpan, maxAge)
 		local n, st, stt = 0, 0, 0
 		local sx, sy, sz, stx, sty, stz = 0, 0, 0, 0, 0, 0
+		local newest = nil
 		for i = #samples, 1, -1 do
 			local s = samples[i]
-			if now - s.t > window then break end
+			if now - s.t > maxAge then break end
+			newest = newest or s.t
 			local t = s.t - now
 			n = n + 1
 			st = st + t
@@ -4901,6 +4908,7 @@ end
 			stx = stx + t * s.p.X
 			sty = sty + t * s.p.Y
 			stz = stz + t * s.p.Z
+			if n >= 3 and newest - s.t >= minSpan then break end
 		end
 		if n < 3 then return nil end
 		local denom = n * stt - st * st
@@ -4909,12 +4917,15 @@ end
 	end
 
 	local function estimateVelocity(samples, now, fallback)
-		local long = samples and fitVelocity(samples, now, FIT_LONG)
-		local short = samples and fitVelocity(samples, now, FIT_SHORT)
+		local long = samples and fitVelocity(samples, now, FIT_LONG, FIT_LONG)
+		local short = samples and fitVelocity(samples, now, FIT_SHORT, 0.35)
 		local vel
+		local spread = 0
 		if long and short then
 			vel = short * 0.6 + long * 0.4
 			local sh, lh = Vector3.new(short.X, 0, short.Z), Vector3.new(long.X, 0, long.Z)
+			-- How much the short and long fits disagree is the measure of how unsteady the target's motion is.
+			spread = (sh - lh).Magnitude
 			if sh.Magnitude > 4 and lh.Magnitude > 4 and sh:Dot(lh) < 0 then
 				vel = Vector3.new(vel.X * 0.5, vel.Y, vel.Z * 0.5)
 			end
@@ -4927,7 +4938,7 @@ end
 			flat = flat.Unit * SPEED_CAP
 			vel = Vector3.new(flat.X, vel.Y, flat.Z)
 		end
-		return vel
+		return vel, spread
 	end
 
 	-- Where the target root will be `dt` seconds after its newest sample.
@@ -4963,8 +4974,7 @@ end
 				end
 				local _, v = evaluate(hi)
 				if not (v.Magnitude > 1e-6) then return nil end
-				local point = positionAt(hi)
-				return hi, v.Unit * speed, point
+				return hi, v.Unit * speed, positionAt(hi)
 			end
 			lo = hi
 		end
@@ -5005,18 +5015,39 @@ end
 		end
 	end
 
+	-- SilentAim and ProjectileAimbot both use this, so tracking runs while either one is on.
+	local trackRefs, trackConnection = 0, nil
+	local function acquireTracking()
+		trackRefs = trackRefs + 1
+		if not trackConnection then
+			trackConnection = runService.Heartbeat:Connect(trackLatency)
+		end
+	end
+	local function releaseTracking()
+		trackRefs = math.max(trackRefs - 1, 0)
+		if trackRefs == 0 and trackConnection then
+			trackConnection:Disconnect()
+			trackConnection = nil
+			table.clear(latencySamples)
+			pingSmooth = nil
+		end
+	end
+
 	local function findFloor(from)
 		local hit = workspace:Raycast(from, Vector3.new(0, -300, 0), rayCheck)
 		return hit and hit.Position.Y or nil
 	end
 
-	-- Returns launch velocity, flight time and the lead (seconds) used, or nothing when no intercept exists.
-	local function solveLatencyShot(origin, speed, gravity, lifetime, plr, part, playerGravity, airborne, fallbackVel)
+	-- Returns launch velocity, flight time, lead (seconds), aim point and the part actually aimed at.
+	-- Returns nothing when no intercept exists, so the caller can fall back to the library solver.
+	local function solveLatencyShot(origin, speed, gravity, lifetime, plr, part, altPart, playerGravity, airborne, fallbackVel, scaleH, scaleV)
 		local root = plr.RootPart
 		if not (root and part and speed > 0 and isFiniteVec(origin) and isFiniteVec(root.Position) and isFiniteVec(part.Position)) then return end
-		local vel = estimateVelocity(latencySamples[root], os.clock(), fallbackVel)
+		local vel, spread = estimateVelocity(latencySamples[root], os.clock(), fallbackVel)
+		if scaleH and scaleV then
+			vel = Vector3.new(vel.X * scaleH, vel.Y * scaleV, vel.Z * scaleH)
+		end
 		local lead = math.clamp((pingSmooth or netPing()) * PING_TO_ROUNDTRIP * (Prediction and Prediction.Value or 1), 0, LEAD_CAP)
-		local offset = part.Position - root.Position
 		local state = {
 			pos = root.Position,
 			vel = vel,
@@ -5029,24 +5060,40 @@ end
 		else
 			state.floorY = findFloor(root.Position + Vector3.new(0, 1, 0))
 		end
-		local function solveWith()
-			return solveIntercept(origin, speed, gravity, lifetime, function(t)
-				return targetAt(state, lead + t) + offset
-			end)
+		local function attempt(aimPart)
+			local offset = aimPart.Position - root.Position
+			local function solveWith()
+				return solveIntercept(origin, speed, gravity, lifetime, function(t)
+					return targetAt(state, lead + t) + offset
+				end)
+			end
+			local flight, launch, aim = solveWith()
+			if flight and state.airborne then
+				local landing = aim - offset
+				local floorY = findFloor(Vector3.new(landing.X, root.Position.Y + 1, landing.Z))
+				if floorY ~= state.floorY then
+					state.floorY = floorY
+					local flight2, launch2, aim2 = solveWith()
+					if flight2 then flight, launch, aim = flight2, launch2, aim2 end
+				end
+			end
+			return flight, launch, aim
 		end
-		local flight, launch, aim = solveWith()
-		if flight and state.airborne then
-			local landing = aim - offset
-			local floorY = findFloor(Vector3.new(landing.X, root.Position.Y + 1, landing.Z))
-			if floorY ~= state.floorY then
-				state.floorY = floorY
-				local flight2, launch2, aim2 = solveWith()
-				if flight2 then flight, launch, aim = flight2, launch2, aim2 end
+		local used = part
+		local flight, launch, aim = attempt(part)
+		if flight and altPart and altPart ~= part and part.Name == 'Head' then
+			-- The head is small, so an unsteady target (strafing, just changed direction) makes head shots miss
+			-- even when the lead is right. Aim at the torso instead when the estimated error exceeds the limit.
+			if spread * (lead + flight) > UNCERTAINTY_LIMIT then
+				local flight2, launch2, aim2 = attempt(altPart)
+				if flight2 then flight, launch, aim, used = flight2, launch2, aim2, altPart end
 			end
 		end
 		if not flight then return end
-		return launch, flight, lead
+		return launch, flight, lead, aim, used
 	end
+
+	vape.Libraries.latencysolver = {Solve = solveLatencyShot, Acquire = acquireTracking, Release = releaseTracking}
 
 	local function solveSilent(args)
 		diagReason, diagTarget, diagShot = '', nil, ''
@@ -5160,11 +5207,13 @@ end
 		}
 		local lifetime = tonumber(meta.predictionLifetimeSec) or tonumber(meta.lifetimeSec) or 3
 		local latencyLead
+		local latencyTorso
 		local function solveAt(part)
 			if LatencySolver and LatencySolver.Enabled then
-				local ok, launch, flight, lead = pcall(solveLatencyShot, origin, sendSpeed, gravity, lifetime, plr, part, playerGravity, foeInAir, rawVel)
+				local ok, launch, flight, lead, _, used = pcall(solveLatencyShot, origin, sendSpeed, gravity, lifetime, plr, part, plr.RootPart, playerGravity, foeInAir, rawVel)
 				if ok and launch then
 					latencyLead = lead
+					latencyTorso = used ~= part
 					return launch, flight
 				end
 			end
@@ -5216,6 +5265,7 @@ end
 		diagReason = 'redirected at '..tostring(diagTarget)
 		diagShot = string.format('%.0f studs/s, %.2fs flight, ping %.0fms, %s, vy %.1f', sendSpeed, travelTime, (pingSmooth or netPing()) * 1000, foeInAir and 'target airborne' or 'target grounded', rawVel.Y)
 			..(latencyLead and string.format(', latency solver (%.0fms lead)', latencyLead * 1000) or ', library solver')
+			..(latencyTorso and ', torso because the target is unsteady' or '')
 			..(sendDraw and string.format(' with a %.2fs draw', sendDraw) or '')
 		return launch, velocityIndex, sendDraw
 	end
@@ -5426,7 +5476,8 @@ end
 					runFOVCircle(true)
 				end
 				installClientHooks()
-				SilentAim:Clean(runService.Heartbeat:Connect(trackLatency))
+				acquireTracking()
+				SilentAim:Clean(releaseTracking)
 
 				if not namecallHooked and hookmetamethod then
 					namecallHooked = true
@@ -6821,6 +6872,33 @@ run(function()
 		print('[ProjectileAimbot] ' .. tostring(text))
 	end
 
+	local LatencyAim
+
+	-- Latency-aware launch velocity from the shared solver, with the same spawn-offset correction the library path
+	-- uses. Returns velocity, flight time and the spawn point, or nothing so the caller keeps the library result.
+	local function latencyLaunch(PositionFrom, Speed, Gravity, Lifetime, Ent, AimPart, PlayerGravity, Airborne, RelX, RelY, RelZ)
+		local lib = vape.Libraries.latencysolver
+		if not (LatencyAim and LatencyAim.Enabled and lib) then return nil end
+		local ok, velocity, flight, spawn = pcall(function()
+			local root = Ent.RootPart
+			local rootVel = root.AssemblyLinearVelocity
+			local launch, time = lib.Solve(PositionFrom, Speed, Gravity, Lifetime, Ent, AimPart, root, PlayerGravity, Airborne, rootVel, Horizontal.Value, Vertical.Value)
+			local spawnAt = PositionFrom
+			for _ = 1, 2 do
+				if not launch then return nil end
+				spawnAt = prediction.GetSpawnPosition(PositionFrom, PositionFrom + launch.Unit * 100, RelX, RelY, RelZ)
+				local launch2, time2 = lib.Solve(spawnAt, Speed, Gravity, Lifetime, Ent, AimPart, root, PlayerGravity, Airborne, rootVel, Horizontal.Value, Vertical.Value)
+				if not launch2 then break end
+				launch, time = launch2, time2
+			end
+			return launch, time, spawnAt
+		end)
+		if ok and velocity and flight and flight <= Lifetime then
+			return velocity, flight, spawn
+		end
+		return nil
+	end
+
 	local function paSolve(Tool, ProjectileName, PositionFrom, NativeVelocity)
 		if not ProjectileAimbot or not ProjectileAimbot.Enabled then
 			return nil
@@ -6894,6 +6972,14 @@ run(function()
 			local Airborne = (Ent.Humanoid and Ent.Humanoid.FloorMaterial == Enum.Material.Air) or math.abs(Velocity.Y) > 0.01
 			local JumpVelocity = Ent.Jumping and 42.6 or nil
 			local AimTarget = AimPart.Position
+
+			local latencyVelocity, latencyFlight, latencySpawn = latencyLaunch(PositionFrom, Speed, Gravity, Lifetime, Ent, AimPart, PlayerGravity, Airborne, RelX, RelY, RelZ)
+			if latencyVelocity then
+				if Targets.Walls.Enabled and not prediction.IsTrajectoryClear(latencySpawn, latencyVelocity, Gravity, latencyFlight * 0.97, ArcCheck) then
+					return nil
+				end
+				return latencyVelocity
+			end
 
 			local calc, flight
 			calc, _, flight = prediction.SolveTrajectory(
@@ -7022,6 +7108,11 @@ run(function()
 				return
 			end
 			vape.Libraries.projectileaim.Install()
+			local latencylib = vape.Libraries.latencysolver
+			if latencylib then
+				latencylib.Acquire()
+				ProjectileAimbot:Clean(latencylib.Release)
+			end
 
 			if CircleObject then
 				CircleObject.Visible = true
@@ -7179,6 +7270,14 @@ run(function()
 					local Airborne = (Ent.Humanoid and Ent.Humanoid.FloorMaterial == Enum.Material.Air) or math.abs(EntRootVelocity.Y) > 0.01
 					local JumpVelocity = Ent.Jumping and 42.6 or nil
 					local AimTarget = AimPart.Position
+
+					local latencyVelocity = latencyLaunch(OffsetPosition, ProjectileSpeed, Gravity, Lifetime, Ent, AimPart, PlayerGravity, Airborne, RelX, RelY, RelZ)
+					if latencyVelocity then
+						local values = table.clone(native)
+						values.initialVelocity = latencyVelocity
+						values.drawDurationSeconds = DrawDuration
+						return values
+					end
 
 					-- The game spawns the projectile at the hand offset from positionFrom, not at
 					-- positionFrom itself. Solve, move the origin to the real spawn point, re-solve,
@@ -7346,6 +7445,12 @@ run(function()
 		Default = 1000,
 		Suffix = 'studs',
 		Tooltip = 'Maximum enemy distance from you'
+	})
+
+	LatencyAim = ProjectileAimbot:CreateToggle({
+		Name = 'Latency Solver',
+		Default = true,
+		Tooltip = 'leads targets by your round-trip ping from timed position samples, models jumps and landings, and aims at the torso when a target is unsteady. falls back to the old solver if it finds nothing'
 	})
 
 	PADebug = ProjectileAimbot:CreateToggle({
@@ -20812,6 +20917,10 @@ run(function()
 	local BufferSize
 	local Extra
 	local Report
+	local Quality
+	local FpsCap
+	local qualityBefore
+	local capBefore
 
 	local FLAG_DYNRES = 'FFlagRenderDynamicResolutionScale9'
 	local FLAG_KILOPIXELS = 'DFIntDebugDynamicRenderKiloPixels'
@@ -20870,8 +20979,7 @@ run(function()
 
 	local function applyFlags()
 		if type(setfflag) ~= 'function' then
-			notify('this executor has no setfflag, so use Copy FastFlag JSON and set the flags before launching Roblox', 8)
-			return
+			return 'flags: this executor has no setfflag, use Copy FastFlag JSON before launching Roblox'
 		end
 		local verified, unverified, ignored = {}, {}, {}
 		for _, flag in ipairs(buildFlagSet()) do
@@ -20892,25 +21000,69 @@ run(function()
 				end
 			end
 		end
-		if Report.Enabled then
-			local text = string.format('%d verified, %d unverified (could not read back)', #verified, #unverified)
-			if #ignored > 0 then
-				text = text .. ', ignored by the client: ' .. table.concat(ignored, ', ')
-			end
-			notify(text, 9)
+		local text = string.format('flags: %d verified, %d unverified (could not read back)', #verified, #unverified)
+		if #ignored > 0 then
+			text = text .. ', ignored by the client: ' .. table.concat(ignored, ', ')
 		end
+		return text
+	end
+
+	-- Script-side settings that do not depend on FastFlags, so the module still does something when flags are blocked.
+	local QUALITY_LEVELS = {Low = 4, Lowest = 1}
+
+	local function applyRender()
+		local notes = {}
+		local level = QUALITY_LEVELS[Quality.Value]
+		if level then
+			local ok, current = pcall(function() return settings().Rendering.QualityLevel.Value end)
+			if ok and qualityBefore == nil then qualityBefore = current end
+			pcall(function() settings().Rendering.QualityLevel = Enum.QualityLevel:FromValue(level) end)
+			local ok2, now = pcall(function() return settings().Rendering.QualityLevel.Value end)
+			notes[#notes + 1] = (ok2 and now == level) and ('quality set to level ' .. level) or 'quality change was ignored'
+		end
+		if FpsCap.Value > 0 then
+			if type(setfpscap) ~= 'function' then
+				notes[#notes + 1] = 'no setfpscap, cap unchanged'
+			else
+				if capBefore == nil and type(getfpscap) == 'function' then
+					local ok, current = pcall(getfpscap)
+					capBefore = ok and tonumber(current) or nil
+				end
+				notes[#notes + 1] = pcall(setfpscap, math.floor(FpsCap.Value)) and ('fps cap ' .. math.floor(FpsCap.Value)) or 'fps cap failed'
+			end
+		end
+		return table.concat(notes, ', ')
+	end
+
+	local function restoreRender()
+		if qualityBefore then
+			pcall(function() settings().Rendering.QualityLevel = Enum.QualityLevel:FromValue(qualityBefore) end)
+			qualityBefore = nil
+		end
+		if capBefore and type(setfpscap) == 'function' then
+			pcall(setfpscap, capBefore)
+		end
+		capBefore = nil
+	end
+
+	local function applyAll()
+		local parts = {applyFlags()}
+		local render = applyRender()
+		if render ~= '' then parts[#parts + 1] = render end
+		if Report.Enabled then notify(table.concat(parts, ' | '), 10) end
 	end
 
 	local function refreshFlags()
 		restoreFlags()
-		applyFlags()
+		restoreRender()
+		applyAll()
 	end
 
 	Framebuffer = vape.Categories.Render:CreateModule({
 		Name = 'Framebuffer',
 		Function = function(callback)
 			if callback then
-				applyFlags()
+				applyAll()
 				local camera = workspace.CurrentCamera
 				if camera then
 					local pending = false
@@ -20925,9 +21077,10 @@ run(function()
 				end
 			else
 				restoreFlags()
+				restoreRender()
 			end
 		end,
-		Tooltip = 'Sets framebuffer and dynamic resolution FastFlags to lower GPU load. Roblox ignores many flags, so it checks each one and tells you which took effect'
+		Tooltip = 'Lowers GPU load with framebuffer and dynamic resolution FastFlags, plus render quality and FPS cap settings that work without flags. It checks each change and tells you which took effect'
 	})
 
 	DynRes = Framebuffer:CreateToggle({
@@ -20970,6 +21123,28 @@ run(function()
 		end
 	})
 
+	Quality = Framebuffer:CreateDropdown({
+		Name = 'Render quality',
+		List = {'Unchanged', 'Low', 'Lowest'},
+		Default = 'Low',
+		Tooltip = 'Sets the client render quality level, which works without FastFlags. Restored when the module is turned off',
+		Function = function()
+			if Framebuffer.Enabled then refreshFlags() end
+		end
+	})
+
+	FpsCap = Framebuffer:CreateSlider({
+		Name = 'FPS cap',
+		Min = 0,
+		Max = 360,
+		Default = 0,
+		Suffix = ' fps',
+		Tooltip = '0 leaves your cap alone. Needs setfpscap, and your previous cap is restored when the module turns off if the executor can read it',
+		Function = function()
+			if Framebuffer.Enabled then refreshFlags() end
+		end
+	})
+
 	Report = Framebuffer:CreateToggle({
 		Name = 'Show result',
 		Default = true,
@@ -20991,6 +21166,7 @@ run(function()
 		end
 	})
 end)
+
 
 
 run(function()
