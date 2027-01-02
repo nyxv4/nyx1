@@ -21582,9 +21582,14 @@ run(function()
 	---------------------------------------------------------------- layer 5: blurry quality sky
 
 	-- Grey void: the Sky, Atmosphere and Clouds objects come out of Lighting and go back in
-	-- when the module turns off. Textures cannot be removed at runtime; those flags are startup-only
-	-- and reach the client through the Copy FastFlag JSON export.
+	-- when the module turns off. The textureless part is done live too: every map part is switched to
+	-- SmoothPlastic, which has no surface texture. Each part's current physical properties are frozen
+	-- into CustomPhysicalProperties first, so friction, bounce and weight stay exactly as they were
+	-- and movement does not change. Characters, the viewmodel, terrain and glass are left alone.
 	local skyBackup
+	local materialBackup = setmetatable({}, {__mode = 'k'})
+	local materialConn
+	local materialConverting = false
 
 	local function stripSky(backup, child)
 		if child:IsA('Sky') or child:IsA('Atmosphere') or child:IsA('Clouds') then
@@ -21592,6 +21597,68 @@ run(function()
 				backup.objects[#backup.objects + 1] = child
 			end
 		end
+	end
+
+	local function flatPart(part)
+		if materialBackup[part] then return end
+		if part:IsA('Terrain') then return end
+		if part.Material == Enum.Material.SmoothPlastic or part.Material == Enum.Material.Glass then return end
+		if gameCamera and part:IsDescendantOf(gameCamera) then return end
+		local model = part:FindFirstAncestorOfClass('Model')
+		if model and model:FindFirstChildOfClass('Humanoid') then return end
+		local custom = part.CustomPhysicalProperties
+		local backup = {
+			material = part.Material,
+			variant = part.MaterialVariant,
+			custom = custom,
+			texture = part:IsA('MeshPart') and part.TextureID or nil
+		}
+		if pcall(function()
+			if custom == nil then
+				part.CustomPhysicalProperties = part.CurrentPhysicalProperties
+			end
+			part.MaterialVariant = ''
+			part.Material = Enum.Material.SmoothPlastic
+			if backup.texture then part.TextureID = '' end
+		end) then
+			materialBackup[part] = backup
+		end
+	end
+
+	local function flatWorld()
+		if materialConverting then return end
+		materialConverting = true
+		task.spawn(function()
+			local batch = 0
+			for _, part in ipairs(workspace:GetDescendants()) do
+				if not materialConverting then break end
+				if part:IsA('BasePart') then
+					flatPart(part)
+					batch += 1
+					if batch % 800 == 0 then task.wait() end
+				end
+			end
+			materialConverting = false
+		end)
+	end
+
+	local function restoreMaterials()
+		materialConverting = false
+		if materialConn then
+			materialConn:Disconnect()
+			materialConn = nil
+		end
+		for part, backup in pairs(materialBackup) do
+			if part.Parent then
+				pcall(function()
+					part.MaterialVariant = backup.variant
+					part.Material = backup.material
+					part.CustomPhysicalProperties = backup.custom
+					if backup.texture then part.TextureID = backup.texture end
+				end)
+			end
+		end
+		table.clear(materialBackup)
 	end
 
 	local function applyBlurry()
@@ -21604,7 +21671,16 @@ run(function()
 			stripSky(backup, child)
 		end)
 		skyBackup = backup
-		return #backup.objects > 0 and string.format('blurry: %d sky objects out', #backup.objects) or 'blurry: no sky objects found'
+		local terrain = workspace:FindFirstChildOfClass('Terrain')
+		if terrain then
+			backup.decorationHost, backup.decoration = terrain, terrain.Decoration
+			pcall(function() terrain.Decoration = false end)
+		end
+		materialConn = workspace.DescendantAdded:Connect(function(object)
+			if object:IsA('BasePart') then flatPart(object) end
+		end)
+		flatWorld()
+		return string.format('blurry: %d sky objects out, textures stripping', #backup.objects)
 	end
 
 	local function restoreBlurry()
@@ -21617,6 +21693,10 @@ run(function()
 				pcall(function() object.Parent = lighting end)
 			end
 		end
+		if backup.decorationHost and backup.decorationHost.Parent then
+			pcall(function() backup.decorationHost.Decoration = backup.decoration end)
+		end
+		restoreMaterials()
 	end
 
 	---------------------------------------------------------------- layer 4: frame pacing
@@ -21827,7 +21907,7 @@ run(function()
 
 	Blurry = Framebuffer:CreateToggle({
 		Name = 'Blurry quality',
-		Tooltip = 'The textureless flat-colour look with a grey void sky. The sky is removed live, but textures can only be stripped at startup: keep this on, press Copy FastFlag JSON, paste it into your Bloxstrap or Fishstrap FastFlag editor and restart Roblox',
+		Tooltip = 'Strips material textures live: blocks turn into flat plastic colours, the sky becomes a grey void and terrain grass goes off. Physics are frozen per part first, so friction and movement stay exactly the same. Everything is restored when the module turns off',
 		Function = onOption
 	})
 
