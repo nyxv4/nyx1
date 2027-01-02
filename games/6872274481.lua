@@ -21340,7 +21340,34 @@ run(function()
 	local MaxCap
 	local Report
 	local Debug
+	local Blurry
 
+	local FLAG_DYNRES = 'FFlagRenderDynamicResolutionScale9'
+
+	-- The textureless, flat-colour, grey-sky look. The texture-pack and terrain tables are read once
+	-- at client startup, so setfflag can only report them as ignored: they take effect through the
+	-- Copy FastFlag JSON export into Bloxstrap/Fishstrap and a restart. The grey void itself is done
+	-- live by removing the sky objects from Lighting.
+	local BLURRY_FLAGS = {
+		{'FStringPartTexturePackTable2022', '{"glass":{"ids":["rbxassetid://9873284556","rbxassetid://9438453972"],"color":[254,254,254,7]}}'},
+		{'FStringPartTexturePackTablePre2022', '{"glass":{"ids":["rbxassetid://7547304948","rbxassetid://7546645118"],"color":[254,254,254,7]}}'},
+		{'FStringTerrainMaterialTable2022', ''},
+		{'FStringTerrainMaterialTablePre2022', ''},
+		{'FFlagDebugSkyGray', 'True'},
+		{'FIntRenderShadowIntensity', '0'},
+		{'FFlagDisablePostFx', 'True'},
+		{'FIntDebugForceMSAASamples', '0'},
+		{'DFFlagTextureQualityOverrideEnabled', 'True'},
+		{'DFIntTextureQualityOverride', '0'},
+		{'FIntFRMMinGrassDistance', '0'},
+		{'FIntFRMMaxGrassDistance', '0'},
+		{'FIntRenderGrassDetailStrands', '0'},
+		{'FIntRenderGrassHeightScaler', '0'},
+		{'DFIntCSGLevelOfDetailSwitchingDistance', '0'},
+		{'DFIntCSGLevelOfDetailSwitchingDistanceL12', '0'},
+		{'DFIntCSGLevelOfDetailSwitchingDistanceL23', '0'},
+		{'DFIntCSGLevelOfDetailSwitchingDistanceL34', '0'}
+	}
 	local FLAG_DYNRES = 'FFlagRenderDynamicResolutionScale9'
 	local FLAG_KILOPIXELS = 'DFIntDebugDynamicRenderKiloPixels'
 	local FLAG_BUFFER = 'DFIntMaxFrameBufferSize'
@@ -21447,6 +21474,11 @@ run(function()
 		if BufferSize.Value > 0 then
 			list[#list + 1] = {FLAG_BUFFER, tostring(math.floor(BufferSize.Value))}
 		end
+		if Blurry and Blurry.Enabled then
+			for _, flag in ipairs(BLURRY_FLAGS) do
+				list[#list + 1] = {flag[1], flag[2]}
+			end
+		end
 		for _, entry in ipairs(Extra.ListEnabled or {}) do
 			local name, value = tostring(entry):match('^%s*([%w_]+)%s*=%s*(.-)%s*$')
 			if name and value ~= '' then list[#list + 1] = {name, value} end
@@ -21547,6 +21579,46 @@ run(function()
 		end
 	end
 
+	---------------------------------------------------------------- layer 5: blurry quality sky
+
+	-- Grey void: the Sky, Atmosphere and Clouds objects come out of Lighting and go back in
+	-- when the module turns off. Textures cannot be removed at runtime; those flags are startup-only
+	-- and reach the client through the Copy FastFlag JSON export.
+	local skyBackup
+
+	local function stripSky(backup, child)
+		if child:IsA('Sky') or child:IsA('Atmosphere') or child:IsA('Clouds') then
+			if pcall(function() child.Parent = nil end) then
+				backup.objects[#backup.objects + 1] = child
+			end
+		end
+	end
+
+	local function applyBlurry()
+		if not (Blurry and Blurry.Enabled) or skyBackup then return nil end
+		local backup = {objects = {}}
+		for _, child in ipairs(lighting:GetChildren()) do
+			stripSky(backup, child)
+		end
+		backup.connection = lighting.ChildAdded:Connect(function(child)
+			stripSky(backup, child)
+		end)
+		skyBackup = backup
+		return #backup.objects > 0 and string.format('blurry: %d sky objects out', #backup.objects) or 'blurry: no sky objects found'
+	end
+
+	local function restoreBlurry()
+		local backup = skyBackup
+		if not backup then return end
+		skyBackup = nil
+		if backup.connection then backup.connection:Disconnect() end
+		for _, object in ipairs(backup.objects) do
+			if object and object.Parent == nil then
+				pcall(function() object.Parent = lighting end)
+			end
+		end
+	end
+
 	---------------------------------------------------------------- layer 4: frame pacing
 
 	local function setCap(value)
@@ -21584,9 +21656,9 @@ run(function()
 	---------------------------------------------------------------- combine
 
 	local function applyAll()
-		local parts = {applyFlags(), applyQuality(), applyScene(), applyPacing()}
+		local parts = {applyFlags(), applyQuality(), applyScene(), applyBlurry(), applyPacing()}
 		local text = {}
-		for i = 1, 4 do
+		for i = 1, 5 do
 			if parts[i] then text[#text + 1] = parts[i] end
 		end
 		return table.concat(text, ' | ')
@@ -21596,6 +21668,7 @@ run(function()
 		restoreFlags()
 		restoreQuality()
 		restoreScene()
+		restoreBlurry()
 		restorePacing()
 	end
 
@@ -21749,6 +21822,12 @@ run(function()
 		Name = 'Lighter scene',
 		Default = true,
 		Tooltip = 'Turns off global shadows and post-processing effects (bloom, blur, sun rays, depth of field, color correction). Restored when the module turns off',
+		Function = onOption
+	})
+
+	Blurry = Framebuffer:CreateToggle({
+		Name = 'Blurry quality',
+		Tooltip = 'The textureless flat-colour look with a grey void sky. The sky is removed live, but textures can only be stripped at startup: keep this on, press Copy FastFlag JSON, paste it into your Bloxstrap or Fishstrap FastFlag editor and restart Roblox',
 		Function = onOption
 	})
 
