@@ -4663,6 +4663,7 @@ end
 	local SortMethod
 	local Prediction
 	local LatencySolver
+	local ClearPath
 	local FOV
 	local Range
 	local SAFOVCircle
@@ -5250,7 +5251,102 @@ end
 			return direction.Unit * sendSpeed, flight
 		end
 
-		local launch, travelTime = solveAt(targetPart)
+		-- Clear-path search, ported from aerov4's SilentAim. Instead of aiming at one point, it tries the target's
+		-- projectile-taking body parts (then points on their faces) until one has a clear line and a clear arc, so a
+		-- corner, wall or block no longer eats a shot that another part of the body could take.
+		local function solveClear(preferredPart)
+			local body = plr.Character
+			if not body then return nil end
+			local bow = bedwars.BowConstantsTable or {}
+			local rx, ry, rz = bow.RelX or 0.8, bow.RelY or -0.6, bow.RelZ or 0
+			local sourceMeta = typeof(args[1]) == 'Instance' and bedwars.ItemMeta and bedwars.ItemMeta[args[1].Name]
+			local rel = sourceMeta and sourceMeta.projectileSource and sourceMeta.projectileSource.relativeOverride
+			if type(rel) == 'table' then rx, ry, rz = rel.relX or 0, rel.relY or 0, rel.relZ or 0 end
+			local map = workspace:FindFirstChild('Map')
+			if map then rayCheck.FilterDescendantsInstances = {map} end
+
+			-- Two passes: solve from the shoot position, then again from where the arrow really spawns.
+			local function solveShot(point)
+				local function solveFrom(from)
+					return prediction.SolveTrajectory(from, sendSpeed, gravity, point, rawVel, playerGravity, plr.HipHeight,
+						plr.Jumping and 42.6 or nil, rayCheck, foeInAir, plr.RootPart.Position, plr.RootPart, nil, true, options)
+				end
+				local aim1, _, flight1 = solveFrom(origin)
+				if not aim1 then return nil end
+				local spawn1 = prediction.GetSpawnPosition(origin, aim1, rx, ry, rz)
+				local aim2, _, flight2 = solveFrom(spawn1)
+				if aim2 and flight2 then
+					aim1, flight1 = origin + (aim2 - spawn1), flight2
+					spawn1 = prediction.GetSpawnPosition(origin, aim1, rx, ry, rz)
+				end
+				return aim1, flight1, spawn1
+			end
+
+			local headOnly = tostring(projType):lower():find('headhunter', 1, true) ~= nil
+				or (typeof(args[1]) == 'Instance' and args[1].Name:lower():find('headhunter', 1, true) ~= nil)
+			local names = headOnly and {'Head'} or {'Head', 'UpperTorso', 'Torso', 'LeftUpperArm', 'RightUpperArm',
+				'LeftLowerArm', 'RightLowerArm', 'LeftHand', 'RightHand', 'Left Arm', 'Right Arm'}
+			local parts, seen = {}, {}
+			local function addPart(part)
+				if part and not seen[part] and part:IsA('BasePart') and part:GetAttribute('IgnoreProjectileCollision') ~= true
+					and not collectionService:HasTag(part, 'ProjectilesIgnore') and not collectionService:HasTag(part, 'ProjectilesIgnored') then
+					seen[part] = true
+					table.insert(parts, part)
+				end
+			end
+			if preferredPart and table.find(names, preferredPart.Name) then addPart(preferredPart) end
+			for _, name in names do addPart(body:FindFirstChild(name)) end
+
+			local calc, flightTime
+			local checks, solves = 0, 0
+			local function tryPoint(point)
+				if checks >= 220 or solves >= 48 then return false end
+				checks = checks + 1
+				if workspace:Raycast(origin, point - origin, rayCheck) then return false end
+				solves = solves + 1
+				local aim, flight, shotStart = solveShot(point)
+				if not aim or not flight or flight <= 0 or flight > lifetime then return false end
+				local delta = aim - origin
+				if not (delta.Magnitude > 0.01) then return false end
+				if not prediction.IsTrajectoryClear(shotStart, delta.Unit * sendSpeed, gravity, flight, rayCheck) then return false end
+				calc, flightTime = aim, flight
+				return true
+			end
+			for _, part in parts do
+				if tryPoint(part.Position) then break end
+			end
+			if not calc then
+				local passes = {
+					{{0, 0}, {-0.46, 0}, {0.46, 0}, {0, -0.46}, {0, 0.46}},
+					{{-0.46, -0.46}, {-0.46, 0.46}, {0.46, -0.46}, {0.46, 0.46}},
+					{{-0.23, 0}, {0.23, 0}, {0, -0.23}, {0, 0.23}, {-0.23, -0.46}, {0.23, -0.46}, {-0.23, 0.46}, {0.23, 0.46},
+						{-0.46, -0.23}, {-0.46, 0.23}, {0.46, -0.23}, {0.46, 0.23}},
+				}
+				for _, offsets in passes do
+					for _, part in parts do
+						if calc or checks >= 220 or solves >= 48 then break end
+						local local_ = part.CFrame:PointToObjectSpace(origin)
+						local faceX = math.abs(local_.X / math.max(part.Size.X, 0.01)) > math.abs(local_.Z / math.max(part.Size.Z, 0.01))
+						local face = (faceX and local_.X or local_.Z) >= 0 and 0.48 or -0.48
+						for _, offset in offsets do
+							local point = faceX and Vector3.new(part.Size.X * face, part.Size.Y * offset[2], part.Size.Z * offset[1])
+								or Vector3.new(part.Size.X * offset[1], part.Size.Y * offset[2], part.Size.Z * face)
+							if tryPoint(part.CFrame:PointToWorldSpace(point)) or checks >= 220 or solves >= 48 then break end
+						end
+					end
+					if calc then break end
+				end
+			end
+			if not calc or not flightTime then return nil end
+			return (calc - origin).Unit * sendSpeed, flightTime
+		end
+
+		local launch, travelTime
+		if ClearPath and ClearPath.Enabled then
+			local ok, clearLaunch, clearTime = pcall(solveClear, targetPart)
+			if ok and clearLaunch then launch, travelTime = clearLaunch, clearTime end
+		end
+		if not launch then launch, travelTime = solveAt(targetPart) end
 		if not launch and targetPart ~= plr.RootPart then
 			launch, travelTime = solveAt(plr.RootPart)
 		end
@@ -5652,9 +5748,15 @@ end
 		Default = 100
 	})
 
+	ClearPath = SilentAim:CreateToggle({
+		Name = 'Clear path search',
+		Default = true,
+		Tooltip = 'tries every body part and points on their faces until one has a clear line and arc, so corners and blocks stop eating shots'
+	})
+
 	LatencySolver = SilentAim:CreateToggle({
 		Name = 'Latency Solver',
-		Default = true,
+		Default = false,
 		Tooltip = 'rebuilds target motion from timed samples, leads it by smoothed ping and models jumps and landings. falls back to the old solver if it finds nothing'
 	})
 
@@ -7449,7 +7551,7 @@ run(function()
 
 	LatencyAim = ProjectileAimbot:CreateToggle({
 		Name = 'Latency Solver',
-		Default = true,
+		Default = false,
 		Tooltip = 'leads targets by your round-trip ping from timed position samples, models jumps and landings, and aims at the torso when a target is unsteady. falls back to the old solver if it finds nothing'
 	})
 
