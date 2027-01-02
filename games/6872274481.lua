@@ -4743,23 +4743,24 @@ local function shotPeekSolve(target, origin, solve, speed, gravity, cast, lifeti
 		table.insert(visible and open or blocked, candidate)
 	end
 
-	local torso = {
-		UpperTorso = true,
-		Torso = true,
-		LowerTorso = true
-	}
+	-- Same search order as aerov4: the chosen part first, then Head, torso, limbs;
+	-- centres before face points, deeper margins before shallow ones.
+	local partRank = {Head = 1, UpperTorso = 2, Torso = 2, LowerTorso = 3}
 
 	local function rank(a, b)
-		local aPhase = a.phase == 'center' and 0.2 or a.phase == 'inset' and 0.08 or 0
-		local bPhase = b.phase == 'center' and 0.2 or b.phase == 'inset' and 0.08 or 0
+		local aPref = a.part == preferred and 0 or 1
+		local bPref = b.part == preferred and 0 or 1
+		if aPref ~= bPref then return aPref < bPref end
 
-		local aScore = a.margin + (torso[a.part.Name] and 0.15 or 0) + aPhase + (a.part == preferred and 100 or 0)
-		local bScore = b.margin + (torso[b.part.Name] and 0.15 or 0) + bPhase + (b.part == preferred and 100 or 0)
+		local aPhase = a.phase == 'center' and 0 or a.phase == 'peek' and 1 or 2
+		local bPhase = b.phase == 'center' and 0 or b.phase == 'peek' and 1 or 2
+		if aPhase ~= bPhase then return aPhase < bPhase end
 
-		if aScore ~= bScore then
-			return aScore > bScore
-		end
+		local aPart = partRank[a.part.Name] or 4
+		local bPart = partRank[b.part.Name] or 4
+		if aPart ~= bPart then return aPart < bPart end
 
+		if a.margin ~= b.margin then return a.margin > b.margin end
 		return a.order < b.order
 	end
 	table.sort(open, rank)
@@ -4773,7 +4774,9 @@ local function shotPeekSolve(target, origin, solve, speed, gravity, cast, lifeti
 			local aim, flight, start, impact = solve(candidate.point)
 
 			if aim and flight and typeof(start) == 'Vector3' and flight > 0 and flight <= lifetime then
-				local direction = aim - start
+				-- aim is expressed relative to origin (aim - origin == launch vector).
+				-- Subtracting `start` instead leaks the spawn offset into the clearance check.
+				local direction = aim - origin
 
 				if direction.Magnitude > 0.01
 					and (check == false or prediction.IsTrajectoryClear(start, direction.Unit * speed, gravity, flight, cast)) then
@@ -5581,10 +5584,15 @@ end
 			}
 			local function aimAt(point)
 				if LatencySolver and LatencySolver.Enabled then
-					local ok, shotLaunch, flight, lead, aimPoint = pcall(solveLatencyShot, origin, sendSpeed, gravity, lifetime, plr, {Position = point}, plr.RootPart, playerGravity, foeInAir, rawVel)
-					if ok and shotLaunch and flight and aimPoint then
+					local ok, shotLaunch, flight, lead = pcall(solveLatencyShot, origin, sendSpeed, gravity, lifetime, plr, {Position = point}, plr.RootPart, playerGravity, foeInAir, rawVel)
+					if ok and shotLaunch and flight then
 						latencyLead = lead
-						return aimPoint, flight, prediction.GetSpawnPosition(origin, aimPoint, rx, ry, rz), point
+						-- shotLaunch is the gravity-compensated velocity. The aim point
+						-- must re-express it as origin + launch: returning the target's
+						-- predicted position instead drops the gravity compensation and
+						-- every shot falls short at range.
+						local aim = origin + shotLaunch
+						return aim, flight, prediction.GetSpawnPosition(origin, aim, rx, ry, rz), point
 					end
 				end
 				return solveShot(shot, point)
