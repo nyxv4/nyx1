@@ -4536,6 +4536,317 @@ end)
 	Blatant Modules
 ]]
 
+local shotBodyParts = {
+	Head = true, UpperTorso = true, LowerTorso = true, Torso = true,
+	LeftUpperArm = true, RightUpperArm = true, LeftLowerArm = true, RightLowerArm = true,
+	LeftHand = true, RightHand = true, LeftUpperLeg = true, RightUpperLeg = true,
+	LeftLowerLeg = true, RightLowerLeg = true, LeftFoot = true, RightFoot = true,
+	['Left Arm'] = true, ['Right Arm'] = true, ['Left Leg'] = true, ['Right Leg'] = true
+}
+local headshotMetaCache = {}
+
+local function headshotWord(val)
+	if type(val) ~= 'string' then
+		return false
+	end
+	val = val:lower()
+	return val:find('headhunter', 1, true) ~= nil or val:find('headshot', 1, true) ~= nil
+end
+
+local function metaHasHeadshot(tbl, depth, seen)
+	if type(tbl) ~= 'table' or depth > 3 or seen[tbl] then
+		return false
+	end
+	seen[tbl] = true
+	for key, val in tbl do
+		if headshotWord(tostring(key)) and val and val ~= 0 then
+			return true
+		end
+		if headshotWord(val) then
+			return true
+		end
+		if type(val) == 'table' and metaHasHeadshot(val, depth + 1, seen) then
+			return true
+		end
+	end
+	return false
+end
+
+local function isHeadshotShot(tool, projType, extraMeta)
+	local toolName = typeof(tool) == 'Instance' and tool.Name or tostring(tool or '')
+	projType = tostring(projType or '')
+	if headshotWord(toolName) or headshotWord(projType) then
+		return true
+	end
+
+	if typeof(tool) == 'Instance' then
+		for key, val in tool:GetAttributes() do
+			if (headshotWord(key) and val and val ~= 0) or headshotWord(val) then
+				return true
+			end
+		end
+	end
+
+	local kit = tostring(store.equippedKit or lplr:GetAttribute('PlayingAsKit') or ''):lower()
+	if kit:find('archer', 1, true) then
+		return true
+	end
+	if type(getLocalKits) == 'function' then
+		local ok, kits = pcall(getLocalKits)
+		if ok and type(kits) == 'table' then
+			for _, equipped in kits do
+				if tostring(equipped):lower():find('archer', 1, true) then
+					return true
+				end
+			end
+		end
+	end
+
+	local key = toolName .. '|' .. projType
+	local cached = headshotMetaCache[key]
+	if cached == nil then
+		cached = false
+		pcall(function()
+			local seen = {}
+			local itemMeta = bedwars.ItemMeta and bedwars.ItemMeta[toolName]
+			local projMeta = bedwars.ProjectileMeta and bedwars.ProjectileMeta[projType]
+			cached = metaHasHeadshot(itemMeta, 0, seen) or metaHasHeadshot(projMeta, 0, seen)
+		end)
+		headshotMetaCache[key] = cached
+	end
+	if cached then
+		return true
+	end
+
+	if extraMeta ~= nil then
+		local ok, found = pcall(metaHasHeadshot, extraMeta, 0, {})
+		if ok and found then
+			return true
+		end
+	end
+	return false
+end
+
+local function projectedExtent(part, axis)
+	local cf, size = part.CFrame, part.Size
+	return math.abs(axis:Dot(cf.RightVector)) * size.X * 0.5
+		+ math.abs(axis:Dot(cf.UpVector)) * size.Y * 0.5
+		+ math.abs(axis:Dot(cf.LookVector)) * size.Z * 0.5
+end
+
+local function partTakesProjectiles(part)
+	return part:IsA('BasePart')
+		and part:GetAttribute('IgnoreProjectileCollision') ~= true
+		and not collectionService:HasTag(part, 'ProjectilesIgnore')
+		and not collectionService:HasTag(part, 'ProjectilesIgnored')
+end
+
+-- Points worth trying on a body: part centres first, then a "peek" ring on the
+-- face that looks at the shooter, then a tighter inset ring. Ordered so the
+-- first clear candidate is usually the best hitbox.
+local function shotAimCandidates(parts, origin)
+	local large, small, result = {}, {}, {}
+	for _, part in parts do
+		if partTakesProjectiles(part) then
+			if part.Name == 'UpperTorso' or part.Name == 'Torso' or part.Name == 'Head' or part.Name == 'LowerTorso' then
+				table.insert(large, part)
+			else
+				table.insert(small, part)
+			end
+		end
+	end
+	local function addCenters(group)
+		for _, part in group do
+			table.insert(result, {part = part, point = part.Position, phase = 'center'})
+		end
+	end
+	local function addSurfaces(group, faceInset, spread, phase, centerOnly)
+		local offsets = centerOnly and {{0, 0}} or {
+			{-spread, 0}, {spread, 0}, {0, -spread}, {0, spread},
+			{-spread, -spread}, {-spread, spread}, {spread, -spread}, {spread, spread}
+		}
+		if phase == 'inset' and not centerOnly then
+			table.insert(offsets, 1, {0, 0})
+		end
+		for _, part in group do
+			local direction = part.CFrame:PointToObjectSpace(origin)
+			local dx = math.abs(direction.X / math.max(part.Size.X, 0.01))
+			local dy = math.abs(direction.Y / math.max(part.Size.Y, 0.01))
+			local dz = math.abs(direction.Z / math.max(part.Size.Z, 0.01))
+			local faceY = dy >= dx and dy >= dz
+			local faceX = not faceY and dx >= dz
+			local axis = faceY and direction.Y or (faceX and direction.X or direction.Z)
+			local face = axis >= 0 and faceInset or -faceInset
+			for _, uv in offsets do
+				local localPoint
+				if faceY then
+					localPoint = Vector3.new(part.Size.X * uv[1], part.Size.Y * face, part.Size.Z * uv[2])
+				elseif faceX then
+					localPoint = Vector3.new(part.Size.X * face, part.Size.Y * uv[2], part.Size.Z * uv[1])
+				else
+					localPoint = Vector3.new(part.Size.X * uv[1], part.Size.Y * uv[2], part.Size.Z * face)
+				end
+				table.insert(result, {part = part, point = part.CFrame:PointToWorldSpace(localPoint), phase = phase})
+			end
+		end
+	end
+	addCenters(large)
+	addCenters(small)
+	addSurfaces(large, 0.37, 0.33, 'peek', true)
+	addSurfaces(small, 0.37, 0.33, 'peek', true)
+	addSurfaces(large, 0.37, 0.33, 'peek')
+	addSurfaces(small, 0.37, 0.33, 'peek')
+	addSurfaces(large, 0.26, 0.22, 'inset')
+	addSurfaces(small, 0.26, 0.22, 'inset')
+	return result
+end
+
+-- Searches a target's parts for an aim point with a clear line and a clear arc.
+-- solve(point) must return aim, flight, spawnPosition, impact. Returns the first
+-- working aim point, preferring `preferred` and torso parts over thin limbs.
+local function shotPeekSolve(target, origin, solve, speed, gravity, cast, lifetime, headOnly, preferred, check)
+	local char = target and target.Character
+	if not char then return nil end
+
+	local parts = {}
+	for _, part in char:GetChildren() do
+		if shotBodyParts[part.Name] and partTakesProjectiles(part)
+			and (not headOnly or part.Name == 'Head') then
+			table.insert(parts, part)
+		end
+	end
+
+	if #parts == 0 then return nil end
+
+	local open, blocked = {}, {}
+	for index, candidate in shotAimCandidates(parts, origin) do
+		candidate.order = index
+		local part = candidate.part
+		local localPoint = part.CFrame:PointToObjectSpace(candidate.point)
+		local half = part.Size * 0.5
+		candidate.margin = math.max(0, math.min(
+			half.X - math.abs(localPoint.X),
+			half.Y - math.abs(localPoint.Y),
+			half.Z - math.abs(localPoint.Z)
+		))
+		local delta = candidate.point - origin
+		local visible = check == false or (delta.Magnitude > 0.01 and not workspace:Raycast(origin, delta, cast))
+		table.insert(visible and open or blocked, candidate)
+	end
+
+	local torso = {
+		UpperTorso = true,
+		Torso = true,
+		LowerTorso = true
+	}
+
+	local function rank(a, b)
+		local aPhase = a.phase == 'center' and 0.2 or a.phase == 'inset' and 0.08 or 0
+		local bPhase = b.phase == 'center' and 0.2 or b.phase == 'inset' and 0.08 or 0
+
+		local aScore = a.margin + (torso[a.part.Name] and 0.15 or 0) + aPhase + (a.part == preferred and 100 or 0)
+		local bScore = b.margin + (torso[b.part.Name] and 0.15 or 0) + bPhase + (b.part == preferred and 100 or 0)
+
+		if aScore ~= bScore then
+			return aScore > bScore
+		end
+
+		return a.order < b.order
+	end
+	table.sort(open, rank)
+	table.sort(blocked, rank)
+
+	for _, group in {open, blocked} do
+		local limit = group == open and 24 or (gravity > 0 and 8 or 0)
+
+		for checked = 1, math.min(#group, limit) do
+			local candidate = group[checked]
+			local aim, flight, start, impact = solve(candidate.point)
+
+			if aim and flight and typeof(start) == 'Vector3' and flight > 0 and flight <= lifetime then
+				local direction = aim - start
+
+				if direction.Magnitude > 0.01
+					and (check == false or prediction.IsTrajectoryClear(start, direction.Unit * speed, gravity, flight, cast)) then
+					return aim, flight, start, impact
+				end
+			end
+		end
+	end
+
+	return nil
+end
+
+local function getTargetGravity(ent)
+	local char = ent.Character
+	local gravity = workspace.Gravity
+	local balloons = char and char:GetAttribute('InflatedBalloons')
+	if balloons and balloons > 0 then
+		gravity = balloonGravity(balloons, char)
+	end
+	if char and char.PrimaryPart and char.PrimaryPart:FindFirstChild('rbxassetid://8200754399') then
+		gravity = 6
+	end
+	if ent.Player and ent.Player:GetAttribute('IsOwlTarget') then
+		for _, owl in collectionService:GetTagged('Owl') do
+			if owl:GetAttribute('Target') == ent.Player.UserId and owl:GetAttribute('Status') == 2 then
+				gravity = 0
+				break
+			end
+		end
+	end
+	return gravity
+end
+
+local function getTargetVelocity(ent, projType)
+	if projType == 'telepearl' then return Vector3.zero end
+	return ent.RootPart.AssemblyLinearVelocity or ent.RootPart.Velocity or Vector3.zero
+end
+
+-- Solves from the shoot position, moves the origin to where the arrow really
+-- spawns (the BowConstantsTable hand offset), re-solves and shifts the aim back
+-- into shoot-position space. Skipping the second solve leaves a systematic
+-- ~1-stud error at every range.
+local function solveShot(shot, point)
+	local plr = shot.plr
+	local root = plr.RootPart
+	local airborne = shot.airborne
+	if airborne == nil then
+		airborne = (plr.Humanoid and plr.Humanoid.FloorMaterial == Enum.Material.Air) or math.abs(shot.velocity.Y) > 0.01
+	end
+	local jump = shot.jump
+	if jump == nil then
+		jump = plr.Jumping and 42.6 or nil
+	end
+	local c1, i1, f1 = prediction.SolveTrajectory(shot.origin, shot.speed, shot.gravity, point, shot.velocity, shot.playerGravity, plr.HipHeight, jump, shot.rayCheck, airborne, root.Position, root, nil, true, shot.options)
+	if not c1 then return nil end
+	local s1 = prediction.GetSpawnPosition(shot.origin, c1, shot.rx, shot.ry, shot.rz)
+	local c2, i2, f2 = prediction.SolveTrajectory(s1, shot.speed, shot.gravity, point, shot.velocity, shot.playerGravity, plr.HipHeight, jump, shot.rayCheck, airborne, root.Position, root, nil, true, shot.options)
+	if c2 and f2 then
+		c1, i1, f1 = shot.origin + (c2 - s1), i2, f2
+		s1 = prediction.GetSpawnPosition(shot.origin, c1, shot.rx, shot.ry, shot.rz)
+	end
+	return c1, f1, s1, i1
+end
+
+local function refreshMapCast(cast)
+	local map = workspace:FindFirstChild('Map')
+	if map and map.Parent then
+		cast.FilterType = Enum.RaycastFilterType.Include
+		cast.FilterDescendantsInstances = {map}
+	else
+		cast.FilterType = Enum.RaycastFilterType.Exclude
+		local ignore = {}
+		if lplr and lplr.Character then
+			table.insert(ignore, lplr.Character)
+		end
+		if gameCamera then
+			table.insert(ignore, gameCamera)
+		end
+		cast.FilterDescendantsInstances = ignore
+	end
+end
+
 
 run(function()
 local hitMotion = setmetatable({}, {__mode = 'k'})
@@ -5138,12 +5449,11 @@ end
 		if gravity == nil then gravity = 196.2 end
 		if gravity < 1 then gravity = 0 end
 
-		local map = workspace:FindFirstChild('Map')
-		if map ~= rayCheck.FilterDescendantsInstances[1] then
-			rayCheck.FilterDescendantsInstances = map and {map} or {}
-		end
+		refreshMapCast(rayCheck)
 
-		-- EntityMouse already checks the viewport and radius using MouseOrigin.
+		-- EntityMouse already checks the viewport and radius using MouseOrigin. The
+		-- wall check is off here on purpose: the clear-path search finds a hittable
+		-- point even when the root is hidden, and enforces walls itself.
 		local plr = entitylib.EntityMouse({
 			Part = 'RootPart',
 			Range = FOV.Value,
@@ -5151,7 +5461,7 @@ end
 			Players = Targets.Players.Enabled,
 			NPCs = (Targets.NPCs and Targets.NPCs.Enabled) or false,
 			Priority = Targets.Priority and Targets.Priority.Value,
-			Wallcheck = Targets.Walls.Enabled,
+			Wallcheck = false,
 			Sort = sasortmethods[SortMethod.Value or 'Cursor'],
 			MouseOrigin = getMousePosition(),
 			Origin = origin
@@ -5163,7 +5473,7 @@ end
 				Origin = origin,
 				Players = Targets.Players.Enabled,
 				NPCs = (Targets.NPCs and Targets.NPCs.Enabled) or false,
-				Wallcheck = Targets.Walls.Enabled,
+				Wallcheck = false,
 				Sort = sasortmethods[SortMethod.Value or 'Cursor']
 			})
 		end
@@ -5179,25 +5489,8 @@ end
 		end
 		diagTarget = (plr.Player and plr.Player.Name) or 'the entity'
 
-		local playerGravity = workspace.Gravity
-		local balloons = plr.Character and plr.Character:GetAttribute('InflatedBalloons')
-		if balloons and balloons > 0 then
-			playerGravity = workspace.Gravity * (1 - (balloons >= 4 and 1.2 or balloons >= 3 and 1 or 0.975))
-		end
-		if plr.Character and plr.Character.PrimaryPart and plr.Character.PrimaryPart:FindFirstChild('rbxassetid://8200754399') then
-			playerGravity = 6
-		end
-		if plr.Player and plr.Player:GetAttribute('IsOwlTarget') then
-			for _, owl in collectionService:GetTagged('Owl') do
-				if owl:GetAttribute('Target') == plr.Player.UserId and owl:GetAttribute('Status') == 2 then
-					playerGravity = 0
-					break
-				end
-			end
-		end
-
-		local pearl = projType == 'telepearl'
-		local rawVel = pearl and Vector3.zero or (plr.RootPart.AssemblyLinearVelocity or plr.RootPart.Velocity or Vector3.zero)
+		local playerGravity = getTargetGravity(plr)
+		local rawVel = getTargetVelocity(plr, projType)
 		local foeInAir = (plr.Humanoid and plr.Humanoid.FloorMaterial == Enum.Material.Air) or math.abs(rawVel.Y) > 0.01
 
 		-- Observe already filters velocity. Keep the projectile speed and gravity physical.
@@ -5206,7 +5499,7 @@ end
 			PreserveHeight = true,
 			LatencyScale = Prediction and Prediction.Value or 1
 		}
-		local lifetime = tonumber(meta.predictionLifetimeSec) or tonumber(meta.lifetimeSec) or 3
+		local lifetime = tonumber(meta.predictionLifetimeSec) or tonumber(meta.lifetimeSec) or (sendSpeed > 0 and math.min(3, 120 / sendSpeed) or 3)
 		local latencyLead
 		local latencyTorso
 		local function solveAt(part)
@@ -5251,104 +5544,53 @@ end
 			return direction.Unit * sendSpeed, flight
 		end
 
-		-- Clear-path search, ported from aerov4's SilentAim. Instead of aiming at one point, it tries the target's
-		-- projectile-taking body parts (then points on their faces) until one has a clear line and a clear arc, so a
-		-- corner, wall or block no longer eats a shot that another part of the body could take.
-		local function solveClear(preferredPart)
-			local body = plr.Character
-			if not body then return nil end
+		local launch, travelTime
+		if ClearPath and ClearPath.Enabled and plr.Character then
+			local shotTool = args[1]
+			local headOnly = headshotWord(typeof(shotTool) == 'Instance' and shotTool.Name or '') or headshotWord(projType)
 			local bow = bedwars.BowConstantsTable or {}
 			local rx, ry, rz = bow.RelX or 0.8, bow.RelY or -0.6, bow.RelZ or 0
-			local sourceMeta = typeof(args[1]) == 'Instance' and bedwars.ItemMeta and bedwars.ItemMeta[args[1].Name]
-			local rel = sourceMeta and sourceMeta.projectileSource and sourceMeta.projectileSource.relativeOverride
-			if type(rel) == 'table' then rx, ry, rz = rel.relX or 0, rel.relY or 0, rel.relZ or 0 end
-			local map = workspace:FindFirstChild('Map')
-			if map then rayCheck.FilterDescendantsInstances = {map} end
-
-			-- Two passes: solve from the shoot position, then again from where the arrow really spawns.
-			local function solveShot(point)
-				local function solveFrom(from)
-					return prediction.SolveTrajectory(from, sendSpeed, gravity, point, rawVel, playerGravity, plr.HipHeight,
-						plr.Jumping and 42.6 or nil, rayCheck, foeInAir, plr.RootPart.Position, plr.RootPart, nil, true, options)
-				end
-				local aim1, _, flight1 = solveFrom(origin)
-				if not aim1 then return nil end
-				local spawn1 = prediction.GetSpawnPosition(origin, aim1, rx, ry, rz)
-				local aim2, _, flight2 = solveFrom(spawn1)
-				if aim2 and flight2 then
-					aim1, flight1 = origin + (aim2 - spawn1), flight2
-					spawn1 = prediction.GetSpawnPosition(origin, aim1, rx, ry, rz)
-				end
-				return aim1, flight1, spawn1
+			local toolMeta = typeof(shotTool) == 'Instance' and bedwars.ItemMeta[shotTool.Name]
+			local rel = toolMeta and toolMeta.projectileSource and toolMeta.projectileSource.relativeOverride
+			if type(rel) == 'table' then
+				rx, ry, rz = rel.relX or 0, rel.relY or 0, rel.relZ or 0
 			end
-
-			local headOnly = tostring(projType):lower():find('headhunter', 1, true) ~= nil
-				or (typeof(args[1]) == 'Instance' and args[1].Name:lower():find('headhunter', 1, true) ~= nil)
-			local names = headOnly and {'Head'} or {'Head', 'UpperTorso', 'Torso', 'LeftUpperArm', 'RightUpperArm',
-				'LeftLowerArm', 'RightLowerArm', 'LeftHand', 'RightHand', 'Left Arm', 'Right Arm'}
-			local parts, seen = {}, {}
-			local function addPart(part)
-				if part and not seen[part] and part:IsA('BasePart') and part:GetAttribute('IgnoreProjectileCollision') ~= true
-					and not collectionService:HasTag(part, 'ProjectilesIgnore') and not collectionService:HasTag(part, 'ProjectilesIgnored') then
-					seen[part] = true
-					table.insert(parts, part)
-				end
-			end
-			if preferredPart and table.find(names, preferredPart.Name) then addPart(preferredPart) end
-			for _, name in names do addPart(body:FindFirstChild(name)) end
-
-			local calc, flightTime
-			local checks, solves = 0, 0
-			local function tryPoint(point)
-				if checks >= 220 or solves >= 48 then return false end
-				checks = checks + 1
-				if workspace:Raycast(origin, point - origin, rayCheck) then return false end
-				solves = solves + 1
-				local aim, flight, shotStart = solveShot(point)
-				if not aim or not flight or flight <= 0 or flight > lifetime then return false end
-				local delta = aim - origin
-				if not (delta.Magnitude > 0.01) then return false end
-				if not prediction.IsTrajectoryClear(shotStart, delta.Unit * sendSpeed, gravity, flight, rayCheck) then return false end
-				calc, flightTime = aim, flight
-				return true
-			end
-			for _, part in parts do
-				if tryPoint(part.Position) then break end
-			end
-			if not calc then
-				local passes = {
-					{{0, 0}, {-0.46, 0}, {0.46, 0}, {0, -0.46}, {0, 0.46}},
-					{{-0.46, -0.46}, {-0.46, 0.46}, {0.46, -0.46}, {0.46, 0.46}},
-					{{-0.23, 0}, {0.23, 0}, {0, -0.23}, {0, 0.23}, {-0.23, -0.46}, {0.23, -0.46}, {-0.23, 0.46}, {0.23, 0.46},
-						{-0.46, -0.23}, {-0.46, 0.23}, {0.46, -0.23}, {0.46, 0.23}},
-				}
-				for _, offsets in passes do
-					for _, part in parts do
-						if calc or checks >= 220 or solves >= 48 then break end
-						local local_ = part.CFrame:PointToObjectSpace(origin)
-						local faceX = math.abs(local_.X / math.max(part.Size.X, 0.01)) > math.abs(local_.Z / math.max(part.Size.Z, 0.01))
-						local face = (faceX and local_.X or local_.Z) >= 0 and 0.48 or -0.48
-						for _, offset in offsets do
-							local point = faceX and Vector3.new(part.Size.X * face, part.Size.Y * offset[2], part.Size.Z * offset[1])
-								or Vector3.new(part.Size.X * offset[1], part.Size.Y * offset[2], part.Size.Z * face)
-							if tryPoint(part.CFrame:PointToWorldSpace(point)) or checks >= 220 or solves >= 48 then break end
-						end
+			local shot = {
+				plr = plr,
+				origin = origin,
+				speed = sendSpeed,
+				gravity = gravity,
+				velocity = rawVel,
+				playerGravity = playerGravity,
+				rayCheck = rayCheck,
+				airborne = foeInAir,
+				jump = plr.Jumping and 42.6 or nil,
+				options = options,
+				rx = rx,
+				ry = ry,
+				rz = rz
+			}
+			local function aimAt(point)
+				if LatencySolver and LatencySolver.Enabled then
+					local ok, shotLaunch, flight, lead, aimPoint = pcall(solveLatencyShot, origin, sendSpeed, gravity, lifetime, plr, {Position = point}, plr.RootPart, playerGravity, foeInAir, rawVel)
+					if ok and shotLaunch and flight and aimPoint then
+						latencyLead = lead
+						return aimPoint, flight, prediction.GetSpawnPosition(origin, aimPoint, rx, ry, rz), point
 					end
-					if calc then break end
 				end
+				return solveShot(shot, point)
 			end
-			if not calc or not flightTime then return nil end
-			return (calc - origin).Unit * sendSpeed, flightTime
+			local calc, flight = shotPeekSolve(plr, origin, aimAt, sendSpeed, gravity, rayCheck, lifetime, headOnly, targetPart, Targets.Walls.Enabled)
+			if calc and flight then
+				launch = (calc - origin).Unit * sendSpeed
+				travelTime = flight
+			end
 		end
-
-		local launch, travelTime
-		if ClearPath and ClearPath.Enabled then
-			local ok, clearLaunch, clearTime = pcall(solveClear, targetPart)
-			if ok and clearLaunch then launch, travelTime = clearLaunch, clearTime end
-		end
-		if not launch then launch, travelTime = solveAt(targetPart) end
-		if not launch and targetPart ~= plr.RootPart then
-			launch, travelTime = solveAt(plr.RootPart)
+		if not launch then
+			launch, travelTime = solveAt(targetPart)
+			if not launch and targetPart ~= plr.RootPart then
+				launch, travelTime = solveAt(plr.RootPart)
+			end
 		end
 		if not launch then return end
 
@@ -5425,16 +5667,23 @@ end
 			local original = index[method]
 			if type(original) == 'function' then
 				index[method] = function(self, ...)
-					if not (SilentAim and SilentAim.Enabled) or not isFireRemote(self) then
+					local saOn = SilentAim and SilentAim.Enabled
+					local pa = vape.Modules and vape.Modules.ProjectileAimbot
+					if not saOn and not (pa and pa.Enabled) or not isFireRemote(self) then
 						return original(self, ...)
 					end
 					local args = table.pack(...)
-					if redirectShot(args, true) then
-						reportShot(true)
-						return original(self, table.unpack(args, 1, args.n))
+					if saOn then
+						reportShot(redirectShot(args, true))
+					else
+						local library = vape.Libraries and vape.Libraries.projectileaim
+						local entry = library and library.Resolve(args, 'packet')
+						if entry and entry.Velocity then
+							args[6] = entry.Velocity
+							if entry.Data then args[8] = entry.Data end
+						end
 					end
-					reportShot(false)
-					return original(self, ...)
+					return original(self, table.unpack(args, 1, args.n))
 				end
 			end
 		end
@@ -5443,6 +5692,9 @@ end
 
 	local projectileAim = {Shots = {}, Solvers = {}, Active = true}
 	vape.Libraries.projectileaim = projectileAim
+	projectileAim.Solvers.SilentAim = function(args)
+		return solveSilent(args)
+	end
 
 	local function prepareSilentShot(args)
 		local tool = args[1]
@@ -5515,6 +5767,7 @@ end
 	end
 
 	function projectileAim.Install()
+		installClientHooks()
 		local controller = bedwars.ProjectileController
 		if not projectileAim.Local and controller and type(controller.createLocalProjectile) == 'function' then
 			projectileAim.Local = controller.createLocalProjectile
@@ -5527,7 +5780,7 @@ end
 				return projectileAim.Namecall(...)
 			end
 			local remote = ...
-			if typeof(remote) ~= 'Instance' or remote.Name ~= 'ProjectileFire' then
+			if not isFireRemote(remote) then
 				return projectileAim.Namecall(...)
 			end
 			-- Resolve runs string and instance method calls, and each one overwrites the stored namecall
@@ -5572,6 +5825,7 @@ end
 					runFOVCircle(true)
 				end
 				installClientHooks()
+				vape.Libraries.projectileaim.Install()
 				acquireTracking()
 				SilentAim:Clean(releaseTracking)
 
@@ -7039,33 +7293,16 @@ run(function()
 		if type(Relative) == 'table' then
 			RelX, RelY, RelZ = Relative.relX or 0, Relative.relY or 0, Relative.relZ or 0
 		end
-		local map = workspace:FindFirstChild('Map')
-		if map then
-			ArcCheck.FilterDescendantsInstances = {map}
-		end
-		local PartName = PartOption.Value == 'Dynamic' and (IsHeadshotProjectile(Tool and Tool.Name) and 'Head' or 'RootPart') or PartOption.Value
+		refreshMapCast(ArcCheck)
+		local PartName = PartOption.Value == 'Dynamic' and (isHeadshotShot(Tool, ProjectileName) and 'Head' or 'RootPart') or PartOption.Value
+		local ReturnDist = tonumber(ProjectileMeta.returnDistance)
 
-		local function Solve(Ent)
+		local function Solve(Ent, aimOffset)
 			if not Ent.Character or not Ent.RootPart then
 				return nil
 			end
-			local Balloons = Ent.Character:GetAttribute('InflatedBalloons')
-			local PlayerGravity = workspace.Gravity
-			if Balloons and Balloons > 0 then
-				PlayerGravity = balloonGravity(Balloons, Ent.Character)
-			end
-			if Ent.Character.PrimaryPart and Ent.Character.PrimaryPart:FindFirstChild('rbxassetid://8200754399') then
-				PlayerGravity = 6
-			end
-			if Ent.Player and Ent.Player:GetAttribute('IsOwlTarget') then
-				for _, v in collectionService:GetTagged('Owl') do
-					if v:GetAttribute('Target') == Ent.Player.UserId and v:GetAttribute('Status') == 2 then
-						PlayerGravity = 0
-						break
-					end
-				end
-			end
 
+			local PlayerGravity = getTargetGravity(Ent)
 			local AimPart = GetTargetPart(Ent, PartName)
 			local Velocity = Ent.RootPart.AssemblyLinearVelocity or Vector3.zero
 			if Horizontal.Value ~= 1 or Vertical.Value ~= 1 then
@@ -7073,15 +7310,7 @@ run(function()
 			end
 			local Airborne = (Ent.Humanoid and Ent.Humanoid.FloorMaterial == Enum.Material.Air) or math.abs(Velocity.Y) > 0.01
 			local JumpVelocity = Ent.Jumping and 42.6 or nil
-			local AimTarget = AimPart.Position
-
-			local latencyVelocity, latencyFlight, latencySpawn = latencyLaunch(PositionFrom, Speed, Gravity, Lifetime, Ent, AimPart, PlayerGravity, Airborne, RelX, RelY, RelZ)
-			if latencyVelocity then
-				if Targets.Walls.Enabled and not prediction.IsTrajectoryClear(latencySpawn, latencyVelocity, Gravity, latencyFlight * 0.97, ArcCheck) then
-					return nil
-				end
-				return latencyVelocity
-			end
+			local AimTarget = AimPart.Position + (aimOffset or Vector3.zero)
 
 			local calc, flight
 			calc, _, flight = prediction.SolveTrajectory(
@@ -7110,14 +7339,46 @@ run(function()
 			if not calc or not flight or flight > Lifetime then
 				return nil
 			end
+			if ReturnDist and Speed * flight > ReturnDist - 2 then
+				return nil
+			end
+			return calc, flight
+		end
 
-			if Targets.Walls.Enabled then
-				local Spawn = prediction.GetSpawnPosition(PositionFrom, calc, RelX, RelY, RelZ)
-				if not prediction.IsTrajectoryClear(Spawn, (calc - PositionFrom).Unit * Speed, Gravity, flight * 0.97, ArcCheck) then
-					return nil
+		local function SolveChecked(Ent)
+			if Ent.Character and Ent.RootPart then
+				local rootVel = Ent.RootPart.AssemblyLinearVelocity or Vector3.zero
+				local air = (Ent.Humanoid and Ent.Humanoid.FloorMaterial == Enum.Material.Air) or math.abs(rootVel.Y) > 0.01
+				local latVel, latFlight, latSpawn = latencyLaunch(PositionFrom, Speed, Gravity, Lifetime, Ent, GetTargetPart(Ent, PartName), getTargetGravity(Ent), air, RelX, RelY, RelZ)
+				if latVel and not (Targets.Walls.Enabled and not prediction.IsTrajectoryClear(latSpawn, latVel, Gravity, latFlight * 0.97, ArcCheck)) then
+					return latVel
 				end
 			end
-
+			local calc, flight = Solve(Ent)
+			if not calc then return nil end
+			if Targets.Walls.Enabled then
+				local function clearAt(c, f)
+					local spawn = prediction.GetSpawnPosition(PositionFrom, c, RelX, RelY, RelZ)
+					return prediction.IsTrajectoryClear(spawn, (c - PositionFrom).Unit * Speed, Gravity, f * 0.97, ArcCheck)
+				end
+				if not clearAt(calc, flight) then
+					-- The straight arc clips a wall. Lob over it or punch past it
+					-- sideways by aiming above/next to the target instead.
+					calc, flight = nil, nil
+					local base = (GetTargetPart(Ent, PartName) or Ent.RootPart).Position
+					local los = (base - PositionFrom) * Vector3.new(1, 0, 1)
+					local side = los.Magnitude > 0.01 and Vector3.new(-los.Z, 0, los.X).Unit or Vector3.new(1, 0, 0)
+					local up = Vector3.new(0, 1, 0)
+					for _, off in {up * 0.8, up * -0.8, side * 0.9, side * -0.9, up * 1.6, up * -1.6, side * 0.9 + up * 1.2, side * -0.9 + up * 1.2, up * 2.1, up * -2.4, side * 0.9 - up * 1.2, side * -0.9 - up * 1.2} do
+						local c2, f2 = Solve(Ent, off)
+						if c2 and f2 and clearAt(c2, f2) then
+							calc, flight = c2, f2
+							break
+						end
+					end
+				end
+			end
+			if not calc then return nil end
 			return CFrame.lookAt(PositionFrom, calc).LookVector * Speed
 		end
 
@@ -7143,7 +7404,7 @@ run(function()
 					return false
 				end
 				Attempts += 1
-				Value = Solve(Candidate)
+				Value = SolveChecked(Candidate)
 				return Value ~= nil
 			end
 		})
@@ -7174,7 +7435,7 @@ run(function()
 			for i = 1, math.min(#candidates, 5) do
 				local candidate = candidates[i].ent
 				if not Targets.Walls.Enabled or not entitylib.Wallcheck(PositionFrom, candidate.RootPart.Position, Targets.Walls.Enabled, candidate) then
-					local solved = Solve(candidate)
+					local solved = SolveChecked(candidate)
 					if solved then
 						Ent, Value = candidate, solved
 						break
@@ -7187,6 +7448,7 @@ run(function()
 			if targetinfo and targetinfo.Targets then
 				targetinfo.Targets[Ent] = tick() + 1
 			end
+			paLog('packet', 'packet aimed ' .. tostring(ProjectileName) .. ' at ' .. tostring(Ent.Player and Ent.Player.Name or 'entity'))
 			return Value
 		end
 	end
@@ -7279,7 +7541,18 @@ run(function()
 					return nil
 				end
 
-				local Lifetime = WorldMeta and (ProjectileMeta.predictionLifetimeSec or ProjectileMeta.lifetimeSec or 3) or (ProjectileMeta.lifetimeSec or 3)
+				local overrides
+				if ProjectileMeta.getProjectileOverridesFunction then
+					pcall(function()
+						overrides = ProjectileMeta.getProjectileOverridesFunction(lplr)
+					end)
+				end
+				overrides = type(overrides) == 'table' and overrides or {}
+
+				local PredictionLifetime = tonumber(overrides.predictionLifetimeOverride) or tonumber(ProjectileMeta.predictionLifetimeSec)
+				local NormalLifetime = tonumber(overrides.lifetimeOverride) or tonumber(ProjectileMeta.lifetimeSec) or 3
+				local Lifetime = WorldMeta and (PredictionLifetime or NormalLifetime) or NormalLifetime
+				local ReturnDist = tonumber(overrides.returnDistanceOverride) or tonumber(ProjectileMeta.returnDistance)
 				local Gravity = (native and tonumber(native.gravitationalAcceleration)) or ((tonumber(ProjectileMeta.gravitationalAcceleration) or 196.2) * (tonumber(LaunchData.gravityMultiplier) or 1))
 				if Gravity < 1 then
 					Gravity = 0
@@ -7288,7 +7561,7 @@ run(function()
 				local Tool = store.hand and store.hand.tool
 				local ToolMeta = Tool and bedwars.ItemMeta and bedwars.ItemMeta[Tool.Name]
 				local SourceMeta = ToolMeta and ToolMeta.projectileSource
-				local BaseSpeed = tonumber(ProjectileMeta.launchVelocity) or 100
+				local BaseSpeed = tonumber(overrides.launchVelocityOverride) or tonumber(ProjectileMeta.launchVelocity) or 100
 				local NativeSpeed = native and typeof(native.initialVelocity) == 'Vector3' and native.initialVelocity.Magnitude or 0
 				local NativeDraw = (native and tonumber(native.drawDurationSeconds)) or tonumber(LaunchData.drawDurationSeconds) or 0
 
@@ -7331,37 +7604,16 @@ run(function()
 					RelX, RelY, RelZ = Relative.relX or 0, Relative.relY or 0, Relative.relZ or 0
 				end
 
-				local map = workspace:FindFirstChild('Map')
-				if map then
-					ArcCheck.FilterDescendantsInstances = {map}
-				end
+				refreshMapCast(ArcCheck)
 
-				local PartName = PartOption.Value == 'Dynamic' and (IsHeadshotProjectile(Tool and Tool.Name) and 'Head' or 'RootPart') or PartOption.Value
+				local PartName = PartOption.Value == 'Dynamic' and (isHeadshotShot(Tool, ProjectileName, ProjectileMeta) and 'Head' or 'RootPart') or PartOption.Value
 
-				local function GetLaunchValues(Ent)
+				local function GetLaunchValues(Ent, aimOffset)
 					if not Ent.Character or not Ent.RootPart then
 						return nil
 					end
 
-					local Balloons = Ent.Character:GetAttribute('InflatedBalloons')
-					local PlayerGravity = workspace.Gravity
-
-					if Balloons and Balloons > 0 then
-						PlayerGravity = balloonGravity(Balloons, Ent.Character)
-					end
-
-					if Ent.Character.PrimaryPart and Ent.Character.PrimaryPart:FindFirstChild('rbxassetid://8200754399') then
-						PlayerGravity = 6
-					end
-
-					if Ent.Player and Ent.Player:GetAttribute('IsOwlTarget') then
-						for _, v in getOwlTags() do
-							if v:GetAttribute('Target') == Ent.Player.UserId and v:GetAttribute('Status') == 2 then
-								PlayerGravity = 0
-								break
-							end
-						end
-					end
+					local PlayerGravity = getTargetGravity(Ent)
 
 					local AimPart = GetTargetPart(Ent, PartName)
 					local Velocity = ProjectileName == 'telepearl' and Vector3.zero or AimPart.AssemblyLinearVelocity
@@ -7371,15 +7623,7 @@ run(function()
 					local EntRootVelocity = Ent.RootPart.AssemblyLinearVelocity
 					local Airborne = (Ent.Humanoid and Ent.Humanoid.FloorMaterial == Enum.Material.Air) or math.abs(EntRootVelocity.Y) > 0.01
 					local JumpVelocity = Ent.Jumping and 42.6 or nil
-					local AimTarget = AimPart.Position
-
-					local latencyVelocity = latencyLaunch(OffsetPosition, ProjectileSpeed, Gravity, Lifetime, Ent, AimPart, PlayerGravity, Airborne, RelX, RelY, RelZ)
-					if latencyVelocity then
-						local values = table.clone(native)
-						values.initialVelocity = latencyVelocity
-						values.drawDurationSeconds = DrawDuration
-						return values
-					end
+					local AimTarget = AimPart.Position + (aimOffset or Vector3.zero)
 
 					-- The game spawns the projectile at the hand offset from positionFrom, not at
 					-- positionFrom itself. Solve, move the origin to the real spawn point, re-solve,
@@ -7412,7 +7656,49 @@ run(function()
 					if not calc or not flight or flight > Lifetime then
 						return nil
 					end
+					if ReturnDist and ProjectileSpeed * flight > ReturnDist - 2 then
+						return nil
+					end
+					return calc, flight
+				end
 
+				local function GetCheckedValues(Ent)
+					if Ent.Character and Ent.RootPart then
+						local rootVel = Ent.RootPart.AssemblyLinearVelocity or Vector3.zero
+						local air = (Ent.Humanoid and Ent.Humanoid.FloorMaterial == Enum.Material.Air) or math.abs(rootVel.Y) > 0.01
+						local latVel, latFlight, latSpawn = latencyLaunch(OffsetPosition, ProjectileSpeed, Gravity, Lifetime, Ent, GetTargetPart(Ent, PartName), getTargetGravity(Ent), air, RelX, RelY, RelZ)
+						if latVel and (WorldMeta or not Targets.Walls.Enabled or prediction.IsTrajectoryClear(latSpawn, latVel, Gravity, latFlight * 0.97, ArcCheck)) then
+							local values = table.clone(native)
+							values.initialVelocity = latVel
+							values.drawDurationSeconds = DrawDuration
+							return values
+						end
+					end
+					local calc, flight = GetLaunchValues(Ent)
+					if not calc then return nil end
+					if not WorldMeta and Targets.Walls.Enabled then
+						local function clearAt(c, f)
+							local spawn = prediction.GetSpawnPosition(OffsetPosition, c, RelX, RelY, RelZ)
+							return prediction.IsTrajectoryClear(spawn, (c - OffsetPosition).Unit * ProjectileSpeed, Gravity, f * 0.97, ArcCheck)
+						end
+						if not clearAt(calc, flight) then
+							-- The straight arc clips a wall; lob over it or swing
+							-- around it by aiming off the part.
+							calc, flight = nil, nil
+							local base = (GetTargetPart(Ent, PartName) or Ent.RootPart).Position
+							local los = (base - OffsetPosition) * Vector3.new(1, 0, 1)
+							local side = los.Magnitude > 0.01 and Vector3.new(-los.Z, 0, los.X).Unit or Vector3.new(1, 0, 0)
+							local up = Vector3.new(0, 1, 0)
+							for _, off in {up * 0.8, up * -0.8, side * 0.9, side * -0.9, up * 1.6, up * -1.6, side * 0.9 + up * 1.2, side * -0.9 + up * 1.2, up * 2.1, up * -2.4, side * 0.9 - up * 1.2, side * -0.9 - up * 1.2} do
+								local c2, f2 = GetLaunchValues(Ent, off)
+								if c2 and f2 and clearAt(c2, f2) then
+									calc, flight = c2, f2
+									break
+								end
+							end
+						end
+					end
+					if not calc then return nil end
 					local values = table.clone(native)
 					values.initialVelocity = CFrame.lookAt(OffsetPosition, calc).LookVector * ProjectileSpeed
 					values.drawDurationSeconds = DrawDuration
@@ -7420,27 +7706,28 @@ run(function()
 				end
 
 				local Values, Attempts = nil, 0
+				local MyRoot = entitylib.character and entitylib.character.RootPart
 				local Ent = entitylib.EntityMouse({
 					Part = 'RootPart',
 					Range = FOV.Value,
 					Players = Targets.Players.Enabled,
 					NPCs = Targets.NPCs and Targets.NPCs.Enabled or false,
 					Wallcheck = Targets.Walls.Enabled or nil,
-					Origin = entitylib.isAlive and (ShootPosition or entitylib.character.RootPart.Position) or Vector3.zero,
+					Origin = entitylib.isAlive and (ShootPosition or (MyRoot and MyRoot.Position)) or Vector3.zero,
 					MouseOrigin = GetMouseOrigin(),
 					Sort = sortmethods[Sort.Value],
 					Check = function(Candidate)
 						if MiloCheck.Enabled and IsDisguised(Candidate) then
 							return false
 						end
-						if (Candidate.RootPart.Position - entitylib.character.RootPart.Position).Magnitude > Distance.Value then
+						if MyRoot and (Candidate.RootPart.Position - MyRoot.Position).Magnitude > Distance.Value then
 							return false
 						end
 						if Attempts >= 24 then
 							return false
 						end
 						Attempts += 1
-						Values = GetLaunchValues(Candidate)
+						Values = GetCheckedValues(Candidate)
 						return Values ~= nil
 					end
 				})
