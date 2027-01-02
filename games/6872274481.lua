@@ -4536,6 +4536,15 @@ end)
 	Blatant Modules
 ]]
 
+-- Projectiles that must never be touched by any aim or packet layer. A rewritten or
+-- delayed velocity on these makes the server silently drop the throw (pearls land
+-- but never teleport), so every hook checks this table before processing.
+local utilityShots = {
+	telepearl = true,
+	fisherman_bobber = true,
+	grappling_hook_projectile = true
+}
+
 local shotBodyParts = {
 	Head = true, UpperTorso = true, LowerTorso = true, Torso = true,
 	LeftUpperArm = true, RightUpperArm = true, LeftLowerArm = true, RightLowerArm = true,
@@ -5609,11 +5618,11 @@ end
 	end
 
 	local function redirectShot(args, remember)
-		local _, origin, _, cachedIndex = locateLaunch(args)
+		local projType, origin, _, cachedIndex = locateLaunch(args)
 		local cached = typeof(origin) == 'Vector3' and aimedShots[origin]
 		if cached then
 			aimedShots[origin] = nil
-			if os.clock() <= cached.Expires and cached.Index == cachedIndex then
+			if os.clock() <= cached.Expires and cached.Index == cachedIndex and cached.Type == projType then
 				args[cachedIndex] = cached.Velocity
 				return true
 			end
@@ -5623,7 +5632,7 @@ end
 			args[velocityIndex] = newVelocity
 			if remember and typeof(origin) == 'Vector3' then
 				table.clear(aimedShots)
-				aimedShots[origin] = {Velocity = newVelocity, Index = velocityIndex, Expires = os.clock() + 1}
+				aimedShots[origin] = {Velocity = newVelocity, Index = velocityIndex, Expires = os.clock() + 1, Type = projType}
 			end
 
 			if drawSeconds and typeof(args[8]) == 'table' then
@@ -5673,6 +5682,9 @@ end
 						return original(self, ...)
 					end
 					local args = table.pack(...)
+					if utilityShots[args[3]] then
+						return original(self, table.unpack(args, 1, args.n))
+					end
 					if saOn then
 						reportShot(redirectShot(args, true))
 					else
@@ -5718,6 +5730,7 @@ end
 
 	function projectileAim.Resolve(args, side)
 		local id = args[7]
+		if utilityShots[args[3]] then return end
 		if not projectileAim.Active or type(id) ~= 'string' or id == ''
 			or typeof(args[4]) ~= 'Vector3' or typeof(args[6]) ~= 'Vector3' or args[6].Magnitude <= 0 then return end
 		local now = os.clock()
@@ -5752,7 +5765,7 @@ end
 		end
 		local args = table.pack(...)
 		local offset = typeof(args[4]) == 'Vector3' and 0 or typeof(args[5]) == 'Vector3' and 1 or nil
-		if offset then
+		if offset and not utilityShots[args[3 + offset]] then
 			local shot = {
 				liveHandTool() or (store.hand and store.hand.tool), args[2 + offset], args[3 + offset],
 				args[4 + offset], nil, args[6 + offset], args[5 + offset], args[7 + offset]
@@ -5787,10 +5800,12 @@ end
 			-- method. Restore it before handing the call on, or the game sees the wrong method and the shot dies.
 			local method = getnamecallmethod()
 			local args = table.pack(select(2, ...))
-			local entry = projectileAim.Resolve(args, 'packet')
-			if entry and entry.Velocity then
-				args[6] = entry.Velocity
-				if entry.Data then args[8] = entry.Data end
+			if not utilityShots[args[3]] then
+				local entry = projectileAim.Resolve(args, 'packet')
+				if entry and entry.Velocity then
+					args[6] = entry.Velocity
+					if entry.Data then args[8] = entry.Data end
+				end
 			end
 			if setnamecallmethod then
 				setnamecallmethod(method)
@@ -5854,10 +5869,12 @@ end
 						local method = getnamecallmethod()
 						local self = ...
 						local args = table.pack(select(2, ...))
-						local sent = redirectShot(args)
-						reportShot(sent)
-						if store.captureShot and not (checkcaller and checkcaller()) then
-							pcall(store.captureShot, args)
+						if not utilityShots[args[3]] then
+							local sent = redirectShot(args)
+							reportShot(sent)
+							if store.captureShot and not (checkcaller and checkcaller()) then
+								pcall(store.captureShot, args)
+							end
 						end
 
 						local invoke = self[method] or self.InvokeServer
