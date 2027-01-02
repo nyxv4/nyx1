@@ -21009,26 +21009,110 @@ run(function()
 end)
 	
 run(function()
-	-- Framebuffer: Roblox FastFlags for frame buffering and dynamic resolution.
-	-- The flag NAMES come from the request. Roblox's client FastFlag allowlist ignores many flags, and most
-	-- render flags are only read at startup, so a runtime write is verified by reading the flag back and the
-	-- result is reported. The "Copy FastFlag JSON" button exports the same set for a Bloxstrap/Fishstrap launch.
+	-- Framebuffer: lowers GPU load and evens out frame pacing in four layers, and measures whether it helped.
+	--  1. FastFlags (framebuffer and dynamic resolution). Roblox's allowlist ignores many flags and most render flags
+	--     are only read at startup, so each write is read back and reported. Copy FastFlag JSON exports the set for Bloxstrap.
+	--  2. Render quality level, which works without FastFlags.
+	--  3. Lighter scene: global shadows and post-processing effects off (restored when turned off).
+	--  4. Frame pacing through the FPS cap: Fixed, or Smooth, which follows what your PC can hold.
+	-- Everything is restored on disable. The Benchmark button measures frame times with and without the settings.
 	local Framebuffer
 	local DynRes
 	local ResScale
 	local BufferSize
 	local Extra
-	local Report
 	local Quality
-	local FpsCap
-	local qualityBefore
-	local capBefore
+	local Scene
+	local Pacing
+	local StartCap
+	local MaxCap
+	local Report
+	local Debug
 
 	local FLAG_DYNRES = 'FFlagRenderDynamicResolutionScale9'
 	local FLAG_KILOPIXELS = 'DFIntDebugDynamicRenderKiloPixels'
 	local FLAG_BUFFER = 'DFIntMaxFrameBufferSize'
+	local QUALITY_LEVELS = {Low = 4, Lowest = 1}
+	local MIN_CAP = 30
+
+	local FRAME_KEEP = 600
+	local EVAL_WINDOW = 300
+	local EVAL_INTERVAL = 2
+	local MIN_SAMPLES = 60
+
+	local lighting = game:GetService('Lighting')
 
 	local originals = {}
+	local qualityBefore
+	local capBefore
+	local capChanged = false
+	local sceneBackup
+	local ring = {}
+	local written = 0
+	local nextEval = 0
+	local nextReport = 0
+	local pace = {cap = 60, climbBlockedUntil = 0, slowStrikes = 0}
+	local benchmarking = false
+
+	---------------------------------------------------------------- frame statistics (pure)
+
+	local function statsOf(list, count)
+		if count < MIN_SAMPLES then return nil end
+		local sorted, sum = {}, 0
+		for i = 1, count do
+			sorted[i] = list[i]
+			sum = sum + list[i]
+		end
+		table.sort(sorted)
+		local mean = sum / count
+		local variance = 0
+		for i = 1, count do
+			variance = variance + (sorted[i] - mean) ^ 2
+		end
+		local function at(p) return sorted[math.max(1, math.ceil(p * count))] end
+		return {
+			fps = 1 / mean,
+			p50 = at(0.50),
+			p75 = at(0.75),
+			p99 = at(0.99),
+			jitterMs = math.sqrt(variance / count) * 1000,
+		}
+	end
+
+	local function summarize(buffer, total, window)
+		local count = math.min(total, FRAME_KEEP, window)
+		local list = {}
+		for i = 1, count do
+			list[i] = buffer[((total - i) % FRAME_KEEP) + 1]
+		end
+		return statsOf(list, count)
+	end
+
+	-- Next FPS cap from the typical frame (75th percentile), so isolated spikes never trigger a drop. A drop needs
+	-- two slow evaluations in a row and blocks climbing for 20s. Otherwise it probes upward in small steps.
+	local function stepController(state, p50, p75, now, minCap, maxCap)
+		local period = 1 / state.cap
+		if p75 > period * 1.15 then
+			state.slowStrikes = state.slowStrikes + 1
+			if state.slowStrikes >= 2 then
+				state.slowStrikes = 0
+				state.climbBlockedUntil = now + 20
+				return math.clamp(math.floor(1 / p75 * 0.97), minCap, maxCap)
+			end
+			return state.cap
+		end
+		state.slowStrikes = 0
+		if now >= state.climbBlockedUntil and p75 <= period * 1.08 and p50 <= period * 1.05 then
+			return math.min(state.cap + 4, maxCap)
+		end
+		return state.cap
+	end
+
+	---------------------------------------------------------------- layer 1: FastFlags
+
+	local function notify(text, seconds)
+		pcall(function() vape:CreateNotification('Framebuffer', text, seconds or 8) end)
+	end
 
 	local function readFlag(name)
 		if type(getfflag) ~= 'function' then return nil end
@@ -21037,11 +21121,6 @@ run(function()
 		return nil
 	end
 
-	local function sameValue(a, b)
-		return tostring(a):lower() == tostring(b):lower()
-	end
-
-	-- Builds the flag list from the options. A flag with no value set is left out, never guessed.
 	local function buildFlagSet()
 		local list = {}
 		if DynRes.Enabled then
@@ -21050,8 +21129,7 @@ run(function()
 			local size = camera and camera.ViewportSize
 			if size and size.X > 0 and size.Y > 0 then
 				-- Assumption: the flag's unit is thousands of pixels, as its name says.
-				local kilopixels = math.floor(size.X * size.Y / 1000 * ResScale.Value / 100)
-				list[#list + 1] = {FLAG_KILOPIXELS, tostring(kilopixels)}
+				list[#list + 1] = {FLAG_KILOPIXELS, tostring(math.floor(size.X * size.Y / 1000 * ResScale.Value / 100))}
 			end
 		end
 		if BufferSize.Value > 0 then
@@ -21059,15 +21137,35 @@ run(function()
 		end
 		for _, entry in ipairs(Extra.ListEnabled or {}) do
 			local name, value = tostring(entry):match('^%s*([%w_]+)%s*=%s*(.-)%s*$')
-			if name and value ~= '' then
-				list[#list + 1] = {name, value}
-			end
+			if name and value ~= '' then list[#list + 1] = {name, value} end
 		end
 		return list
 	end
 
-	local function notify(text, seconds)
-		pcall(function() vape:CreateNotification('Framebuffer', text, seconds or 7) end)
+	local function applyFlags()
+		if type(setfflag) ~= 'function' then
+			return 'flags: no setfflag on this executor, use Copy FastFlag JSON before launching Roblox'
+		end
+		local verified, unverified, ignored = 0, 0, {}
+		for _, flag in ipairs(buildFlagSet()) do
+			local name, value = flag[1], flag[2]
+			if originals[name] == nil then originals[name] = readFlag(name) or false end
+			if not pcall(setfflag, name, value) then
+				ignored[#ignored + 1] = name
+			else
+				local back = readFlag(name)
+				if back == nil then
+					unverified = unverified + 1
+				elseif back:lower() == value:lower() then
+					verified = verified + 1
+				else
+					ignored[#ignored + 1] = name
+				end
+			end
+		end
+		local text = string.format('flags: %d verified, %d unverified', verified, unverified)
+		if #ignored > 0 then text = text .. ', ignored by the client: ' .. table.concat(ignored, ', ') end
+		return text
 	end
 
 	local function restoreFlags()
@@ -21079,119 +21177,227 @@ run(function()
 		originals = {}
 	end
 
-	local function applyFlags()
-		if type(setfflag) ~= 'function' then
-			return 'flags: this executor has no setfflag, use Copy FastFlag JSON before launching Roblox'
-		end
-		local verified, unverified, ignored = {}, {}, {}
-		for _, flag in ipairs(buildFlagSet()) do
-			local name, value = flag[1], flag[2]
-			if originals[name] == nil then
-				originals[name] = readFlag(name) or false
-			end
-			if not pcall(setfflag, name, value) then
-				ignored[#ignored + 1] = name
-			else
-				local back = readFlag(name)
-				if back == nil then
-					unverified[#unverified + 1] = name
-				elseif sameValue(back, value) then
-					verified[#verified + 1] = name
-				else
-					ignored[#ignored + 1] = name
-				end
-			end
-		end
-		local text = string.format('flags: %d verified, %d unverified (could not read back)', #verified, #unverified)
-		if #ignored > 0 then
-			text = text .. ', ignored by the client: ' .. table.concat(ignored, ', ')
-		end
-		return text
-	end
+	---------------------------------------------------------------- layer 2: render quality
 
-	-- Script-side settings that do not depend on FastFlags, so the module still does something when flags are blocked.
-	local QUALITY_LEVELS = {Low = 4, Lowest = 1}
-
-	local function applyRender()
-		local notes = {}
+	local function applyQuality()
 		local level = QUALITY_LEVELS[Quality.Value]
-		if level then
-			local ok, current = pcall(function() return settings().Rendering.QualityLevel.Value end)
-			if ok and qualityBefore == nil then qualityBefore = current end
-			pcall(function() settings().Rendering.QualityLevel = Enum.QualityLevel:FromValue(level) end)
-			local ok2, now = pcall(function() return settings().Rendering.QualityLevel.Value end)
-			notes[#notes + 1] = (ok2 and now == level) and ('quality set to level ' .. level) or 'quality change was ignored'
-		end
-		if FpsCap.Value > 0 then
-			if type(setfpscap) ~= 'function' then
-				notes[#notes + 1] = 'no setfpscap, cap unchanged'
-			else
-				if capBefore == nil and type(getfpscap) == 'function' then
-					local ok, current = pcall(getfpscap)
-					capBefore = ok and tonumber(current) or nil
-				end
-				notes[#notes + 1] = pcall(setfpscap, math.floor(FpsCap.Value)) and ('fps cap ' .. math.floor(FpsCap.Value)) or 'fps cap failed'
-			end
-		end
-		return table.concat(notes, ', ')
+		if not level then return nil end
+		local ok, current = pcall(function() return settings().Rendering.QualityLevel.Value end)
+		if ok and qualityBefore == nil then qualityBefore = current end
+		pcall(function() settings().Rendering.QualityLevel = Enum.QualityLevel:FromValue(level) end)
+		local ok2, now = pcall(function() return settings().Rendering.QualityLevel.Value end)
+		return (ok2 and now == level) and ('quality level ' .. level) or 'quality change ignored'
 	end
 
-	local function restoreRender()
+	local function restoreQuality()
 		if qualityBefore then
 			pcall(function() settings().Rendering.QualityLevel = Enum.QualityLevel:FromValue(qualityBefore) end)
 			qualityBefore = nil
 		end
-		if capBefore and type(setfpscap) == 'function' then
-			pcall(setfpscap, capBefore)
+	end
+
+	---------------------------------------------------------------- layer 3: lighter scene
+
+	local function disableEffect(backup, child)
+		if child:IsA('PostEffect') and child.Enabled then
+			if pcall(function() child.Enabled = false end) then
+				backup.effects[#backup.effects + 1] = child
+			end
 		end
+	end
+
+	local function applyScene()
+		if not Scene.Enabled or sceneBackup then return nil end
+		local backup = {effects = {}}
+		local ok, current = pcall(function() return lighting.GlobalShadows end)
+		if ok then backup.shadows = current end
+		pcall(function() lighting.GlobalShadows = false end)
+		for _, child in ipairs(lighting:GetChildren()) do
+			disableEffect(backup, child)
+		end
+		-- The game can add effects later, so new ones are switched off while the module is on.
+		backup.connection = lighting.ChildAdded:Connect(function(child)
+			disableEffect(backup, child)
+		end)
+		sceneBackup = backup
+		local ok2, now = pcall(function() return lighting.GlobalShadows end)
+		return string.format('scene: shadows %s, %d effects off', (ok2 and now == false) and 'off' or 'unchanged', #backup.effects)
+	end
+
+	local function restoreScene()
+		local backup = sceneBackup
+		if not backup then return end
+		sceneBackup = nil
+		if backup.connection then backup.connection:Disconnect() end
+		if backup.shadows ~= nil then pcall(function() lighting.GlobalShadows = backup.shadows end) end
+		for _, effect in ipairs(backup.effects) do
+			if effect.Parent then pcall(function() effect.Enabled = true end) end
+		end
+	end
+
+	---------------------------------------------------------------- layer 4: frame pacing
+
+	local function setCap(value)
+		if type(setfpscap) ~= 'function' then return false end
+		local ok = pcall(setfpscap, math.floor(value))
+		if ok then capChanged = true end
+		return ok
+	end
+
+	local function applyPacing()
+		written = 0
+		nextEval = os.clock() + EVAL_INTERVAL
+		local mode = Pacing.Value
+		if mode == 'Off' then return nil end
+		if type(setfpscap) ~= 'function' then return 'pacing: no setfpscap on this executor' end
+		if capBefore == nil and type(getfpscap) == 'function' then
+			local ok, current = pcall(getfpscap)
+			capBefore = ok and tonumber(current) or nil
+		end
+		pace.cap = math.clamp(StartCap.Value, MIN_CAP, math.max(MaxCap.Value, MIN_CAP))
+		pace.climbBlockedUntil = 0
+		pace.slowStrikes = 0
+		setCap(pace.cap)
+		return mode == 'Fixed' and ('fps cap ' .. pace.cap) or ('smooth pacing from ' .. pace.cap .. ' fps')
+	end
+
+	local function restorePacing()
+		if capChanged and type(setfpscap) == 'function' then
+			pcall(setfpscap, capBefore or 60)
+		end
+		capChanged = false
 		capBefore = nil
 	end
 
+	---------------------------------------------------------------- combine
+
 	local function applyAll()
-		local parts = {applyFlags()}
-		local render = applyRender()
-		if render ~= '' then parts[#parts + 1] = render end
-		if Report.Enabled then notify(table.concat(parts, ' | '), 10) end
+		local parts = {applyFlags(), applyQuality(), applyScene(), applyPacing()}
+		local text = {}
+		for i = 1, 4 do
+			if parts[i] then text[#text + 1] = parts[i] end
+		end
+		return table.concat(text, ' | ')
 	end
 
-	local function refreshFlags()
+	local function restoreAll()
 		restoreFlags()
-		restoreRender()
-		applyAll()
+		restoreQuality()
+		restoreScene()
+		restorePacing()
 	end
+
+	local function refresh()
+		restoreAll()
+		local text = applyAll()
+		if Report.Enabled then notify(text, 10) end
+	end
+
+	local function onFrame(dt)
+		if dt > 0 and dt < 0.5 then
+			ring[(written % FRAME_KEEP) + 1] = dt
+			written = written + 1
+		end
+		local now = os.clock()
+		if now < nextEval or benchmarking then return end
+		nextEval = now + EVAL_INTERVAL
+		local stats = summarize(ring, written, EVAL_WINDOW)
+		if not stats then return end
+		if Pacing.Value == 'Smooth' then
+			local target = stepController(pace, stats.p50, stats.p75, now, MIN_CAP, math.max(MaxCap.Value, MIN_CAP))
+			if math.abs(target - pace.cap) >= 2 then
+				pace.cap = target
+				setCap(target)
+				written = 0
+				nextEval = now + EVAL_INTERVAL
+			end
+		end
+		if Debug.Enabled and now >= nextReport then
+			nextReport = now + 5
+			notify(string.format('%.0f fps | 1%% low %.0f | jitter %.1fms | cap %s', stats.fps, 1 / stats.p99, stats.jitterMs,
+				Pacing.Value == 'Off' and 'yours' or tostring(pace.cap)), 4)
+		end
+	end
+
+	---------------------------------------------------------------- benchmark
+
+	local function collectFrames(seconds)
+		local list, count = {}, 0
+		local connection = runService.RenderStepped:Connect(function(dt)
+			if dt > 0 and dt < 0.5 then
+				count = count + 1
+				list[count] = dt
+			end
+		end)
+		task.wait(seconds)
+		connection:Disconnect()
+		return statsOf(list, count)
+	end
+
+	local function runBenchmark()
+		if benchmarking then return end
+		benchmarking = true
+		task.spawn(function()
+			local wasEnabled = Framebuffer.Enabled
+			local ok, err = pcall(function()
+				restoreAll()
+				notify('benchmark: measuring 5s without the settings, stay in the same spot', 6)
+				task.wait(1)
+				local before = collectFrames(5)
+				local text = applyAll()
+				notify('benchmark: measuring 5s with the settings. ' .. text, 6)
+				task.wait(1.5)
+				local after = collectFrames(5)
+				if before and after then
+					notify(string.format('benchmark: avg %.0f to %.0f fps | 1%% low %.0f to %.0f | jitter %.1f to %.1f ms', before.fps, after.fps,
+						1 / before.p99, 1 / after.p99, before.jitterMs, after.jitterMs), 14)
+				else
+					notify('benchmark: not enough frames were measured', 6)
+				end
+			end)
+			if not ok then notify('benchmark failed: ' .. tostring(err), 8) end
+			if not wasEnabled then restoreAll() end
+			benchmarking = false
+		end)
+	end
+
+	---------------------------------------------------------------- module
 
 	Framebuffer = vape.Categories.Render:CreateModule({
 		Name = 'Framebuffer',
 		Function = function(callback)
 			if callback then
-				applyAll()
+				local text = applyAll()
+				if Report.Enabled then notify(text, 10) end
+				Framebuffer:Clean(runService.RenderStepped:Connect(onFrame))
 				local camera = workspace.CurrentCamera
 				if camera then
 					local pending = false
 					Framebuffer:Clean(camera:GetPropertyChangedSignal('ViewportSize'):Connect(function()
-						if pending or not DynRes.Enabled then return end
+						if pending or not DynRes.Enabled or benchmarking then return end
 						pending = true
 						task.delay(0.5, function()
 							pending = false
-							if Framebuffer.Enabled then refreshFlags() end
+							if Framebuffer.Enabled then refresh() end
 						end)
 					end))
 				end
-			else
-				restoreFlags()
-				restoreRender()
+			elseif not benchmarking then
+				restoreAll()
 			end
 		end,
-		Tooltip = 'Lowers GPU load with framebuffer and dynamic resolution FastFlags, plus render quality and FPS cap settings that work without flags. It checks each change and tells you which took effect'
+		Tooltip = 'Lowers GPU load and evens out frame pacing with FastFlags, render quality, a lighter scene and FPS cap pacing. It checks every change and has a benchmark button'
 	})
+
+	local function onOption()
+		if Framebuffer.Enabled and not benchmarking then refresh() end
+	end
 
 	DynRes = Framebuffer:CreateToggle({
 		Name = 'Dynamic resolution',
 		Default = true,
-		Tooltip = 'Enables dynamic resolution scaling and sets the target render size',
-		Function = function()
-			if Framebuffer.Enabled then refreshFlags() end
-		end
+		Tooltip = 'Enables dynamic resolution scaling and sets the target render size through FastFlags',
+		Function = onOption
 	})
 
 	ResScale = Framebuffer:CreateSlider({
@@ -21201,9 +21407,7 @@ run(function()
 		Default = 75,
 		Suffix = '%',
 		Tooltip = 'Share of your current window pixels to render. Lower is blurrier and lighter on the GPU',
-		Function = function()
-			if Framebuffer.Enabled and DynRes.Enabled then refreshFlags() end
-		end
+		Function = onOption
 	})
 
 	BufferSize = Framebuffer:CreateSlider({
@@ -21211,46 +21415,72 @@ run(function()
 		Min = 0,
 		Max = 16,
 		Default = 0,
-		Tooltip = 'Value for DFIntMaxFrameBufferSize. Its meaning is not publicly documented, so 0 leaves it untouched. Try small values and watch frame times',
-		Function = function()
-			if Framebuffer.Enabled then refreshFlags() end
-		end
+		Tooltip = 'Value for DFIntMaxFrameBufferSize. Its meaning is not publicly documented, so 0 leaves it untouched. Try small values and use Benchmark',
+		Function = onOption
 	})
 
 	Extra = Framebuffer:CreateTextList({
 		Name = 'Extra flags',
 		Placeholder = 'FlagName=Value',
-		Function = function()
-			if Framebuffer.Enabled then refreshFlags() end
-		end
+		Function = onOption
 	})
 
 	Quality = Framebuffer:CreateDropdown({
 		Name = 'Render quality',
 		List = {'Unchanged', 'Low', 'Lowest'},
 		Default = 'Low',
-		Tooltip = 'Sets the client render quality level, which works without FastFlags. Restored when the module is turned off',
-		Function = function()
-			if Framebuffer.Enabled then refreshFlags() end
-		end
+		Tooltip = 'Sets the client render quality level. Works without FastFlags and is restored when the module turns off',
+		Function = onOption
 	})
 
-	FpsCap = Framebuffer:CreateSlider({
-		Name = 'FPS cap',
-		Min = 0,
+	Scene = Framebuffer:CreateToggle({
+		Name = 'Lighter scene',
+		Default = true,
+		Tooltip = 'Turns off global shadows and post-processing effects (bloom, blur, sun rays, depth of field, color correction). Restored when the module turns off',
+		Function = onOption
+	})
+
+	Pacing = Framebuffer:CreateDropdown({
+		Name = 'Frame pacing',
+		List = {'Off', 'Fixed', 'Smooth'},
+		Default = 'Smooth',
+		Tooltip = 'Off: leaves your FPS cap alone\nFixed: holds Start cap\nSmooth: starts at Start cap and follows what your PC can hold, so frame times stay even. Needs setfpscap',
+		Function = onOption
+	})
+
+	StartCap = Framebuffer:CreateSlider({
+		Name = 'Start cap',
+		Min = 30,
 		Max = 360,
-		Default = 0,
+		Default = 144,
 		Suffix = ' fps',
-		Tooltip = '0 leaves your cap alone. Needs setfpscap, and your previous cap is restored when the module turns off if the executor can read it',
-		Function = function()
-			if Framebuffer.Enabled then refreshFlags() end
-		end
+		Function = onOption
+	})
+
+	MaxCap = Framebuffer:CreateSlider({
+		Name = 'Max cap',
+		Min = 60,
+		Max = 360,
+		Default = 240,
+		Suffix = ' fps',
+		Tooltip = 'Smooth never goes above this',
+		Function = onOption
 	})
 
 	Report = Framebuffer:CreateToggle({
 		Name = 'Show result',
 		Default = true,
-		Tooltip = 'Shows which flags were verified or ignored when they are applied'
+		Tooltip = 'Shows which changes took effect when they are applied'
+	})
+
+	Debug = Framebuffer:CreateToggle({
+		Name = 'Debug',
+		Tooltip = 'Shows fps, 1% low, jitter and the active cap every few seconds'
+	})
+
+	Framebuffer:CreateButton({
+		Name = 'Benchmark',
+		Function = runBenchmark
 	})
 
 	Framebuffer:CreateButton({
@@ -21268,6 +21498,7 @@ run(function()
 		end
 	})
 end)
+
 
 
 
